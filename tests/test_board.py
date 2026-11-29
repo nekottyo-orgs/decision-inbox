@@ -5,10 +5,11 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import AppError, Store, make_server
+from app import AppError, Store, make_server, task_path_id
 from test_app import request_payload, seed_task
 
 
@@ -205,6 +206,21 @@ class BoardHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('POST', f"/api/posts/{post['id']}/receive", {})[0], 409)
         self.assertEqual(self.request('GET', '/api/tasks/missing/thread')[0], 404)
         self.assertEqual(self.request('POST', '/api/tasks/missing/posts', {'body': 'x'})[0], 404)
+
+    def test_長い不正な_task_path_でも短時間で終わる(self):
+        # CodeQL py/polynomial-redos: 末尾の /thread が無いまま /api/tasks/a を繰り返す入力
+        path = '/api/tasks/' + '/api/tasks/a' * 100000
+        started = time.monotonic()
+        self.assertIsNone(task_path_id(path, '/thread'))
+        self.assertIsNone(task_path_id(path, '/posts'))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_task_id_にスラッシュを含む_thread_を読める(self):
+        store = Store(self.db)
+        seed_task(store, {'id': 'team/t1', 'title': '判断の依頼', 'kind': 'research', 'lane': 'human_decision'})
+        status, thread = self.request('GET', '/api/tasks/team/t1/thread')
+        self.assertEqual(status, 200)
+        self.assertEqual(thread['task']['id'], 'team/t1')
 
     def test_http_demo_には_board_の材料が入る(self):
         self.stop()
