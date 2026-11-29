@@ -306,6 +306,24 @@ def canonical(item):
     return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+TASK_PATH_PREFIX = '/api/tasks/'
+
+
+def task_path_id(path, suffix):
+    """'/api/tasks/<id><suffix>' の id を返す。id は 1 文字以上で '/' を含める。
+
+    以前は `re.fullmatch(r'/api/tasks/(.+)/thread', path)` で切り出していた。
+    同じ受理集合のまま、長い不正な path で後戻りが増えないよう固定の前後で切り出す。
+    旧正規表現の `.` は改行に一致しないため、id 中の改行は受け付けない。
+    """
+    if not path.startswith(TASK_PATH_PREFIX) or not path.endswith(suffix):
+        return None
+    identifier = path[len(TASK_PATH_PREFIX):-len(suffix)]
+    if not identifier or '\n' in identifier:
+        return None
+    return identifier
+
+
 def validate_task(payload):
     """payload に入った項目だけを検査して返す。decision_id の存在確認は Store.check_decision が行う"""
     item = {}
@@ -1379,9 +1397,9 @@ class Handler(BaseHTTPRequestHandler):
                     board['unread'] = store.unread()
                     board['demo'] = self.server.demo
                     return self.json_response(200, board)
-                match = re.fullmatch(r'/api/tasks/(.+)/thread', path)
-                if match:
-                    return self.json_response(200, store.thread(unquote(match[1])))
+                identifier = task_path_id(path, '/thread')
+                if identifier is not None:
+                    return self.json_response(200, store.thread(unquote(identifier)))
                 match = re.fullmatch(r'/api/decisions/([a-f0-9]{32})', path)
                 if match:
                     return self.json_response(200, store.get(match[1]))
@@ -1408,9 +1426,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self.body()
                 if path == '/api/decisions':
                     return self.json_response(201, store.add(payload))
-                match = re.fullmatch(r'/api/tasks/(.+)/posts', path)
-                if match:
-                    return self.json_response(201, store.create_post(unquote(match[1]), payload))
+                identifier = task_path_id(path, '/posts')
+                if identifier is not None:
+                    return self.json_response(201, store.create_post(unquote(identifier), payload))
                 match = re.fullmatch(r'/api/posts/([0-9]+)/receive', path)
                 if match:
                     return self.json_response(200, store.receive_post(int(match[1]), payload))

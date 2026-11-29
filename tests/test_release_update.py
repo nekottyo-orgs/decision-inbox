@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -138,6 +139,26 @@ print(f'n127.0.0.1:{port}')
             hashlib.sha256(self.archive.read_bytes()).hexdigest()
             + '  decision-inbox.tar.gz\n', encoding='ascii')
 
+    def test_web_rejects_paths_outside_static_root_and_serves_assets(self):
+        (self.old / 'secret.txt').write_text('outside the static root', encoding='utf-8')
+        port = self.start_web()
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            connection.request('GET', '/../../secret.txt')
+            response = connection.getresponse()
+            self.assertEqual(response.status, 404)
+            self.assertNotIn(b'outside the static root', response.read())
+        finally:
+            connection.close()
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            connection.request('GET', '/assets/app.js')
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), (self.payload / 'frontend/dist/assets/app.js').read_bytes())
+        finally:
+            connection.close()
+
     def start_web(self):
         current = self.current
 
@@ -147,7 +168,14 @@ print(f'n127.0.0.1:{port}')
                     content = b'{"decisions": []}'
                 else:
                     file = 'index.html' if self.path == '/' else self.path.lstrip('/')
-                    content = (current / 'frontend/dist' / file).read_bytes()
+                    base = os.path.realpath(current / 'frontend/dist')
+                    target = os.path.realpath(os.path.join(base, file))
+                    # realpath で symlink と .. を解いた後、基準ディレクトリ配下か
+                    # prefix で確かめる (CodeQL が認識する SafeAccessCheck に合わせる)。
+                    if not target.startswith(base + os.sep):
+                        self.send_error(404)
+                        return
+                    content = Path(target).read_bytes()
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(content)
