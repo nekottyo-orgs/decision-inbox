@@ -268,6 +268,31 @@ def files_root(value=None):
     return [Path(item).expanduser() for item in values if item]
 
 
+def web_allowed_hosts(value=None):
+    """CUE_WEB_ALLOWED_HOSTS の許可 Host。カンマ区切りで、空なら loopback だけを許可する"""
+    if value is None:
+        value = os.environ.get('CUE_WEB_ALLOWED_HOSTS')
+    return [item.strip() for item in (value or '').split(',') if item.strip()]
+
+
+def host_matches_allowed(host, allowed):
+    """ポート無しの要素はホスト部だけ、ポート付きの要素は Host 全体で一致させる"""
+    hostname = host
+    if host.startswith('['):
+        end = host.find(']')
+        if end >= 0:
+            hostname = host[:end + 1]
+    elif host.count(':') == 1:
+        hostname = host.rsplit(':', 1)[0]
+    for item in allowed:
+        if ':' in item:
+            if host == item:
+                return True
+        elif hostname == item:
+            return True
+    return False
+
+
 def read_text_file(path, root):
     """root (1 つか一覧) の下にある UTF-8 テキストだけを返す。登録された path は外部入力なので、symlink と .. を realpath で解いてから比べる"""
     roots = [os.path.realpath(item) for item in ([root] if isinstance(root, (str, Path)) else root)]
@@ -1353,12 +1378,20 @@ class Handler(BaseHTTPRequestHandler):
         if port == 80:
             hosts |= {'127.0.0.1', 'localhost'}
         values = self.headers.get_all('Host', [])
-        if len(values) != 1 or values[0] not in hosts:
+        if len(values) != 1:
+            raise AppError(403, '許可されていない Host です')
+        host = values[0]
+        local = host in hosts
+        if not local and not host_matches_allowed(host, self.server.allowed_hosts):
             raise AppError(403, '許可されていない Host です')
         if self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none'):
             raise AppError(403, '同一 origin から操作してください')
+        expected_origins = {'http://' + host}
+        if not local:
+            # TLS は前段で終端するので、公開 Host のブラウザ Origin は https になる
+            expected_origins.add('https://' + host)
         origins = self.headers.get_all('Origin', [])
-        if origins and (len(origins) != 1 or origins[0] != 'http://' + values[0]):
+        if origins and (len(origins) != 1 or origins[0] not in expected_origins):
             raise AppError(403, '同一 origin から操作してください')
 
     def body(self):
@@ -1475,6 +1508,7 @@ def make_server(db_path, port=0, demo=False, root=None):
     server.demo = demo
     server.demo_directory = directory
     server.files_root = files_root(root)
+    server.allowed_hosts = web_allowed_hosts()
     return server
 
 
