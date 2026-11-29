@@ -34,6 +34,7 @@ export default function App() {
       ? new URLSearchParams(window.location.search).get('view') : 'decisions',
     lanes: [], taskChanges: {}, tasksLoading: true, taskError: '',
     board: null, boardLoading: true, boardError: '',
+    checks: [], checksLoading: true, checksError: '',
   });
   const current = useRef(state);
   current.current = state;
@@ -134,6 +135,15 @@ export default function App() {
       } catch {
         if (active) setState(previous => ({...previous, boardLoading: false,
           boardError: '所属記録を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
+      }
+      // checks の失敗でも判断・task・board の表示を止めない
+      try {
+        const data = await api('/api/checks');
+        if (!active) return;
+        setState(previous => ({...previous, checks: data.checks, checksLoading: false, checksError: ''}));
+      } catch {
+        if (active) setState(previous => ({...previous, checksLoading: false,
+          checksError: 'check の設定を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
       }
     }
     refresh();
@@ -276,6 +286,7 @@ export default function App() {
     board={<TaskBoard lanes={state.lanes} changes={state.taskChanges} loading={state.tasksLoading} onOpenDecision={openDecision} />}
     boardUnread={state.board?.unread || null}
     boardView={<Board board={state.board} lanes={state.lanes} decisions={state.cases}
+      checks={state.checks} checksLoading={state.checksLoading} checksError={state.checksError}
       loading={state.boardLoading} error={state.boardError} onOpenDecision={openDecision} />}
   />;
 }

@@ -1397,6 +1397,10 @@ class Handler(BaseHTTPRequestHandler):
                     board['unread'] = store.unread()
                     board['demo'] = self.server.demo
                     return self.json_response(200, board)
+                if path == '/api/checks':
+                    # Board の check 一覧。checks.toml の正は tick が checks へ写し、
+                    # 直近の実行は check_runs から読む。読み取り専用で設定は変えない。
+                    return self.json_response(200, check_list_data(store.path))
                 identifier = task_path_id(path, '/thread')
                 if identifier is not None:
                     return self.json_response(200, store.thread(unquote(identifier)))
@@ -3441,6 +3445,26 @@ def _table_exists(connection, name):
     return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
+def _latest_check_runs(connection):
+    """check ごとの直近の実行 (check_runs の最大 id) を返す。Board の読み取り専用表示に使う。"""
+    if not _table_exists(connection, 'check_runs'):
+        return {}
+    rows = connection.execute(
+        '''SELECT check_name, started_at, finished_at, exit_code, outcome
+           FROM check_runs
+           WHERE id IN (SELECT MAX(id) FROM check_runs GROUP BY check_name)'''
+    ).fetchall()
+    return {
+        row['check_name']: {
+            'started_at': row['started_at'],
+            'finished_at': row['finished_at'],
+            'exit_code': row['exit_code'],
+            'outcome': row['outcome'],
+        }
+        for row in rows
+    }
+
+
 def check_list_data(db_path):
     with _check_readonly_db(db_path) as connection:
         if connection is None:
@@ -3448,6 +3472,7 @@ def check_list_data(db_path):
         connection.execute('BEGIN')
         if not _table_exists(connection, 'checks'):
             return {'checks': []}
+        latest_runs = _latest_check_runs(connection)
         rows = connection.execute('SELECT * FROM checks ORDER BY enabled DESC, toml_order ASC, name ASC').fetchall()
         items = []
         for row in rows:
@@ -3457,6 +3482,7 @@ def check_list_data(db_path):
                 item['env'] = json.loads(item['env'])
             except (TypeError, ValueError):
                 item['env'] = {}
+            item['last_run'] = latest_runs.get(item['name'])
             items.append(item)
         return {'checks': items}
 

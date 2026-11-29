@@ -9,7 +9,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import AppError, Store, make_server, task_path_id
+from app import AppError, Store, ensure_check_schema, make_server, task_path_id
 from test_app import request_payload, seed_task
 
 
@@ -183,6 +183,60 @@ class BoardHTTPTests(unittest.TestCase):
             return response.status, data
         finally:
             connection.close()
+
+    def test_http_checks_は登録済み_check_の設定と直近の実行を返す(self):
+        Store(self.db)
+        ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as connection:
+            connection.executemany(
+                '''INSERT INTO checks(
+                       name, interval, command, timeout, skill, env, fault_threshold, enabled,
+                       toml_order, last_started, last_actual_started_at, last_outcome, fault_count,
+                       prev_command, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                [
+                    ('alpha', 300.0, 'scripts/alpha.sh --flag', 30.0, 'alpha-skill', '{"A":"1"}',
+                     5, 1, 0, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z', 'ok_silent', 0, '',
+                     '2026-11-30T00:00:00Z'),
+                    ('beta', 60.0, 'scripts/beta.sh', 10.0, 'beta-skill', '{}',
+                     3, 0, 1, None, None, None, 0, '', '2026-11-30T00:00:00Z'),
+                ],
+            )
+            connection.executemany(
+                '''INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome)
+                   VALUES(?,?,?,?,?,?)''',
+                [
+                    # checks.last_outcome より新しい check_runs の行を直近として返す
+                    (1, 'alpha', '2026-11-30T00:05:00Z', '2026-11-30T00:05:01Z', 0, 'ok_silent'),
+                    (2, 'alpha', '2026-11-30T00:10:00Z', '2026-11-30T00:10:02Z', 1, 'failed_exit'),
+                ],
+            )
+
+        status, data = self.request('GET', '/api/checks')
+        self.assertEqual(status, 200)
+        # 有効な check が先。同じ有効状態では toml_order 順
+        self.assertEqual([item['name'] for item in data['checks']], ['alpha', 'beta'])
+        alpha, beta = data['checks']
+        self.assertEqual(
+            {key: alpha[key] for key in
+             ('name', 'enabled', 'interval', 'command', 'skill', 'timeout', 'fault_threshold')},
+            {'name': 'alpha', 'enabled': True, 'interval': 300.0, 'command': 'scripts/alpha.sh --flag',
+             'skill': 'alpha-skill', 'timeout': 30.0, 'fault_threshold': 5},
+        )
+        self.assertEqual(alpha['env'], {'A': '1'})
+        self.assertEqual(alpha['last_run'], {
+            'started_at': '2026-11-30T00:10:00Z',
+            'finished_at': '2026-11-30T00:10:02Z',
+            'exit_code': 1,
+            'outcome': 'failed_exit',
+        })
+        self.assertFalse(beta['enabled'])
+        self.assertIsNone(beta['last_run'])
+
+    def test_http_checks_は_check_が_1_件も無い_db_で空を返す(self):
+        status, data = self.request('GET', '/api/checks')
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {'checks': []})
 
     def test_http_board_と_thread_と投稿と受領(self):
         store = Store(self.db)
