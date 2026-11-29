@@ -19,7 +19,7 @@ Astryx core / neutral theme は 0.7.5 に固定しています。依存はこの
 python3 app.py serve --port 4317
 ```
 
-http://127.0.0.1:4317 を開きます。初回の実データ DB は空です。既定 DB は repo 外の user data directory に保存され、`DECISION_INBOX_DB` または `--db` で変更できます。明示した `--db` を優先します。server は loopback のみで待ち受け、`--port 0` で空きポートを選べます。
+http://127.0.0.1:4317 を開きます。初回の実データ DB は空です。既定 DB は repo 外の user data directory に保存され、`DECISION_INBOX_DB` または `--db` で変更できます。明示した `--db` を優先します。server は loopback のみで待ち受け、`--port 0` で空きポートを選べます。前段の reverse proxy などで別のホスト名から開くときは、環境変数 `CUE_WEB_ALLOWED_HOSTS` に許可する Host をカンマ区切りで指定します。要素はホスト名 (ポートは不問) またはホスト名:ポート (完全一致) で、許可した Host では `http://<Host>` と `https://<Host>` の Origin を通します。未設定・空のときは `127.0.0.1` と `localhost` だけを許可する従来の動作のままです。
 
 動作確認やテストは実データと分離します。
 

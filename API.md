@@ -154,7 +154,7 @@ reconciler が lane・pane・machine を同時に更新するときは、`--lane
 
 `add --help` で必須・任意の項目と型の一覧・最小 JSON 例、`list --help` と `task list --help` で出力の形 (`list` は `{"decisions":[...],"demo":false}` の object、`task list --json` は `{"lanes":[...]}`) を確認できる。
 
-`tui`、`watch`、`backup`、`task`、`hooks`、`run`、`session`、`msg`、`claims` と `claim --token-file` を除く CLI は対応する API と同じ JSON を stdout に返す (`claims` は HTTP に無く、`claim --token-file` は `token` の代わりに `token_file` を返す)。エラーは stderr と非ゼロ終了。既定 DB は `--db`、環境変数 `DECISION_INBOX_DB`、repo 外の user data directory の順で決定。`app.py` は executable で、PATH 上の symlink 経由でも同じ CLI を利用可能。`serve --demo` は別の一時 DB にデモだけを投入し、実 DB を使用しない。server は `127.0.0.1` のみ、`--port 0` は空きポートを選び起動 URL を出力。
+`tui`、`watch`、`backup`、`task`、`hooks`、`run`、`session`、`msg`、`claims` と `claim --token-file` を除く CLI は対応する API と同じ JSON を stdout に返す (`claims` は HTTP に無く、`claim --token-file` は `token` の代わりに `token_file` を返す)。エラーは stderr と非ゼロ終了。既定 DB は `--db`、環境変数 `DECISION_INBOX_DB`、repo 外の user data directory の順で決定。`app.py` は executable で、PATH 上の symlink 経由でも同じ CLI を利用可能。`serve --demo` は別の一時 DB にデモだけを投入し、実 DB を使用しない。server は `127.0.0.1` のみ、`--port 0` は空きポートを選び起動 URL を出力。前段の reverse proxy で別のホスト名を公開するときは、環境変数 `CUE_WEB_ALLOWED_HOSTS` に許可する Host をカンマ区切りで指定する。要素はホスト名 (ポートは不問) またはホスト名:ポート (完全一致) で、許可した Host では `http://<Host>` と `https://<Host>` の Origin を通す。未設定・空のときは `127.0.0.1` と `localhost` だけを許可する従来の動作のまま。
 
 エラー body は `{"error":"説明"}`。入力不正 `400`、未発見 `404`、競合 `409`、body 過大 `413`、JSON 以外 `415`、Host/origin 不正 `403`、永続化エラー `500`。削除・実データ初期化 API は提供しない。
 
