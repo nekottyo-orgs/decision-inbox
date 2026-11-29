@@ -170,7 +170,9 @@ print(f'n127.0.0.1:{port}')
                     file = 'index.html' if self.path == '/' else self.path.lstrip('/')
                     base = os.path.realpath(current / 'frontend/dist')
                     target = os.path.realpath(os.path.join(base, file))
-                    if os.path.commonpath([base, target]) != base:
+                    # realpath で symlink と .. を解いた後、基準ディレクトリ配下か
+                    # prefix で確かめる (CodeQL が認識する SafeAccessCheck に合わせる)。
+                    if not target.startswith(base + os.sep):
                         self.send_error(404)
                         return
                     content = Path(target).read_bytes()
