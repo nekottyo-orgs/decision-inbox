@@ -285,7 +285,11 @@ def host_matches_allowed(host, allowed):
     elif host.count(':') == 1:
         hostname = host.rsplit(':', 1)[0]
     for item in allowed:
-        if ':' in item:
+        if item.startswith('[') and item.endswith(']'):
+            # ブラケット付き IPv6 は ']' で終わる要素だけをポート無しとして扱う
+            if hostname == item:
+                return True
+        elif ':' in item:
             if host == item:
                 return True
         elif hostname == item:

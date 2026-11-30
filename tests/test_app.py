@@ -378,6 +378,16 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{public}:9443'})[0], 403)
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public})[0], 403)
 
+        # ブラケット付き IPv6。']' で終わる要素はポート無しとしてホスト部だけで一致する
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:db8::1]')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::2]:8443'})[0], 403)
+
+        # ']:ポート' 付きの要素は Host 全体の完全一致
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:db8::1]:8443')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
+
     def test_static_allowlist_and_no_cors(self):
         for path in ['/.git/config', '/app.py', '/README.md', '/queue.sqlite3', '/../../app.py', '/%2e%2e/app.py', '/assets/%2e%2e/app.py']:
             with self.subTest(path=path):
