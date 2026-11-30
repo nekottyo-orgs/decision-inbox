@@ -3470,8 +3470,12 @@ CHECK_LIST_FIELDS = (
 )
 
 
-def check_list_data(db_path):
-    """Board が表示する項目だけを返す。env などの内部 mirror 設定は公開しない。"""
+def check_list_data(db_path, *, include_diagnostics=False):
+    """Board が表示する項目だけを返す。env などの内部 mirror 設定は公開しない。
+
+    CLI の `check list` は include_diagnostics=True で故障回数も返し、故障の診断表示を保つ。
+    HTTP API の既定の戻り値には含めない。
+    """
     with _check_readonly_db(db_path) as connection:
         if connection is None:
             return {'checks': []}
@@ -3480,7 +3484,7 @@ def check_list_data(db_path):
             return {'checks': []}
         latest_runs = _latest_check_runs(connection)
         rows = connection.execute(
-            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold '
+            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold, fault_count '
             'FROM checks ORDER BY enabled DESC, toml_order ASC, name ASC'
         ).fetchall()
         items = []
@@ -3488,6 +3492,8 @@ def check_list_data(db_path):
             item = {key: row[key] for key in CHECK_LIST_FIELDS}
             item['enabled'] = bool(item['enabled'])
             item['last_run'] = latest_runs.get(item['name'])
+            if include_diagnostics:
+                item['fault_count'] = row['fault_count']
             items.append(item)
         return {'checks': items}
 
@@ -3502,9 +3508,14 @@ def format_check_list(data):
         last_run = item['last_run'] or {}
         outcome = last_run.get('outcome') or '-'
         started = last_run.get('started_at') or '-'
+        # CLI は診断用に故障回数も表示する。HTTP API 向けの data はここを通らない。
+        if 'fault_count' in item:
+            faults = f" faults={item['fault_count']}/{item['fault_threshold']}"
+        else:
+            faults = f" fault_threshold={item['fault_threshold']}"
         lines.append(
             f"- {item['name']} [{state}] interval={item['interval']}s timeout={item['timeout']}s "
-            f"skill={item['skill']} last={outcome} ({started}) fault_threshold={item['fault_threshold']}"
+            f"skill={item['skill']} last={outcome} ({started}){faults}"
         )
     return '\n'.join(lines)
 
@@ -3821,7 +3832,7 @@ def main(argv=None):
                 print(json.dumps(result, ensure_ascii=False))
                 return exit_code
             if args.check_command == 'list':
-                data = check_list_data(args.db)
+                data = check_list_data(args.db, include_diagnostics=True)
                 print(json.dumps(data, ensure_ascii=False) if args.json else format_check_list(data))
                 return 0
             if args.limit < 1:
