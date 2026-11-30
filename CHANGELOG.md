@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.7](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.6...v0.0.7) - 2026-11-30
+
+- feat: CUE_WEB_ALLOWED_HOSTS で serve の許可 Host を拡張する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/73
+
 ## [v0.0.6](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.5...v0.0.6) - 2026-11-30
 
 - feat: Cue Board に check 設定の一覧 view を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/74
