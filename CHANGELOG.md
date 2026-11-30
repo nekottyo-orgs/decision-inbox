@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.0.6](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.5...v0.0.6) - 2026-11-30
+
+- feat: Cue Board に check 設定の一覧 view を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/74
+- feat: Cue タスクに claim (doing + claimed_by/claimed_at) を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/75
+- feat: Cue の起票済みイベントキーを照合する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/77
+
 ## [v0.0.5](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.4...v0.0.5) - 2026-11-29
 
 - fix: CodeQL の ReDoS と path injection 警告を解消する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/70
