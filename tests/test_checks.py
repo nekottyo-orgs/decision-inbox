@@ -1600,6 +1600,13 @@ for key in keys:
         # check list / check status の確認 (now + 500 時点で active_chk の遅延は (500 - 300) = 200s)
         lst = json.loads(self.cli('check', 'list', '--json').stdout)
         self.assertEqual({c['name'] for c in lst['checks']}, {'active_chk', 'disabled_chk', 'nohist_chk'})
+        default_list = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), 'check', 'list', '--json'],
+            capture_output=True, text=True, timeout=15,
+            env=self._cli_env({'DECISION_INBOX_DB': str(self.db)}),
+        )
+        self.assertEqual(default_list.returncode, 0, default_list.stderr)
+        self.assertEqual(json.loads(default_list.stdout), lst)
         lst_text = self.cli('check', 'list').stdout
         self.assertIn('active_chk', lst_text)
 
