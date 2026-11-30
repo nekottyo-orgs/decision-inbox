@@ -110,14 +110,16 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 ## check 由来タスクの滞留検出
 
-[TaskStagnation.lean](TaskStagnation.lean) は、`app.py check tick` が持つ滞留検出の行動を検査する。候補は check が起票した `todo` タスク (`event` / `fault`) で、通知そのもの (`kind=stagnation`) は候補にしない。候補の最古 age が閾値を厳密に超えたときだけ、無効設定では何もせず、未完了の通知が無ければ 1 件起票し、既にあれば起票せず同じタスクを更新する。境界 (`age = threshold`) と回復 (`age <= threshold`) では起票しない。起票後の次の tick も同じ候補が閾値超過なら更新だけになり、二件目は作られない。
+[TaskStagnation.lean](TaskStagnation.lean) は、`app.py check tick` が持つ滞留検出の行動を検査する。候補は check が起票した `todo` タスク (`event` / `fault`) で、通知そのもの (`kind=stagnation`) は候補にしない。候補の最古 age が閾値を厳密に超えたときだけ、無効設定では何もせず、未完了の通知が無ければ 1 件起票し、既にあれば起票せず同じタスクを更新する。境界 (`age = threshold`) と回復 (`age <= threshold`) では起票しない。起票後の次の tick も同じ候補が閾値超過なら更新だけになり、二件目は作られない。通知を `done` にした後は、done への遷移時刻から `thresholdSeconds` (再通知の間隔) 未満の間は起票せず (`suppress`)、間隔ちょうどから再起票する。未完了の通知がある間は再通知の間隔より「今ある通知の更新」を優先する。
 
 | モデル | 実装 |
 | --- | --- |
-| `decide` / `isExceeded` | `detect_task_stagnation` が `task_stagnation.enabled` と `threshold_seconds`、最古候補の age を照合し、`disabled` / `none` / `create` / `update` を決める |
+| `decide` / `isExceeded` / `withinRenotify` | `detect_task_stagnation` が `task_stagnation.enabled` と `threshold_seconds`、最古候補の age、未完了通知の有無、直近の done 通知からの経過を照合し、`disabled` / `none` / `create` / `update` / `suppressed` を決める |
 | `candidateAges` / `oldestCandidateAge` | `detect_task_stagnation` が `check_tasks.kind != 'stagnation'` と `tasks.lane='todo'` を結合し、`ct.created_at` の最古行を 1 件引く。`kind='stagnation'` は候補から外す |
 | `exceeded_without_notice_creates` | `tasks` と `check_tasks(kind='stagnation', needs_wake=1)` を同じ `BEGIN IMMEDIATE` で挿入する |
-| `exceeded_with_notice_updates` | 未完了の `kind='stagnation'` があれば `tasks.request` と `updated_at` だけを更新し、処理者が書く `remaining` は保持する。新規起票も再 wake もしない |
+| `exceeded_with_notice_updates` / `open_notice_updates_within_interval` | 未完了の `kind='stagnation'` があれば `tasks.request` と `updated_at` だけを更新し、処理者が書く `remaining` は保持する。新規起票も再 wake もしない |
+| `done_within_interval_suppresses` / `done_within_interval_no_create` | `check_tasks.kind='stagnation'` かつ `tasks.lane='done'` の `MAX(tasks.updated_at)` を done 時刻とし、`now - done_at < threshold_seconds` なら行を追加しない |
+| `done_after_interval_creates` | 経過 `>= threshold_seconds` なら同じ滞留状態に 1 件だけ起票する (境界は再起票側) |
 | `recovery_no_create` / `within_threshold_no_action` | age が閾値以下なら行を追加しない |
 
-前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age は `check_tasks.created_at` と tick 開始時刻の差で、タイムゾーン付き ISO 8601 の UTC 比較にする。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名など外部由来の文章を混ぜない。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。設定は `checks.toml` の `[task_stagnation]` (`enabled`、既定 `false`、`threshold_seconds`、既定 7200) で、既存の `tasks` / `check_tasks` の列や `PRAGMA user_version = 2` は変えない。閾値の境界、無効・未設定、回復、全 check の横断、manual タスクの除外、通知の自己除外、設定検証、通知の wake は `tests/test_stagnation.py` で検査する。OS の時計巻き戻りと `check_tasks.created_at` の破損はモデルの対象外。
+前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age は `check_tasks.created_at` と tick 開始時刻の差で、タイムゾーン付き ISO 8601 の UTC 比較にする。再通知の起点は `done` への遷移で進む `tasks.updated_at` で、専用の列や設定は持たず `threshold_seconds` を間隔に使う。done 時刻が読めないときは起票する側 (通知を落とさない)、未来のときは経過が負になるため抑止する側 (重複を出さない) に倒す。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名など外部由来の文章を混ぜない。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。設定は `checks.toml` の `[task_stagnation]` (`enabled`、既定 `false`、`threshold_seconds`、既定 7200) で、既存の `tasks` / `check_tasks` の列や `PRAGMA user_version = 2` は変えない。閾値の境界、無効・未設定、回復、全 check の横断、manual タスクの除外、通知の自己除外、done 後の再通知間隔、空の todo での tick、設定検証、通知の wake は `tests/test_stagnation.py` で検査する。OS の時計巻き戻り、`check_tasks.created_at` の破損、done 後に別 writer が同じ行の `updated_at` を進める場合はモデルの対象外 (後者は間隔を延ばす方向にだけ働く)。

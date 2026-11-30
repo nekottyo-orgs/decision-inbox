@@ -2602,6 +2602,7 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
     """check 由来の todo タスク (通知を除く) で最古の age が閾値を超えたら滞留通知を 1 件だけ保つ。
 
     無効設定・候補なし・閾値以内は何もしない。未完了の通知があれば新規起票せず内容だけ更新する。
+    直近の通知が done になり threshold_seconds 未満しか経っていなければ起票しない (再通知の間隔)。
     通知そのもの (kind=stagnation) は候補から外し、自己を滞留と誤認しない。
     """
     if not config['enabled']:
@@ -2657,6 +2658,29 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
                     (request, timestamp_after(open_notice['updated_at'], now_iso), open_notice['task_id']),
                 )
             return {'action': 'updated', 'task_id': open_notice['task_id'], 'oldest_task_id': oldest['task_id']}
+
+        # 再通知の間隔: 直近に done になった通知の完了時刻 (done への遷移で進む tasks.updated_at) から
+        # threshold_seconds 未満なら、同じ滞留状態に対して新しい通知を起票しない。専用の設定や列は持たない。
+        last_done = connection.execute(
+            '''SELECT MAX(t.updated_at) AS done_at
+               FROM check_tasks ct
+               JOIN tasks t ON t.id = ct.task_id
+               WHERE ct.kind = ? AND t.lane = 'done' ''',
+            (CHECK_STAGNATION_KIND,),
+        ).fetchone()
+        if last_done is not None and last_done['done_at']:
+            try:
+                since_done = float(now_ts) - _parse_iso_ts(last_done['done_at'])
+            except (TypeError, ValueError, OverflowError):
+                # done 時刻が読めないときは通知を落とさない側に倒す (起票する)
+                since_done = None
+            if since_done is not None and since_done < threshold:
+                return {
+                    'action': 'suppressed',
+                    'reason': 'renotify_interval',
+                    'last_done_at': last_done['done_at'],
+                    'oldest_task_id': oldest['task_id'],
+                }
 
         task_id = uuid.uuid4().hex
         connection.execute(
