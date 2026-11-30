@@ -104,6 +104,15 @@ theorem repeated_detection_does_not_create_second (cfg : Config) (age : Nat)
 /-- 最古 age は候補の最大 age になる。 -/
 theorem oldestCandidateAge_example : oldestCandidateAge [1, 100, 50] = some 100 := by decide
 
+/-- 例: candidateAges から oldestCandidateAge、decide までの全経路。 -/
+example :
+    decide ⟨true, 7200⟩
+      (oldestCandidateAge (candidateAges [
+        { inTodo := true, kind := .event, ageSeconds := 7201 },
+        { inTodo := true, kind := .fault, ageSeconds := 10 }
+      ])) false = .create := by
+  decide
+
 /-- 滞留通知は候補ではない。 -/
 theorem stagnation_notice_is_not_candidate :
     candidateAges [{ inTodo := true, kind := .stagnation, ageSeconds := 9999 }] = [] := rfl

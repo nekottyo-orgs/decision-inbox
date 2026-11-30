@@ -2630,11 +2630,10 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
         total = connection.execute(
             'SELECT COUNT(*) ' + candidate_sql, (CHECK_STAGNATION_KIND,),
         ).fetchone()[0]
+        # check 名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数だけにする。
         request = '\n'.join((
             f'threshold_seconds={threshold}',
             f'oldest_task_id={oldest["task_id"]}',
-            f'oldest_check={oldest["check_name"]}',
-            f'oldest_kind={oldest["kind"]}',
             f'oldest_created_at={oldest["created_at"]}',
             f'age_seconds={int(age)}',
             f'todo_check_tasks={int(total)}',
@@ -3648,9 +3647,13 @@ def run_check_tick(
                     break
 
         # (6.5) check 由来 todo タスクの滞留検出 (step (6) が ok の残り予算内で行う)
+        # 検出より先に終了時 wake の予算 (wake_pass_budget) を確保し、検出はその手前までに制限する。
+        # 確保分しか残っていない tick では検出を次の tick に回す (候補は残るので通知は失われない)。
         stagnation_failed = None
+        end_wake_reserve = max(0.0, float(wake_pass_budget))
+        stagnation_deadline = end_work_deadline - end_wake_reserve
         if tick_status == 'ok':
-            stagnation_rem = end_work_deadline - mono_fn()
+            stagnation_rem = stagnation_deadline - mono_fn()
             if stagnation_rem > 0:
                 stagnation_busy_ms = min(
                     max(0, int(commit_busy_timeout_ms)), max(0, int(stagnation_rem * 1000)),
