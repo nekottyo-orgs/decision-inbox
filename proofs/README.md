@@ -117,7 +117,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `decide` / `isExceeded` | `detect_task_stagnation` が `task_stagnation.enabled` と `threshold_seconds`、最古候補の age を照合し、`disabled` / `none` / `create` / `update` を決める |
 | `candidateAges` / `oldestCandidateAge` | `detect_task_stagnation` が `check_tasks.kind != 'stagnation'` と `tasks.lane='todo'` を結合し、`ct.created_at` の最古行を 1 件引く。`kind='stagnation'` は候補から外す |
 | `exceeded_without_notice_creates` | `tasks` と `check_tasks(kind='stagnation', needs_wake=1)` を同じ `BEGIN IMMEDIATE` で挿入する |
-| `exceeded_with_notice_updates` | 未完了の `kind='stagnation'` があれば `tasks.request` / `remaining` / `updated_at` だけを更新し、新規起票も再 wake もしない |
+| `exceeded_with_notice_updates` | 未完了の `kind='stagnation'` があれば `tasks.request` と `updated_at` だけを更新し、処理者が書く `remaining` は保持する。新規起票も再 wake もしない |
 | `recovery_no_create` / `within_threshold_no_action` | age が閾値以下なら行を追加しない |
 
-前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age は `check_tasks.created_at` と tick 開始時刻の差で、タイムゾーン付き ISO 8601 の UTC 比較にする。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名など外部由来の文章を混ぜない。設定は `checks.toml` の `[task_stagnation]` (`enabled`、既定 `false`、`threshold_seconds`、既定 7200) で、既存の `tasks` / `check_tasks` の列や `PRAGMA user_version = 2` は変えない。閾値の境界、無効・未設定、回復、全 check の横断、manual タスクの除外、通知の自己除外、設定検証、通知の wake は `tests/test_stagnation.py` で検査する。OS の時計巻き戻りと `check_tasks.created_at` の破損はモデルの対象外。
+前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age は `check_tasks.created_at` と tick 開始時刻の差で、タイムゾーン付き ISO 8601 の UTC 比較にする。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名など外部由来の文章を混ぜない。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。設定は `checks.toml` の `[task_stagnation]` (`enabled`、既定 `false`、`threshold_seconds`、既定 7200) で、既存の `tasks` / `check_tasks` の列や `PRAGMA user_version = 2` は変えない。閾値の境界、無効・未設定、回復、全 check の横断、manual タスクの除外、通知の自己除外、設定検証、通知の wake は `tests/test_stagnation.py` で検査する。OS の時計巻き戻りと `check_tasks.created_at` の破損はモデルの対象外。

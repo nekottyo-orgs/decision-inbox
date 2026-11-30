@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import (
@@ -124,12 +125,14 @@ class TaskStagnationTests(unittest.TestCase):
         self.assertTrue(any(c['kind'] == 'stagnation' and c['task_id'] == notice['id'] for c in delivered))
 
         first_updated = notice['updated_at']
+        Store(self.db).update_task(notice['id'], {'remaining': 'worker progress'})
         _, delivered2 = self.tick(1_700_000_001.0)
         notices2 = self.notices()
         self.assertEqual(len(notices2), 1)
         self.assertEqual(notices2[0]['id'], notice['id'], 'a second tick must not create another notice')
         self.assertIn('age_seconds=7202', notices2[0]['request'])
         self.assertGreater(notices2[0]['updated_at'], first_updated)
+        self.assertEqual(notices2[0]['remaining'], 'worker progress', 'detector must not overwrite worker progress')
         self.assertFalse(any(c['kind'] == 'stagnation' for c in delivered2), 'update must not re-wake the task')
 
     # --- 完了条件: 回復したら起票しない ---
@@ -199,6 +202,35 @@ class TaskStagnationTests(unittest.TestCase):
         notices = self.notices()
         self.assertEqual([row['id'] for row in notices], ['old-notice'])
         self.assertEqual(notices[0]['request'], '')
+
+    def test_detection_failure_keeps_end_wake_and_is_reported_as_failed(self):
+        self.commit_config(self.stagnation_config(threshold=1))
+        self.seed_check_task('old-event', 1_700_000_000.0 - 10)
+        wake_calls = []
+        prune_calls = []
+        from app import prune_check_history as orig_prune
+        from app import run_wake_pass as orig_wake
+
+        def spy_wake(*args, **kwargs):
+            wake_calls.append(kwargs)
+            return orig_wake(*args, **kwargs)
+
+        def spy_prune(*args, **kwargs):
+            prune_calls.append(kwargs)
+            return orig_prune(*args, **kwargs)
+
+        with mock.patch('app.detect_task_stagnation', side_effect=sqlite3.OperationalError('boom')), \
+                mock.patch('app.run_wake_pass', side_effect=spy_wake), \
+                mock.patch('app.prune_check_history', side_effect=spy_prune):
+            body, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1_700_000_000.0,
+                deliver_fn=lambda candidate, timeout: True,
+            )
+        self.assertEqual((rc, body['status']), (1, 'failed'))
+        self.assertIn('boom', body['error'])
+        self.assertEqual(len(wake_calls), 2, 'the end-of-tick wake must still run after detector failure')
+        self.assertEqual(len(prune_calls), 1, 'pruning must still run after detector failure')
 
     # --- config の検査 ---
 

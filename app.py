@@ -64,8 +64,8 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
 
-def timestamp_after(previous):
-    current = utc_now()
+def timestamp_after(previous, current=None):
+    current = utc_now() if current is None else current
     if current <= previous:
         with suppress(ValueError):
             return (datetime.fromisoformat(previous) + timedelta(microseconds=1)).isoformat(timespec='microseconds')
@@ -2642,7 +2642,7 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
         remaining = f'oldest={oldest["task_id"]} age={int(age)}s todo={int(total)}'[:TASK_LIMITS['remaining']]
 
         open_notice = connection.execute(
-            '''SELECT t.id AS task_id, t.request, t.remaining
+            '''SELECT t.id AS task_id, t.request, t.updated_at
                FROM check_tasks ct
                JOIN tasks t ON t.id = ct.task_id
                WHERE ct.kind = ? AND t.lane != 'done'
@@ -2650,10 +2650,12 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
         if open_notice is not None:
-            if open_notice['request'] != request or open_notice['remaining'] != remaining:
+            # 通知本文は detector が所有するが、remaining は処理者の進捗なので上書きしない。
+            # updated_at は同時に別 writer が進めていても巻き戻さない。
+            if open_notice['request'] != request:
                 connection.execute(
-                    'UPDATE tasks SET request=?, remaining=?, updated_at=? WHERE id=?',
-                    (request, remaining, now_iso, open_notice['task_id']),
+                    'UPDATE tasks SET request=?, updated_at=? WHERE id=?',
+                    (request, timestamp_after(open_notice['updated_at'], now_iso), open_notice['task_id']),
                 )
             return {'action': 'updated', 'task_id': open_notice['task_id'], 'oldest_task_id': oldest['task_id']}
 
@@ -3646,6 +3648,7 @@ def run_check_tick(
                     break
 
         # (6.5) check 由来 todo タスクの滞留検出 (step (6) が ok の残り予算内で行う)
+        stagnation_failed = None
         if tick_status == 'ok':
             stagnation_rem = end_work_deadline - mono_fn()
             if stagnation_rem > 0:
@@ -3658,9 +3661,10 @@ def run_check_tick(
                         busy_timeout_ms=stagnation_busy_ms,
                     )
                 except sqlite3.Error as db_error:
+                    # 任意の検出失敗で、確定済み check タスクの終了時 wake まで落とさない。
+                    # 失敗は tick の最終 status に残す。
                     print(f'error: failed to detect task stagnation for check tick {tick_id}: {db_error}', file=sys.stderr)
-                    tick_status = 'failed'
-                    tick_exit_code = 1
+                    stagnation_failed = str(db_error)
 
         # (7) tick 終了時 wake と (8) prune (step (6) が aborted / failed の場合は飛ばす。
         # end 側の任意作業は tick の残り budget (finalize 予約を除く) 内に制限する)
@@ -3690,10 +3694,15 @@ def run_check_tick(
                     deadline=end_work_deadline, mono_fn=mono_fn,
                 )
 
+        if stagnation_failed is not None and tick_status == 'ok':
+            tick_status = 'failed'
+            tick_exit_code = 1
+
         # (9) check_ticks を最終 status に UPDATE (DB 待ちも公称 tick_deadline 内に制限)
         return _finalize_tick(
             tick_status, tick_exit_code, checks_deferred,
             end_wake_skipped=end_wake_skipped_by_budget,
+            error_msg=stagnation_failed if stagnation_failed is not None and tick_status == 'failed' else None,
         )
     finally:
         with suppress(OSError):

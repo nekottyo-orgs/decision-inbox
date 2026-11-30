@@ -45,8 +45,8 @@ structure TaskRecord where
 def candidateAges (tasks : List TaskRecord) : List Nat :=
   (tasks.filter (fun t => t.inTodo && t.kind != .stagnation)).map (fun t => t.ageSeconds)
 
-/-- 2 つの age の小さい方。 -/
-def minAge (a b : Nat) : Nat := if a ≤ b then a else b
+/-- 2 つの age の大きい方。 -/
+def maxAge (a b : Nat) : Nat := if a ≤ b then b else a
 
 /-- 候補の最古 age。候補が無ければ none。 -/
 def oldestCandidateAge : List Nat → Option Nat
@@ -54,7 +54,7 @@ def oldestCandidateAge : List Nat → Option Nat
   | a :: rest =>
       match oldestCandidateAge rest with
       | none => some a
-      | some b => some (minAge a b)
+      | some b => some (maxAge a b)
 
 /-- 無効設定では、候補があっても何もしない。 -/
 theorem disabled_no_action (cfg : Config) (age : Option Nat) (noticeOpen : Bool)
@@ -100,6 +100,9 @@ theorem repeated_detection_does_not_create_second (cfg : Config) (age : Nat)
     decide cfg (some age) false = .create ∧ decide cfg (some age) true = .update := by
   exact ⟨exceeded_without_notice_creates cfg age hEnabled h,
          exceeded_with_notice_updates cfg age hEnabled h⟩
+
+/-- 最古 age は候補の最大 age になる。 -/
+theorem oldestCandidateAge_example : oldestCandidateAge [1, 100, 50] = some 100 := by decide
 
 /-- 滞留通知は候補ではない。 -/
 theorem stagnation_notice_is_not_candidate :
