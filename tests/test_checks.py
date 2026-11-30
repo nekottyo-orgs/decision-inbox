@@ -1621,6 +1621,22 @@ for key in keys:
         self.assertIn('last_ok_tick_at:', st_text)
         self.assertIn('active_chk', st_text)
 
+    def test_check_list_cli_keeps_fault_count_while_default_data_omits_it(self):
+        self.commit_config(
+            '[[checks]]\nname = "flaky"\ninterval = 60\ncommand = "scripts/fail.sh"\ntimeout = 10\nskill = "s"\nfault_threshold = 3\n',
+            {'scripts/fail.sh': '#!/bin/sh\nexit 1\n'},
+        )
+        self.cli('check', 'tick', '--config', str(self.config), env_extra={'CUE_CHECK_NOW': '1700000000'})
+
+        text = self.cli('check', 'list').stdout
+        self.assertIn('faults=1/3', text)
+        data = json.loads(self.cli('check', 'list', '--json').stdout)
+        self.assertEqual(data['checks'][0]['fault_count'], 1)
+
+        # HTTP API が使う既定の戻り値には故障回数を含めない
+        public = check_list_data(self.db)
+        self.assertNotIn('fault_count', public['checks'][0])
+
     def test_mirror_sync_disables_removed_and_disabled_checks_preserving_history(self):
         self.commit_config(
             '[[checks]]\nname = "keep"\ninterval = 60\ncommand = "scripts/fail.sh"\ntimeout = 10\nskill = "s"\nfault_threshold = 5\n'

@@ -238,6 +238,22 @@
 .board-card[aria-current="true"] { border-color: var(--b-line2); background: var(--b-sel); }
 .board-card-title { display: block; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
 .board-card-meta { display: block; margin-top: 3px; color: var(--b-fg2); font-size: 11.5px; overflow-wrap: anywhere; }
+.board-checks { overflow-x: auto; border: 1px solid var(--b-line); border-radius: 8px; background: var(--b-subtle); }
+.board-checks table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.board-checks th { padding: 8px 10px; border-bottom: 1px solid var(--b-line); color: var(--b-fg3); font-size: 11px; font-weight: 600; text-align: left; white-space: nowrap; }
+.board-checks td { padding: 9px 10px; border-top: 1px solid var(--b-line); vertical-align: top; }
+.board-checks tbody tr:first-child td { border-top: none; }
+.board-check-name { font-weight: 600; white-space: nowrap; }
+.board-check-command { display: block; max-width: 36ch; overflow-wrap: anywhere; color: var(--b-fg); }
+.board-check-state { display: inline-block; padding: 0 6px; border: 1px solid currentColor; border-radius: 4px; font-size: 10.5px; line-height: 1.8; }
+.board-check-state.on { color: var(--b-green); }
+.board-check-state.off { color: var(--b-fg3); }
+.board-check-run { display: flex; flex-direction: column; gap: 2px; white-space: nowrap; }
+.board-check-outcome { font-family: ui-monospace, monospace; font-size: 11.5px; }
+.board-check-outcome.ok { color: var(--b-green); }
+.board-check-outcome.warn { color: var(--b-amber); }
+.board-check-outcome.fail { color: var(--b-red); }
+.board-check-exit, .board-check-none { color: var(--b-fg3); font-size: 11px; }
 .board-timeline { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--b-line); border-radius: 8px; background: var(--b-subtle); }
 .board-timeline h3 { margin: 0 0 8px; font-size: 13px; }
 .board-timeline ol { list-style: none; margin: 0; padding: 0; }
