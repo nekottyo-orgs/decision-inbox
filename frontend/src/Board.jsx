@@ -10,6 +10,8 @@ const CLASS_LABELS = {expected: '想定内', unexpected: '想定外'};
 
 const timeText = value => new Intl.DateTimeFormat('ja-JP', {hour: '2-digit', minute: '2-digit'}).format(new Date(value));
 const shortId = value => value && value.length > 12 ? `${value.slice(0, 8)}…` : value;
+const secondsText = value => `${Number(value)}s`;
+const outcomeClass = outcome => outcome?.startsWith('failed_') ? 'fail' : outcome === 'aborted' ? 'warn' : 'ok';
 const allTasks = lanes => lanes.flatMap(lane => lane.tasks);
 
 async function fetchJson(path, body) {
@@ -270,7 +272,52 @@ function Thread({taskId, lanes, onOpenDecision}) {
   </div>;
 }
 
-export default function Board({board, lanes, decisions, loading, error, onOpenDecision}) {
+// checks テーブルの鏡と check_runs の直近実行を読み取り専用で並べる。設定はここから変えない
+function CheckList({checks, loading, error}) {
+  if (error && !checks.length) return <p className="board-empty" role="alert">{error}</p>;
+  if (loading && !checks.length) return <p className="board-empty">check の設定を読み込んでいます。</p>;
+  if (!checks.length) return <p className="board-empty">この DB に登録されている check はありません。</p>;
+  return <div className="board-checks">
+    {error && <p className="board-post-error" role="alert">{error}</p>}
+    <table>
+      <thead>
+        <tr>
+          <th>name</th>
+          <th>enabled</th>
+          <th>interval</th>
+          <th>command</th>
+          <th>skill</th>
+          <th>timeout</th>
+          <th>fault_threshold</th>
+          <th>last run</th>
+        </tr>
+      </thead>
+      <tbody>
+        {checks.map(item => {
+          const run = item.last_run;
+          return <tr key={item.name}>
+            <td className="mono board-check-name">{item.name}</td>
+            <td><span className={`board-check-state ${item.enabled ? 'on' : 'off'}`}>{item.enabled ? 'enabled' : 'disabled'}</span></td>
+            <td className="mono">{secondsText(item.interval)}</td>
+            <td><code className="mono board-check-command">{item.command}</code></td>
+            <td>{item.skill || '—'}</td>
+            <td className="mono">{secondsText(item.timeout)}</td>
+            <td className="mono">{item.fault_threshold}</td>
+            <td>{run
+              ? <span className="board-check-run">
+                  <time dateTime={run.started_at}>{dateText(run.started_at)}</time>
+                  <span className={`board-check-outcome ${outcomeClass(run.outcome)}`}>{run.outcome}</span>
+                  {run.exit_code !== null && <span className="board-check-exit">exit {run.exit_code}</span>}
+                </span>
+              : <span className="board-check-none">実行履歴なし</span>}</td>
+          </tr>;
+        })}
+      </tbody>
+    </table>
+  </div>;
+}
+
+export default function Board({board, lanes, decisions, checks = [], checksLoading = false, checksError = '', loading, error, onOpenDecision}) {
   const [view, setView] = useState('activity');
   const [selectedRun, setSelectedRun] = useState(null);
   const [threadTask, setThreadTask] = useState(null);
@@ -298,6 +345,9 @@ export default function Board({board, lanes, decisions, loading, error, onOpenDe
         <button type="button" className="board-nav" aria-selected={view === 'runs'} onClick={() => setView('runs')}>
           runs<span className="board-count">{board ? board.runs.filter(run => !run.closed_at).length : 0}</span>
         </button>
+        <button type="button" className="board-nav" aria-selected={view === 'checks'} onClick={() => setView('checks')}>
+          checks<span className="board-count">{checks.length}</span>
+        </button>
       </nav>
       <div className="board-side-label">channels (依頼)</div>
       <div className="board-chans">
@@ -318,8 +368,12 @@ export default function Board({board, lanes, decisions, loading, error, onOpenDe
       </div>
     </aside>
     <main className="board-main">
-      {error && <p className="board-post-error" role="alert">{error}</p>}
-      {!board ? <p className="board-empty">{loading ? '読み込んでいます。' : '表示するデータがありません。'}</p>
+      {error && view !== 'checks' && <p className="board-post-error" role="alert">{error}</p>}
+      {view === 'checks' ? <>
+          <h2 className="board-view-title">checks <span>— checks テーブルの設定と直近の実行 (読み取り専用)</span></h2>
+          <CheckList checks={checks} loading={checksLoading} error={checksError} />
+        </>
+        : !board ? <p className="board-empty">{loading ? '読み込んでいます。' : '表示するデータがありません。'}</p>
         : view === 'activity' ? <>
             <h2 className="board-view-title">activity <span>— 全依頼横断の最新</span></h2>
             <Activity board={board} lanes={lanes} decisions={decisions} onOpenThread={openThread} onOpenDecision={onOpenDecision} />

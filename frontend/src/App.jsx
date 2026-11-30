@@ -34,6 +34,7 @@ export default function App() {
       ? new URLSearchParams(window.location.search).get('view') : 'decisions',
     lanes: [], taskChanges: {}, tasksLoading: true, taskError: '',
     board: null, boardLoading: true, boardError: '',
+    checks: [], checksLoading: true, checksError: '',
   });
   const current = useRef(state);
   current.current = state;
@@ -57,6 +58,15 @@ export default function App() {
     async function refresh() {
       if (refreshing.current || saving.current) return;
       refreshing.current = true;
+      // task / board / checks まで取得を終えるまでフラグを保持し、次のポーリングと重ねない。
+      // 古い /api/checks 応答が新しい表示を後から上書きするのを防ぐ。
+      try {
+        await refreshAll();
+      } finally {
+        refreshing.current = false;
+      }
+    }
+    async function refreshAll() {
       const requestedVersion = version.current;
       try {
         const data = await api('/api/decisions');
@@ -107,7 +117,7 @@ export default function App() {
       } catch {
         if (active) setState(previous => ({...previous, loading: false, errorKind: 'load',
           error: '案件を読み込めませんでした。表示中の内容と入力は保持しています。接続を確認してください。自動で再試行します。'}));
-      } finally { refreshing.current = false; }
+      }
       // task の失敗で判断の表示を止めない
       try {
         const data = await api('/api/tasks');
@@ -134,6 +144,15 @@ export default function App() {
       } catch {
         if (active) setState(previous => ({...previous, boardLoading: false,
           boardError: '所属記録を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
+      }
+      // checks の失敗でも判断・task・board の表示を止めない
+      try {
+        const data = await api('/api/checks');
+        if (!active) return;
+        setState(previous => ({...previous, checks: data.checks, checksLoading: false, checksError: ''}));
+      } catch {
+        if (active) setState(previous => ({...previous, checksLoading: false,
+          checksError: 'check の設定を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
       }
     }
     refresh();
@@ -276,6 +295,7 @@ export default function App() {
     board={<TaskBoard lanes={state.lanes} changes={state.taskChanges} loading={state.tasksLoading} onOpenDecision={openDecision} />}
     boardUnread={state.board?.unread || null}
     boardView={<Board board={state.board} lanes={state.lanes} decisions={state.cases}
+      checks={state.checks} checksLoading={state.checksLoading} checksError={state.checksError}
       loading={state.boardLoading} error={state.boardError} onOpenDecision={openDecision} />}
   />;
 }
