@@ -252,7 +252,8 @@ sys.exit(2)
         res_status = self.cli('check', 'status', '--json')
         self.assertEqual(res_status.returncode, 0, res_status.stderr)
         self.assertIsNone(json.loads(res_status.stdout)['last_ok_tick_at'])
-        res_keys = self.cli('check', 'event-keys', '--check', 'c1', stdin='["sample"]')
+        res_keys = self.cli('check', 'event-keys', '--check', 'c1', stdin='["sample"]',
+                            env_extra={'DECISION_INBOX_DB': '~cue_test_nonexistent_user/decisions.sqlite3'})
         self.assertEqual(res_keys.returncode, 0, res_keys.stderr)
         self.assertEqual(json.loads(res_keys.stdout), [])
         self.assertFalse(self.db.exists())
@@ -1137,7 +1138,7 @@ sys.exit(2)
         alias.symlink_to(self.db)
         with contextlib.closing(sqlite3.connect(decoy)) as conn, conn:
             conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
-                            VALUES('other', 'recovery', 'event', 'k20', 's', '')""")
+                            VALUES('other', '-recovery', 'event', 'k20', 's', '')""")
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("""CREATE TRIGGER reject_k10 BEFORE INSERT ON check_tasks WHEN NEW.dedup_key='k10'
                             BEGIN SELECT RAISE(ABORT, 'test rollback'); END""")
@@ -1147,7 +1148,7 @@ assert env['CUE_CHECK_DB'] == env['EXPECTED_DB']
 keys = [f'k{i:02d}' for i in range(21)]
 lookup = subprocess.run(
     [env['CUE_CHECK_PYTHON'], env['CUE_CHECK_CLI'], '--db', env['CUE_CHECK_DB'],
-     'check', 'event-keys', '--check', env['CUE_CHECK_NAME']],
+     'check', 'event-keys', '--check=' + env['CUE_CHECK_NAME']],
     input=json.dumps(keys), capture_output=True, text=True, check=True,
 )
 confirmed = set(json.loads(lookup.stdout))
@@ -1156,7 +1157,7 @@ for key in keys:
         print(json.dumps({'key': key, 'title': key, 'body': ''}))
 '''
         self.commit_config(
-            '[[checks]]\nname = "recovery"\ninterval = 60\ncommand = "scripts/check.sh"\ntimeout = 10\nskill = "s"\n'
+            '[[checks]]\nname = "-recovery"\ninterval = 60\ncommand = "scripts/check.sh"\ntimeout = 10\nskill = "s"\n'
             '[checks.env]\nCUE_CHECK_PYTHON = "wrong"\nCUE_CHECK_CLI = "wrong"\nCUE_CHECK_NAME = "wrong"\n'
             f'CUE_CHECK_DB = {json.dumps(str(decoy))}\nEXPECTED_DB = {json.dumps(str(self.db.resolve()))}\n',
             {'scripts/check.sh': '#!/bin/sh\nexec "$CUE_CHECK_PYTHON" scripts/events.py\n', 'scripts/events.py': script},
@@ -1185,13 +1186,13 @@ for key in keys:
         Store(self.db).reconcile_lane(task['task_id'], 'done')
 
         def lookup(name, db=self.db):
-            result = self.cli('check', 'event-keys', '--check', name, db=db, stdin='["k19","k00","k20","k19"]')
+            result = self.cli('check', 'event-keys', f'--check={name}', db=db, stdin='["k19","k00","k20","k19"]')
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-        self.assertEqual(lookup('recovery'), ['k19', 'k00'])
+        self.assertEqual(lookup('-recovery'), ['k19', 'k00'])
         self.assertEqual(lookup('other'), [])
-        self.assertEqual(lookup('recovery', decoy), ['k20'])
+        self.assertEqual(lookup('-recovery', decoy), ['k20'])
         last = tick(1700000200)
         self.assertEqual(last.returncode, 0, last.stderr)
         self.assertEqual(self.query_all('SELECT dedup_key FROM check_tasks ORDER BY dedup_key'),
@@ -1204,6 +1205,20 @@ for key in keys:
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('error', json.loads(result.stderr))
                 self.assertFalse(self.db.exists())
+
+    def test_event_key_lookup_requires_explicit_db(self):
+        ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('other', 'sample', 'event', 'k20', 's', '')""")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), 'check', 'event-keys', '--check', 'sample'],
+            input='["k20"]', capture_output=True, text=True, timeout=15,
+            env=self._cli_env({'DECISION_INBOX_DB': str(self.db)}),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('--db', json.loads(result.stderr)['error'])
 
     def test_dedup_boundaries_and_20_cap_does_not_consume_suppressed(self):
         # 25 件出す script (k0..k24)

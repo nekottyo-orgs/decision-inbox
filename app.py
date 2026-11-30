@@ -3626,7 +3626,7 @@ def format_check_status(data):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Local decision inbox')
-    parser.add_argument('--db', type=Path, default=default_db())
+    parser.add_argument('--db', type=Path)
     commands = parser.add_subparsers(dest='command', required=True)
     serve = commands.add_parser('serve')
     serve.add_argument('--port', type=int, default=4317)
@@ -3801,6 +3801,10 @@ def main(argv=None):
         group.add_argument('--token-file', type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.db is None:
+            if args.command == 'check' and args.check_command == 'event-keys':
+                raise AppError(400, '起票済みのキーを照合する DB を --db で指定してください')
+            args.db = default_db()
         if args.command == 'hooks':
             # Store を開かない。対応版かを確かめるだけの呼び出しで DB を作ったり移行したりしないため
             hook = pre_add_hook()
