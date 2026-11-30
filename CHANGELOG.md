@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.5](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.4...v0.0.5) - 2026-11-29
+
+- fix: CodeQL の ReDoS と path injection 警告を解消する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/70
+- chore(deps): @astryxdesign/core と theme-neutral を 0.7.17 に同時更新する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/72
+
 ## [v0.0.4](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.3...v0.0.4) - 2026-11-28
 
 - chore: Dependabot cooldown 7d と workflow lockfile への統一 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/63
