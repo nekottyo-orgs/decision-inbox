@@ -3436,7 +3436,9 @@ def run_check_tick(
 def _check_readonly_db(db_path):
     """読み取り専用の接続。WAL 切替・DDL・DB 新規作成を行わない。"""
     target = _resolve_check_db_path(db_path)
-    if not target.exists():
+    try:
+        target.stat()
+    except (FileNotFoundError, NotADirectoryError):
         yield None
         return
     connection = sqlite3.connect(target.as_uri() + '?mode=ro', timeout=5.0, uri=True)

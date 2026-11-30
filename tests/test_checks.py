@@ -1206,6 +1206,21 @@ for key in keys:
                 self.assertIn('error', json.loads(result.stderr))
                 self.assertFalse(self.db.exists())
 
+    @unittest.skipIf(os.geteuid() == 0, 'root ではディレクトリのアクセスを拒否できない')
+    def test_event_key_lookup_reports_an_inaccessible_db(self):
+        restricted_dir = self.db.parent / 'restricted'
+        restricted_dir.mkdir()
+        restricted_db = restricted_dir / 'cue.sqlite3'
+        ensure_check_schema(restricted_db)
+        restricted_dir.chmod(0o000)
+        try:
+            result = self.cli('check', 'event-keys', '--check', 'sample', db=restricted_db, stdin='["k"]')
+        finally:
+            restricted_dir.chmod(0o700)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('error', json.loads(result.stderr))
+
     def test_event_key_lookup_requires_explicit_db(self):
         ensure_check_schema(self.db)
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
