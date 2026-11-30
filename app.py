@@ -24,7 +24,8 @@ import tomllib
 from urllib.parse import unquote, urlsplit
 import uuid
 
-ROOT = Path(__file__).resolve().parent
+APP_PATH = Path(__file__).resolve()
+ROOT = APP_PATH.parent
 MAX_BODY = 131072
 ASSETS = {'/assets/demo-flow.svg': ('assets/demo-flow.svg', 'image/svg+xml')}
 LANES = {'todo': '未着手', 'human_decision': '人の判断待ち', 'worker': 'worker 作業中', 'human_action': '人の操作待ち', 'done': '完了'}
@@ -2586,7 +2587,7 @@ def _drain_pipe(stream, limit, state):
 
 
 def run_check_command(
-    chk, config_dir, tick_deadline, *,
+    chk, config_dir, tick_deadline, *, db_path,
     mono_fn=time.monotonic, kill_grace=CHECK_KILL_GRACE_SEC,
     cleanup_deadline=None, launch_state=None,
 ):
@@ -2603,7 +2604,14 @@ def run_check_command(
       cleanup_deadline 内に収め、後続の commit 予約予算を圧迫しない。
     - KeyboardInterrupt 等の割り込み時は、tick lock 解放前にプロセスグループを上限付きで終了・回収してから再送出する。
     """
-    cmd_env = {**os.environ, **chk['env']}
+    cmd_env = {
+        **os.environ,
+        **chk['env'],
+        'CUE_CHECK_PYTHON': sys.executable,
+        'CUE_CHECK_CLI': str(APP_PATH),
+        'CUE_CHECK_DB': str(db_path),
+        'CUE_CHECK_NAME': chk['name'],
+    }
     cmd_mono_start = mono_fn()
     if cmd_mono_start >= tick_deadline:
         if launch_state is not None:
@@ -3350,7 +3358,7 @@ def run_check_tick(
                 actual_started_iso = now_iso_fn()
                 launch_state = {'refused': False}
                 exit_code, raw_stdout, raw_stderr, timed_out, aborted = run_check_command(
-                    chk, config_dir, exec_deadline,
+                    chk, config_dir, exec_deadline, db_path=db_path,
                     mono_fn=mono_fn, kill_grace=kill_grace,
                     cleanup_deadline=commit_start_deadline, launch_state=launch_state,
                 )
@@ -3439,6 +3447,25 @@ def _check_readonly_db(db_path):
 
 def _table_exists(connection, name):
     return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def check_event_keys(db_path, check_name, keys):
+    with _check_readonly_db(db_path) as connection:
+        if connection is None:
+            return []
+        connection.execute('BEGIN')
+        if not _table_exists(connection, 'check_tasks'):
+            return []
+        # 完了後も照合するため、起票時に確定した行をタスクの lane によらず読む。
+        confirmed = []
+        for key in dict.fromkeys(keys):
+            row = connection.execute(
+                "SELECT 1 FROM check_tasks WHERE check_name=? AND kind='event' AND dedup_key=? LIMIT 1",
+                (check_name, key),
+            ).fetchone()
+            if row is not None:
+                confirmed.append(key)
+        return confirmed
 
 
 def check_list_data(db_path):
@@ -3766,6 +3793,8 @@ def main(argv=None):
     check_status = check_commands.add_parser('status', help='tick 履歴・未通知タスク・遅延などの稼働状態を表示する')
     check_status.add_argument('--limit', type=int, default=20, help='直近 tick 表示件数 (既定 20)')
     check_status.add_argument('--json', action='store_true', help='JSON で出力する')
+    check_event_lookup = check_commands.add_parser('event-keys', help='標準入力の JSON 配列から起票済みのイベントキーを返す')
+    check_event_lookup.add_argument('--check', required=True, help='照合するチェック名')
     for sub in (complete, report, renew):
         group = sub.add_mutually_exclusive_group(required=True)
         group.add_argument('--token')
@@ -3791,6 +3820,17 @@ def main(argv=None):
             if args.check_command == 'list':
                 data = check_list_data(args.db)
                 print(json.dumps(data, ensure_ascii=False) if args.json else format_check_list(data))
+                return 0
+            if args.check_command == 'event-keys':
+                if not args.check.strip() or '\x00' in args.check or _has_surrogate(args.check):
+                    raise AppError(400, '--check に空白以外の文字を含むチェック名を指定してください')
+                try:
+                    keys = json.load(sys.stdin)
+                except (ValueError, RecursionError):
+                    keys = None
+                if not isinstance(keys, list) or any(not isinstance(key, str) or not CHECK_KEY_RE.fullmatch(key) for key in keys):
+                    raise AppError(400, '標準入力にはイベントキーの JSON 配列を指定してください')
+                print(json.dumps(check_event_keys(args.db, args.check, keys)))
                 return 0
             if args.limit < 1:
                 raise AppError(400, '--limit は 1 以上の整数を指定してください')
