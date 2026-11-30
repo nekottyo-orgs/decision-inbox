@@ -216,6 +216,13 @@ class HTTPTests(unittest.TestCase):
             self.thread.join(timeout=3)
             self.server = None
 
+    def start_with_env(self, **env):
+        """server は起動時に許可 Host を読むので、CUE_WEB_ALLOWED_HOSTS を変えるときは起動し直す"""
+        self.stop()
+        base = {key: value for key, value in os.environ.items() if key != 'CUE_WEB_ALLOWED_HOSTS'}
+        with patch.dict(os.environ, {**base, **env}, clear=True):
+            self.start()
+
     def request(self, method, path, payload=None, headers=None, raw=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         try:
@@ -362,6 +369,42 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(Store(self.db).list(), [])
         origin = {'Origin': f'http://127.0.0.1:{self.port}'}
         self.assertEqual(self.request('POST', '/api/decisions', request_payload(), origin)[0], 201)
+
+    def test_web_allowed_hosts_env_adds_hosts_without_changing_default(self):
+        public = 'cue.example.ts.net'
+        # 未設定では公開ホスト名を従来どおり拒否する
+        self.start_with_env()
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{public}:8443'})[0], 403)
+
+        # カンマ区切りの複数要素。ポート無しはホスト部だけで一致する
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS=f'other.example, {public}')
+        public_host = f'{public}:8443'
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public_host})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': 'other.example:4317'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public_host, 'Origin': f'https://{public_host}'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public_host, 'Origin': f'http://{public_host}'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public_host, 'Origin': f'https://{public}'})[0], 403)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': 'unlisted.example:8443'})[0], 403)
+        # localhost 系の Origin 検証は変えない (https は追加しない)
+        local = f'localhost:{self.port}'
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': local, 'Origin': f'http://{local}'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': local, 'Origin': f'https://{local}'})[0], 403)
+
+        # ポート付きの要素は Host 全体の完全一致
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS=f'{public}:8443')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public_host})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{public}:9443'})[0], 403)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public})[0], 403)
+
+        # ブラケット付き IPv6。']' で終わる要素はポート無しとしてホスト部だけで一致する
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:db8::1]')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::2]:8443'})[0], 403)
+
+        # ']:ポート' 付きの要素は Host 全体の完全一致
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:db8::1]:8443')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
 
     def test_static_allowlist_and_no_cors(self):
         for path in ['/.git/config', '/app.py', '/README.md', '/queue.sqlite3', '/../../app.py', '/%2e%2e/app.py', '/assets/%2e%2e/app.py']:
