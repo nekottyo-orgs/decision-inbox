@@ -27,6 +27,7 @@ from app import (
     check_lock_path,
     check_status_data,
     commit_check_run,
+    ensure_check_schema,
     parse_check_jsonl,
     prune_check_history,
     run_check_command,
@@ -54,6 +55,10 @@ def _write_exec(path, content):
 
 CHECK_RUNNER_ENV_KEYS = (
     'CUE_CHECK_NOW',
+    'CUE_CHECK_PYTHON',
+    'CUE_CHECK_CLI',
+    'CUE_CHECK_DB',
+    'CUE_CHECK_NAME',
     'CUE_CHECKS_CONFIG',
     'CUE_RUN_INBOX_BIN',
     'CUE_WAKE_RUN_ID',
@@ -221,11 +226,11 @@ sys.exit(2)
         _git(self.repo, 'add', '.')
         _git(self.repo, 'commit', '-m', 'update checks')
 
-    def cli(self, *args, env_extra=None, timeout=15):
+    def cli(self, *args, env_extra=None, timeout=15, db=None, stdin=None):
         env = self._cli_env(env_extra)
         return subprocess.run(
-            [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), *args],
-            capture_output=True, text=True, timeout=timeout, env=env,
+            [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db if db is None else db), *args],
+            input=stdin, capture_output=True, text=True, timeout=timeout, env=env,
         )
 
     def query_all(self, sql, params=()):
@@ -240,13 +245,17 @@ sys.exit(2)
     # --- 1. Schema & user_version=2 & readonly list/status ---
 
     def test_additive_tables_keep_user_version_2_and_readonly_commands_do_not_create_db(self):
-        # DB が無い状態での check list / check status は DB を作らず正常終了
+        # DB が無い状態での読み取り専用コマンドは DB を作らず正常終了
         res_list = self.cli('check', 'list', '--json')
         self.assertEqual(res_list.returncode, 0, res_list.stderr)
         self.assertEqual(json.loads(res_list.stdout), {'checks': []})
         res_status = self.cli('check', 'status', '--json')
         self.assertEqual(res_status.returncode, 0, res_status.stderr)
         self.assertIsNone(json.loads(res_status.stdout)['last_ok_tick_at'])
+        res_keys = self.cli('check', 'event-keys', '--check', 'c1', stdin='["sample"]',
+                            env_extra={'DECISION_INBOX_DB': '~cue_test_nonexistent_user/decisions.sqlite3'})
+        self.assertEqual(res_keys.returncode, 0, res_keys.stderr)
+        self.assertEqual(json.loads(res_keys.stdout), [])
         self.assertFalse(self.db.exists())
 
         self.commit_config(
@@ -549,7 +558,7 @@ sys.exit(2)
             'timeout': 10.0,
             'env': {'BAD=KEY': '1'},
         }
-        rc, out, err, timed_out, aborted = run_check_command(chk, self.repo, time.monotonic() + 30.0)
+        rc, out, err, timed_out, aborted = run_check_command(chk, self.repo, time.monotonic() + 30.0, db_path=self.db)
         self.assertIsNone(rc)
         self.assertEqual((out, timed_out, aborted), (b'', False, False))
         self.assertTrue(len(err) > 0)
@@ -1121,6 +1130,111 @@ sys.exit(2)
 
     # --- 8. 重複抑制 (check, kind, dedup_key) と 20 件起票上限 (suppressed 非消費) ---
 
+    def test_event_key_lookup_replays_rollback_and_overflow_using_the_tick_db(self):
+        decoy = self.root / 'other.sqlite3'
+        alias = self.root / 'alias.sqlite3'
+        ensure_check_schema(self.db)
+        ensure_check_schema(decoy)
+        alias.symlink_to(self.db)
+        with contextlib.closing(sqlite3.connect(decoy)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('other', '-recovery', 'event', 'k20', 's', '')""")
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""CREATE TRIGGER reject_k10 BEFORE INSERT ON check_tasks WHEN NEW.dedup_key='k10'
+                            BEGIN SELECT RAISE(ABORT, 'test rollback'); END""")
+        script = '''import json, os, subprocess
+env = os.environ
+assert env['CUE_CHECK_DB'] == env['EXPECTED_DB']
+keys = [f'k{i:02d}' for i in range(21)]
+lookup = subprocess.run(
+    [env['CUE_CHECK_PYTHON'], env['CUE_CHECK_CLI'], '--db', env['CUE_CHECK_DB'],
+     'check', 'event-keys', '--check=' + env['CUE_CHECK_NAME']],
+    input=json.dumps(keys), capture_output=True, text=True, check=True,
+)
+confirmed = set(json.loads(lookup.stdout))
+for key in keys:
+    if key not in confirmed:
+        print(json.dumps({'key': key, 'title': key, 'body': ''}))
+'''
+        self.commit_config(
+            '[[checks]]\nname = "-recovery"\ninterval = 60\ncommand = "scripts/check.sh"\ntimeout = 10\nskill = "s"\n'
+            '[checks.env]\nCUE_CHECK_PYTHON = "wrong"\nCUE_CHECK_CLI = "wrong"\nCUE_CHECK_NAME = "wrong"\n'
+            f'CUE_CHECK_DB = {json.dumps(str(decoy))}\nEXPECTED_DB = {json.dumps(str(self.db.resolve()))}\n',
+            {'scripts/check.sh': '#!/bin/sh\nexec "$CUE_CHECK_PYTHON" scripts/events.py\n', 'scripts/events.py': script},
+        )
+
+        def tick(now):
+            return self.cli('check', 'tick', '--config', str(self.config), db=alias, env_extra={
+                'CUE_CHECK_NOW': str(now), 'DECISION_INBOX_DB': str(decoy),
+                'CUE_CHECK_PYTHON': 'wrong', 'CUE_CHECK_CLI': 'wrong',
+                'CUE_CHECK_DB': str(decoy), 'CUE_CHECK_NAME': 'wrong',
+            })
+
+        failed = tick(1700000000)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('test rollback', failed.stderr)
+        self.assertEqual(self.query_all('SELECT * FROM tasks'), [])
+        self.assertEqual(self.query_all('SELECT * FROM check_tasks'), [])
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('DROP TRIGGER reject_k10')
+        recovered = tick(1700000100)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(self.query_one('SELECT COUNT(*) AS count FROM check_tasks')['count'], 20)
+        self.assertEqual(self.query_one('SELECT events_deferred FROM check_runs ORDER BY id DESC')['events_deferred'], 1)
+        task = self.query_one("SELECT task_id FROM check_tasks WHERE dedup_key='k00'")
+        Store(self.db).reconcile_lane(task['task_id'], 'done')
+
+        def lookup(name, db=self.db):
+            result = self.cli('check', 'event-keys', f'--check={name}', db=db, stdin='["k19","k00","k20","k19"]')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        self.assertEqual(lookup('-recovery'), ['k19', 'k00'])
+        self.assertEqual(lookup('other'), [])
+        self.assertEqual(lookup('-recovery', decoy), ['k20'])
+        last = tick(1700000200)
+        self.assertEqual(last.returncode, 0, last.stderr)
+        self.assertEqual(self.query_all('SELECT dedup_key FROM check_tasks ORDER BY dedup_key'),
+                         [{'dedup_key': f'k{i:02d}'} for i in range(21)])
+
+    def test_event_key_lookup_rejects_invalid_input(self):
+        for stdin in ('', '{"key":"k"}', '[null]', '[""]', '["invalid key"]'):
+            with self.subTest(stdin=stdin):
+                result = self.cli('check', 'event-keys', '--check', 'sample', stdin=stdin)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('error', json.loads(result.stderr))
+                self.assertFalse(self.db.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, 'root ではディレクトリのアクセスを拒否できない')
+    def test_event_key_lookup_reports_an_inaccessible_db(self):
+        restricted_dir = self.db.parent / 'restricted'
+        restricted_dir.mkdir()
+        restricted_db = restricted_dir / 'cue.sqlite3'
+        ensure_check_schema(restricted_db)
+        restricted_dir.chmod(0o000)
+        try:
+            result = self.cli('check', 'event-keys', '--check', 'sample', db=restricted_db, stdin='["k"]')
+        finally:
+            restricted_dir.chmod(0o700)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('error', json.loads(result.stderr))
+
+    def test_event_key_lookup_requires_explicit_db(self):
+        ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('other', 'sample', 'event', 'k20', 's', '')""")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), 'check', 'event-keys', '--check', 'sample'],
+            input='["k20"]', capture_output=True, text=True, timeout=15,
+            env=self._cli_env({'DECISION_INBOX_DB': str(self.db)}),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('--db', json.loads(result.stderr)['error'])
+
     def test_dedup_boundaries_and_20_cap_does_not_consume_suppressed(self):
         # 25 件出す script (k0..k24)
         emit_py = (
@@ -1501,6 +1615,13 @@ sys.exit(2)
         # check list / check status の確認 (now + 500 時点で active_chk の遅延は (500 - 300) = 200s)
         lst = json.loads(self.cli('check', 'list', '--json').stdout)
         self.assertEqual({c['name'] for c in lst['checks']}, {'active_chk', 'disabled_chk', 'nohist_chk'})
+        default_list = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), 'check', 'list', '--json'],
+            capture_output=True, text=True, timeout=15,
+            env=self._cli_env({'DECISION_INBOX_DB': str(self.db)}),
+        )
+        self.assertEqual(default_list.returncode, 0, default_list.stderr)
+        self.assertEqual(json.loads(default_list.stdout), lst)
         lst_text = self.cli('check', 'list').stdout
         self.assertIn('active_chk', lst_text)
 
@@ -1990,7 +2111,7 @@ sys.exit(2)
             chk = {'name': 'late', 'argv': [str(script_path)], 'timeout': timeout_sec, 'env': {}, 'clock_anomaly': False, 'skill': 's1', 'fault_threshold': 3}
             with mock.patch.object(subprocess, 'Popen', capture_popen), \
                     mock.patch.object(orig_popen, 'wait', spy_wait):
-                res = run_check_command(chk, self.repo, 1000.0 + tick_deadline_offset, mono_fn=mono_fn, kill_grace=0.1)
+                res = run_check_command(chk, self.repo, 1000.0 + tick_deadline_offset, db_path=self.db, mono_fn=mono_fn, kill_grace=0.1)
             self.assertEqual(wait_raised_timeout, [], 'test must exercise normal return from process.wait(timeout=0)')
             self.assertEqual(wait_zero_returns, [0], 'runner must invoke process.wait(timeout=0) and observe normal exit')
             return res
@@ -2035,7 +2156,7 @@ sys.exit(2)
             return 1015.0  # 相手側 command timeout (1010.0) を大きく超過した観測時刻
 
         chk_slow = {'name': 'slow', 'argv': [str(sleep_script)], 'timeout': 10.0, 'env': {}, 'clock_anomaly': False, 'skill': 's1', 'fault_threshold': 3}
-        ec_f, _out_f, _err_f, to_f, ab_f = run_check_command(chk_slow, self.repo, 1005.0, mono_fn=late_timeout_mono, kill_grace=0.1)
+        ec_f, _out_f, _err_f, to_f, ab_f = run_check_command(chk_slow, self.repo, 1005.0, db_path=self.db, mono_fn=late_timeout_mono, kill_grace=0.1)
         self.assertIsNone(ec_f)
         self.assertEqual((to_f, ab_f), (False, True))
 
