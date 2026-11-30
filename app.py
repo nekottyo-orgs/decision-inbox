@@ -1201,7 +1201,12 @@ class Store:
             moment = datetime.fromisoformat(now) if now is not None else datetime.now(timezone.utc)
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=timezone.utc)
-            cutoff = (moment - timedelta(seconds=stale_seconds)).astimezone(timezone.utc).isoformat(timespec='microseconds')
+            # 秒数が datetime の範囲を超えると timedelta の生成や減算が OverflowError になる。
+            # HTTP / CLI が traceback を出さず 400 で断れるよう、ここで AppError に揃える
+            try:
+                cutoff = (moment - timedelta(seconds=stale_seconds)).astimezone(timezone.utc).isoformat(timespec='microseconds')
+            except OverflowError:
+                raise AppError(400, 'stale_seconds が大きすぎます') from None
             with self.db() as connection:
                 # 回収するかどうかは消費側が決める。ここでは DB の事実 (doing と古い claimed_at) だけを返す
                 return self._task_rows(connection, "tasks.lane='doing' AND tasks.claimed_at<>'' AND tasks.claimed_at<=?",

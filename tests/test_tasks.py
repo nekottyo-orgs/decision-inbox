@@ -389,6 +389,10 @@ class TaskClaimTests(unittest.TestCase):
         self.assertEqual([task['id'] for task in self.store.stale_tasks(0, now=now)], ['new'])
         self.assertEqual(self.status(self.store.stale_tasks, -1), 400)
         self.assertEqual(self.status(self.store.tasks, 'todo', stale_seconds=0), 400)
+        # datetime の範囲を超える秒数は OverflowError にせず 400 で断る
+        for huge in (10 ** 12, 10 ** 18):
+            with self.subTest(stale_seconds=huge):
+                self.assertEqual(self.status(self.store.stale_tasks, huge), 400)
 
     def test_claim_の列が無い既存の_tasks_表へ列を足し旧行は空のまま読める(self):
         with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:

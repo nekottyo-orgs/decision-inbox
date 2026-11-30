@@ -175,8 +175,10 @@ class MessageTests(unittest.TestCase):
             before = (inbox / 'new').stat()
             message.rename(inbox / 'cur' / NAME)
             # ファイルシステムの時刻粒度が粗いと rename だけでは directory の mtime が変わらないことがある。
-            # 走査中の変更を確実に検出するため、mtime を 1ns 進める
-            os.utime(inbox / 'new', ns=(before.st_atime_ns, before.st_mtime_ns + 1))
+            # 1ns では丸めで元の mtime に戻り得るので、十分大きな間隔を進めて実際に変わったことを確かめる
+            os.utime(inbox / 'new', ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000_000))
+            after = (inbox / 'new').stat()
+            self.assertNotEqual(after.st_mtime_ns, before.st_mtime_ns)
 
         with patch('app.message_request', side_effect=move_during_scan):
             self.assertEqual(self.status(self.store.sync_messages, 'r1', inbox), 409)

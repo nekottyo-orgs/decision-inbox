@@ -254,6 +254,10 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(data['lanes'][0]['tasks'][0]['claimed_by'], 'worker-old')
         self.assertEqual(self.request('GET', '/api/tasks?stale_seconds=bogus')[0], 400)
         self.assertEqual(self.request('GET', '/api/tasks?lane=todo&stale_seconds=0')[0], 400)
+        # datetime の範囲を超える秒数でも JSON の 400 を返し、接続を切らない
+        status, body, _ = self.request('GET', '/api/tasks?stale_seconds=1000000000000')
+        self.assertEqual(status, 400)
+        self.assertIn('stale_seconds', body['error'])
 
     def test_http_update_と_withdraw(self):
         _, item, _ = self.request('POST', '/api/decisions', request_payload())
