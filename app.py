@@ -3465,7 +3465,13 @@ def _latest_check_runs(connection):
     }
 
 
+CHECK_LIST_FIELDS = (
+    'name', 'enabled', 'interval', 'command', 'skill', 'timeout', 'fault_threshold',
+)
+
+
 def check_list_data(db_path):
+    """Board が表示する項目だけを返す。env などの内部 mirror 設定は公開しない。"""
     with _check_readonly_db(db_path) as connection:
         if connection is None:
             return {'checks': []}
@@ -3473,15 +3479,14 @@ def check_list_data(db_path):
         if not _table_exists(connection, 'checks'):
             return {'checks': []}
         latest_runs = _latest_check_runs(connection)
-        rows = connection.execute('SELECT * FROM checks ORDER BY enabled DESC, toml_order ASC, name ASC').fetchall()
+        rows = connection.execute(
+            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold '
+            'FROM checks ORDER BY enabled DESC, toml_order ASC, name ASC'
+        ).fetchall()
         items = []
         for row in rows:
-            item = dict(row)
+            item = {key: row[key] for key in CHECK_LIST_FIELDS}
             item['enabled'] = bool(item['enabled'])
-            try:
-                item['env'] = json.loads(item['env'])
-            except (TypeError, ValueError):
-                item['env'] = {}
             item['last_run'] = latest_runs.get(item['name'])
             items.append(item)
         return {'checks': items}
@@ -3494,11 +3499,12 @@ def format_check_list(data):
     lines = []
     for item in checks:
         state = 'enabled' if item['enabled'] else 'disabled'
-        outcome = item['last_outcome'] or '-'
-        started = item['last_started'] or '-'
+        last_run = item['last_run'] or {}
+        outcome = last_run.get('outcome') or '-'
+        started = last_run.get('started_at') or '-'
         lines.append(
             f"- {item['name']} [{state}] interval={item['interval']}s timeout={item['timeout']}s "
-            f"skill={item['skill']} last={outcome} ({started}) faults={item['fault_count']}/{item['fault_threshold']}"
+            f"skill={item['skill']} last={outcome} ({started}) fault_threshold={item['fault_threshold']}"
         )
     return '\n'.join(lines)
 

@@ -223,7 +223,10 @@ class BoardHTTPTests(unittest.TestCase):
             {'name': 'alpha', 'enabled': True, 'interval': 300.0, 'command': 'scripts/alpha.sh --flag',
              'skill': 'alpha-skill', 'timeout': 30.0, 'fault_threshold': 5},
         )
-        self.assertEqual(alpha['env'], {'A': '1'})
+        self.assertEqual(set(alpha), {
+            'name', 'enabled', 'interval', 'command', 'skill', 'timeout', 'fault_threshold', 'last_run',
+        })
+        self.assertNotIn('env', alpha)
         self.assertEqual(alpha['last_run'], {
             'started_at': '2026-11-30T00:10:00Z',
             'finished_at': '2026-11-30T00:10:02Z',
@@ -232,6 +235,32 @@ class BoardHTTPTests(unittest.TestCase):
         })
         self.assertFalse(beta['enabled'])
         self.assertIsNone(beta['last_run'])
+
+    def test_http_checks_は_env_などの内部_mirror_を返さない(self):
+        Store(self.db)
+        ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as connection:
+            connection.execute(
+                '''INSERT INTO checks(
+                       name, interval, command, timeout, skill, env, fault_threshold, enabled,
+                       toml_order, last_started, last_actual_started_at, last_outcome, fault_count,
+                       prev_command, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                ('with-secret', 60.0, 'scripts/secret.sh', 10.0, 'secret-skill',
+                 '{"API_TOKEN":"s3cr3t-token","PLAIN":"value"}', 3, 1, 0,
+                 None, None, None, 0, '', '2026-11-30T00:00:00Z'),
+            )
+
+        status, data = self.request('GET', '/api/checks')
+        self.assertEqual(status, 200)
+        item = data['checks'][0]
+        self.assertEqual(set(item), {
+            'name', 'enabled', 'interval', 'command', 'skill', 'timeout', 'fault_threshold', 'last_run',
+        })
+        self.assertNotIn('env', item)
+        self.assertNotIn('s3cr3t-token', json.dumps(data))
+        self.assertEqual(item['name'], 'with-secret')
+        self.assertIsNone(item['last_run'])
 
     def test_http_checks_は_check_が_1_件も無い_db_で空を返す(self):
         status, data = self.request('GET', '/api/checks')
