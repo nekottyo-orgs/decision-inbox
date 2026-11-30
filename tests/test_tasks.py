@@ -303,6 +303,110 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(connection.execute('SELECT id FROM tasks').fetchall(), [('t1',)])
 
 
+class TaskClaimTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db = Path(self.temp.name) / 'claim.sqlite3'
+        self.store = Store(self.db)
+
+    def status(self, call, *args, **kwargs):
+        with self.assertRaises(AppError) as caught:
+            call(*args, **kwargs)
+        return caught.exception.status
+
+    def add(self, identifier='t1'):
+        return self.store.add_task({**TASK_DEFAULTS, 'id': identifier, 'title': identifier})
+
+    def test_claim_は_todo_だけを_doing_にし二重_claim_を明示的に断る(self):
+        self.add()
+        now = '2026-11-30T00:00:00.000000+00:00'
+        claimed = self.store.claim_task('t1', 'worker-a', now=now)
+        self.assertEqual((claimed['lane'], claimed['claimed_by'], claimed['claimed_at']), ('doing', 'worker-a', now))
+        before = self.store.tasks()[0]
+        self.assertEqual(self.status(self.store.claim_task, 't1', 'worker-b'), 409)
+        # 失敗した claim は行を変えない
+        self.assertEqual(self.store.tasks()[0], before)
+        self.assertEqual(self.status(self.store.claim_task, 'missing', 'worker-a'), 404)
+        self.assertEqual(self.status(self.store.claim_task, 't1', ''), 400)
+        self.assertEqual(self.status(self.store.claim_task, 't1', 'あ' * 201), 400)
+
+    def test_同じ_task_への同時_claim_は片方だけが成功する(self):
+        self.add()
+        stores = [Store(self.db), Store(self.db)]
+
+        def compete(index):
+            try:
+                return 'ok', stores[index].claim_task('t1', f'worker-{index}')
+            except AppError as error:
+                return 'error', error.status
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(compete, range(2)))
+        self.assertEqual(sorted(result[0] for result in results), ['error', 'ok'], results)
+        self.assertEqual([result[1] for result in results if result[0] == 'error'], [409])
+        winner = next(result[1] for result in results if result[0] == 'ok')
+        task = self.store.tasks()[0]
+        self.assertEqual((task['lane'], task['claimed_by'], task['claimed_at']), ('doing', winner['claimed_by'], winner['claimed_at']))
+
+    def test_release_は_doing_の_claim_だけを解放して_todo_に戻す(self):
+        self.add()
+        self.add('t2')
+        claimed = self.store.claim_task('t1', 'worker-a')
+        self.assertEqual(self.status(self.store.release_task, 't1', 'worker-b'), 409)
+        unchanged = next(task for task in self.store.tasks() if task['id'] == 't1')
+        self.assertEqual((unchanged['lane'], unchanged['claimed_by'], unchanged['claimed_at']),
+                         ('doing', 'worker-a', claimed['claimed_at']))
+        released = self.store.release_task('t1', 'worker-a')
+        self.assertEqual((released['lane'], released['claimed_by'], released['claimed_at']), ('todo', '', ''))
+        self.assertEqual(self.status(self.store.release_task, 't1'), 409)
+        self.assertEqual(self.status(self.store.release_task, 't2'), 409)
+        self.assertEqual(self.status(self.store.release_task, 'missing'), 404)
+
+    def test_完了は_claim_を解除し_claim_を使わない従来フローも通る(self):
+        self.add()
+        self.store.claim_task('t1', 'worker-a')
+        self.store.update_task('t1', {'result': '調査結果'})
+        done = self.store.reconcile_lane('t1', 'done', '', 'doing')
+        self.assertEqual((done['lane'], done['claimed_by'], done['claimed_at']), ('done', '', ''))
+        # claim せずに result を書いて done にする従来の流れも壊さない
+        self.add('t2')
+        self.store.update_task('t2', {'result': '従来の結果'})
+        legacy = self.store.reconcile_lane('t2', 'done')
+        self.assertEqual((legacy['lane'], legacy['result'], legacy['claimed_by'], legacy['claimed_at']), ('done', '従来の結果', '', ''))
+
+    def test_doing_のまま古い_claim_だけを_stale_で引ける(self):
+        self.add('old')
+        self.add('new')
+        self.store.claim_task('old', 'worker-old', now='2026-11-29T00:00:00.000000+00:00')
+        self.store.claim_task('new', 'worker-new', now='2026-11-30T00:00:00.000000+00:00')
+        now = '2026-11-30T01:00:00.000000+00:00'
+        self.assertEqual([task['id'] for task in self.store.stale_tasks(2 * 3600, now=now)], ['old'])
+        self.assertEqual([task['id'] for task in self.store.stale_tasks(0, now=now)], ['old', 'new'])
+        # 一覧でも同じ事実を引ける。release すると stale から外れる
+        self.assertEqual([task['id'] for task in self.store.tasks('doing', stale_seconds=2 * 3600, now=now)], ['old'])
+        self.store.release_task('old')
+        self.assertEqual([task['id'] for task in self.store.stale_tasks(0, now=now)], ['new'])
+        self.assertEqual(self.status(self.store.stale_tasks, -1), 400)
+        self.assertEqual(self.status(self.store.tasks, 'todo', stale_seconds=0), 400)
+        # datetime の範囲を超える秒数は OverflowError にせず 400 で断る
+        for huge in (10 ** 12, 10 ** 18):
+            with self.subTest(stale_seconds=huge):
+                self.assertEqual(self.status(self.store.stale_tasks, huge), 400)
+
+    def test_claim_の列が無い既存の_tasks_表へ列を足し旧行は空のまま読める(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute('ALTER TABLE tasks DROP COLUMN claimed_by')
+            connection.execute('ALTER TABLE tasks DROP COLUMN claimed_at')
+            connection.execute("INSERT INTO tasks(id, title, lane, created_at, updated_at) VALUES ('old', '旧行', 'todo', 'c', 'u')")
+        store = Store(self.db)
+        task = store.tasks()[0]
+        self.assertEqual((task['id'], task['lane'], task['claimed_by'], task['claimed_at']), ('old', 'todo', '', ''))
+        self.assertEqual(store.claim_task('old', 'worker-a')['lane'], 'doing')
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
+
+
 class TaskCliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -522,6 +626,36 @@ class TaskCliTests(unittest.TestCase):
         self.assertIn('完了の条件: ' + PR_URL + ' が merge される', listed)
         self.assertEqual(json.loads(self.cli('list', '--json').stdout)['lanes'][0]['tasks'][0]['kind'], 'implement')
 
+    def test_claim_release_stale_と_claim_なしの完了を_CLI_で扱う(self):
+        self.cli('add', *ADD_KIND, '--id', 't1', '--title', '題')
+        claimed = json.loads(self.cli('claim', '--id', 't1', '--worker', 'worker-a').stdout)
+        self.assertEqual((claimed['lane'], claimed['claimed_by']), ('doing', 'worker-a'))
+        self.assertTrue(claimed['claimed_at'])
+        duplicate = self.cli('claim', '--id', 't1', '--worker', 'worker-b')
+        self.assertEqual((duplicate.returncode, duplicate.stdout), (1, ''))
+        self.assertIn('claim できません', json.loads(duplicate.stderr)['error'])
+        listed = json.loads(self.cli('list', '--json').stdout)
+        doing = next(lane for lane in listed['lanes'] if lane['id'] == 'doing')
+        self.assertEqual((doing['tasks'][0]['id'], doing['tasks'][0]['claimed_by']), ('t1', 'worker-a'))
+        self.assertIn('claim: worker-a', self.cli('list').stdout)
+
+        Store(self.db).add_task({**TASK_DEFAULTS, 'id': 'old', 'title': '古い着手'})
+        Store(self.db).claim_task('old', 'worker-old', now='2020-01-01T00:00:00.000000+00:00')
+        stale = json.loads(self.cli('stale', '--seconds', '60', '--json').stdout)
+        self.assertEqual([task['id'] for lane in stale['lanes'] for task in lane['tasks']], ['old'])
+        listed_stale = json.loads(self.cli('list', '--stale-seconds', '60', '--json').stdout)
+        self.assertEqual([task['id'] for lane in listed_stale['lanes'] for task in lane['tasks']], ['old'])
+        self.assertEqual([lane['id'] for lane in listed_stale['lanes']], ['doing'])
+
+        released = json.loads(self.cli('release', '--id', 't1', '--worker', 'worker-a').stdout)
+        self.assertEqual((released['lane'], released['claimed_by'], released['claimed_at']), ('todo', '', ''))
+        self.assertEqual(self.cli('release', '--id', 't1').returncode, 1)
+
+        self.cli('add', *ADD_KIND, '--id', 'legacy', '--title', '従来')
+        self.cli('update', '--id', 'legacy', '--result', '従来の結果')
+        done = json.loads(self.cli('reconcile-lane', '--id', 'legacy', '--lane', 'done').stdout)
+        self.assertEqual((done['lane'], done['result'], done['claimed_by'], done['claimed_at']), ('done', '従来の結果', '', ''))
+
     def test_task_サブコマンドを通す(self):
         added = self.cli('add', *ADD_KIND, '--id', 't1', '--title', '題', '--pane', 'p1')
         self.assertEqual(added.returncode, 0, added.stderr)
@@ -530,11 +664,11 @@ class TaskCliTests(unittest.TestCase):
         updated = json.loads(self.cli('update', '--id', 't1', '--result', 'ok', '--pane', '').stdout)
         self.assertEqual((updated['result'], updated['pane'], updated['title']), ('ok', '', '題'))
         listed = self.cli('list')
-        self.assertEqual(listed.stdout.count('## '), 5)
+        self.assertEqual(listed.stdout.count('## '), 6)
         self.assertIn('## 人の判断待ち (1)', listed.stdout)
         self.assertIn('- 題  [t1]', listed.stdout)
         data = json.loads(self.cli('list', '--json').stdout)
-        self.assertEqual([lane['id'] for lane in data['lanes']], ['todo', 'human_decision', 'worker', 'human_action', 'done'])
+        self.assertEqual([lane['id'] for lane in data['lanes']], ['todo', 'doing', 'human_decision', 'worker', 'human_action', 'done'])
         only = json.loads(self.cli('list', '--json', '--lane', 'done').stdout)
         self.assertEqual(len(only['lanes']), 1)
         invalid = self.cli('list', '--json', '--lane', 'bogus')
@@ -543,7 +677,8 @@ class TaskCliTests(unittest.TestCase):
         self.cli('update', '--id', 't1', '--decision', decision['id'])
         self.assertIn(f"判断: 未回答 方針の判断  [{decision['id']}]", self.cli('list').stdout)
         data = json.loads(self.cli('list', '--json').stdout)
-        self.assertEqual(data['lanes'][1]['tasks'][0]['decision'], {'title': '方針の判断', 'answered': False, 'withdrawn': False})
+        human = next(lane for lane in data['lanes'] if lane['id'] == 'human_decision')
+        self.assertEqual(human['tasks'][0]['decision'], {'title': '方針の判断', 'answered': False, 'withdrawn': False})
         self.assertEqual(json.loads(self.cli('delete', '--id', 't1').stdout), {'deleted': 't1'})
         failed = self.cli('delete', '--id', 't1')
         self.assertEqual(failed.returncode, 1)

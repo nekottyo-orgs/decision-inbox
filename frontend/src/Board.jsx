@@ -3,7 +3,7 @@ import {dateText} from './DecisionDesk.jsx';
 
 // Board (所属記録の観測と依頼 thread)。見せ方は Vercel Board の inspector に寄せ、
 // データは Cue の DB (/api/board と /api/tasks/{id}/thread) をそのまま表示する。
-const LANE_LABELS = {todo: '未着手', human_decision: '人の判断待ち', worker: 'worker 作業中', human_action: '人の操作待ち', done: '完了'};
+const LANE_LABELS = {todo: '未着手', doing: '着手済み', human_decision: '人の判断待ち', worker: 'worker 作業中', human_action: '人の操作待ち', done: '完了'};
 const KIND_LABELS = {decision: '判断', monitor: '監視', research: '調査', implement: '実装'};
 const CLOSE_LABELS = {normal: '通常終了', replaced: '差し替え', crashed: '異常終了', closed: '閉鎖'};
 const CLASS_LABELS = {expected: '想定内', unexpected: '想定外'};
@@ -27,11 +27,12 @@ function Labels({task}) {
   return <span className="board-labels">
     {task.kind && <span className="board-lab">kind-{task.kind}</span>}
     <span className="board-lab">lane-{task.lane}</span>
+    {task.claimed_by && <span className="board-lab">claim:{task.claimed_by}</span>}
   </span>;
 }
 
 // 空の欄は出さない。値は外部入力を含むのでテキストのまま出す (white-space は CSS 側)
-const DETAIL_FIELDS = [['request', '依頼'], ['pane', '担当'], ['result', '結果'], ['remaining', '残り'], ['done_when', '完了の条件'], ['machine', '機械判定']];
+const DETAIL_FIELDS = [['request', '依頼'], ['pane', '担当'], ['claimed_by', 'claim'], ['claimed_at', 'claim 時刻'], ['result', '結果'], ['remaining', '残り'], ['done_when', '完了の条件'], ['machine', '機械判定']];
 function TaskDetail({task}) {
   const rows = DETAIL_FIELDS.filter(([key]) => task[key]);
   if (!rows.length) return null;
@@ -245,6 +246,7 @@ function Thread({taskId, lanes, onOpenDecision}) {
       <div className="board-thread-meta">
         <span className="board-lab">{LANE_LABELS[task.lane] || task.lane}</span>
         {task.kind && <span className="board-lab">{KIND_LABELS[task.kind] || task.kind}</span>}
+        {task.claimed_by && <span className="board-lab">claim: {task.claimed_by}</span>}
         {task.run && <span className="board-lab mono">{task.run}</span>}
         {task.decision && <span className="board-lab">判断: {task.decision.answered ? '回答済み' : '未回答'} · {task.decision.title}</span>}
         {task.decision_id && task.decision && !task.decision.withdrawn &&

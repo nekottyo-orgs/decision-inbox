@@ -20,6 +20,7 @@ function TaskCard({ task, changed, onOpenDecision }) {
     <span className="task-title">{task.title}</span>
     <dl>
       {owner && <><dt>担当</dt><dd>{owner}</dd></>}
+      {task.claimed_by && <><dt>claim</dt><dd>{task.claimed_by}{task.claimed_at && <> <time dateTime={task.claimed_at}>{dateText(task.claimed_at)}</time></>}</dd></>}
       {task.machine && <><dt>機械</dt><dd>{task.machine}</dd></>}
       {task.remaining && <><dt>残り</dt><dd>{task.remaining}</dd></>}
       {task.result && <><dt>結果</dt><dd>{resultUrl ? <a href={resultUrl} target="_blank" rel="noopener noreferrer">{task.result}</a> : task.result}</dd></>}

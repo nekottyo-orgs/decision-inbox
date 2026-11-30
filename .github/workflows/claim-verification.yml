@@ -91,6 +91,7 @@ jobs:
       - name: Check the models
         run: |
           lean proofs/ClaimLease.lean
+          lean proofs/TaskClaim.lean
           lean proofs/TaskAssignment.lean
           lean proofs/DecisionSnapshot.lean
           lean proofs/SessionRegistry.lean

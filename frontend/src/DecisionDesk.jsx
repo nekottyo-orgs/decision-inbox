@@ -120,7 +120,7 @@ export default function DecisionDesk({
       </> : screen === 'tasks' ? <>
         <div id="task-error" className="desk-error" role="alert" hidden={!taskError}>{taskError}</div>
         {board}
-        <footer className="desk-footer">task は CLI (task add / move / update) で更新します。この画面は読み取り専用で、5 秒ごとに最新の状態を取り込みます。</footer>
+        <footer className="desk-footer">task は CLI (task add / claim / release / update) で更新します。この画面は読み取り専用で、5 秒ごとに最新の状態を取り込みます。</footer>
       </> : <><div className="desk-workspace">
         <aside className="inbox" aria-label="案件一覧">
           <div className="desk-tabs"><TabList aria-label="一覧の切り替え" value={view} onChange={onViewChange} layout="fill">
