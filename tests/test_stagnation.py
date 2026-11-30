@@ -13,6 +13,7 @@ from app import (
     CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
     CheckConfigError,
     Store,
+    detect_task_stagnation,
     ensure_check_schema,
     parse_task_stagnation_config,
     run_check_tick,
@@ -166,6 +167,81 @@ class TaskStagnationTests(unittest.TestCase):
         self.seed_check_task('fresh-event', 1_700_000_001.0 - 10, check='c2')
         self.tick(1_700_000_002.0)
         self.assertEqual(self.notices(), [], 'a task below the threshold must not create a notice')
+
+    # --- 完了条件: 通知を done にした後の再通知は間隔を空ける ---
+
+    def test_done_notice_suppresses_renotify_until_the_interval_passes(self):
+        self.commit_config(self.stagnation_config(threshold=7200))
+        self.seed_check_task('old-event', 1_700_000_000.0 - 7201)
+        self.tick(1_700_000_000.0)
+        notice = self.notices()[0]
+
+        # 人間のトリアージで通知を done にする。done への遷移時刻が再通知の起点になる
+        done_at = 1_700_000_010.0
+        with mock.patch('app.utc_now', return_value=_ts(done_at)):
+            Store(self.db).reconcile_lane(notice['id'], 'done')
+        done_row = self.notices(include_done=True)[0]
+        self.assertEqual(done_row['lane'], 'done')
+
+        # 候補は閾値を超えたままでも、done から間隔未満の tick では起票しない
+        self.tick(done_at + 7199)
+        self.assertEqual(self.notices(), [], 'within the interval no new notice may be created')
+        after_suppressed = self.notices(include_done=True)
+        self.assertEqual([row['id'] for row in after_suppressed], [notice['id']])
+        self.assertEqual(after_suppressed[0]['updated_at'], done_row['updated_at'], 'a done notice must not be rewritten')
+
+        # 間隔ちょうどからは同じ滞留状態に対して改めて 1 件だけ起票する
+        self.tick(done_at + 7200)
+        live = self.notices()
+        self.assertEqual(len(live), 1, 'the interval must expire exactly at threshold_seconds')
+        self.assertNotEqual(live[0]['id'], notice['id'])
+        self.assertEqual(live[0]['lane'], 'todo')
+        self.assertIn('oldest_task_id=old-event', live[0]['request'])
+
+        # 新しい通知も done にすれば、そこからまた間隔が始まる
+        with mock.patch('app.utc_now', return_value=_ts(done_at + 7201)):
+            Store(self.db).reconcile_lane(live[0]['id'], 'done')
+        self.tick(done_at + 7202)
+        self.assertEqual(self.notices(), [], 'each dismissal restarts the interval')
+
+    def test_open_notice_is_updated_even_with_a_done_history_within_the_interval(self):
+        self.commit_config(self.stagnation_config(threshold=7200))
+        self.seed_check_task('old-event', 1_700_000_000.0 - 7201)
+        self.tick(1_700_000_000.0)
+        first = self.notices()[0]
+        done_at = 1_700_000_010.0
+        with mock.patch('app.utc_now', return_value=_ts(done_at)):
+            Store(self.db).reconcile_lane(first['id'], 'done')
+
+        self.tick(done_at + 7200)
+        second = self.notices()[0]
+        self.assertNotEqual(second['id'], first['id'])
+        # 未完了の通知がある間は、done 履歴の経過に関係なく同じ通知を更新する
+        self.tick(done_at + 7201)
+        refreshed = self.notices()
+        self.assertEqual([row['id'] for row in refreshed], [second['id']])
+        self.assertIn('age_seconds=', refreshed[0]['request'])
+        self.assertGreater(refreshed[0]['updated_at'], second['updated_at'])
+
+    # --- 完了条件: 空の todo でも tick は検出を走らせて正常終了する ---
+
+    def test_tick_with_no_check_tasks_runs_detection_and_finishes_ok(self):
+        self.commit_config(self.stagnation_config(threshold=7200))
+        real_detect = detect_task_stagnation
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return real_detect(*args, **kwargs)
+
+        with mock.patch('app.detect_task_stagnation', side_effect=spy):
+            body, delivered = self.tick(1_700_000_000.0)
+        self.assertEqual(len(calls), 1, 'detection must run on an ok tick even with no candidates')
+        self.assertEqual(delivered, [])
+        self.assertEqual(self.notices(include_done=True), [])
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            statuses = [row[0] for row in conn.execute('SELECT status FROM check_ticks ORDER BY id')]
+        self.assertEqual(statuses, ['ok'])
 
     # --- 完了条件: 無効設定では何もしない ---
 
