@@ -269,7 +269,7 @@ sys.exit(2)
             self.assertEqual(
                 task_cols,
                 {'id', 'title', 'request', 'pane', 'run', 'result', 'remaining', 'lane', 'decision_id',
-                 'created_at', 'updated_at', 'machine', 'kind', 'done_when'},
+                 'created_at', 'updated_at', 'machine', 'kind', 'done_when', 'claimed_by', 'claimed_at'},
             )
 
     # --- 2. 同時 tick の skip (flock) と lockfile の inode 維持 ---

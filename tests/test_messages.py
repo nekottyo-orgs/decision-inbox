@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -171,7 +172,11 @@ class MessageTests(unittest.TestCase):
         message.touch()
 
         def move_during_scan(_handle):
+            before = (inbox / 'new').stat()
             message.rename(inbox / 'cur' / NAME)
+            # ファイルシステムの時刻粒度が粗いと rename だけでは directory の mtime が変わらないことがある。
+            # 走査中の変更を確実に検出するため、mtime を 1ns 進める
+            os.utime(inbox / 'new', ns=(before.st_atime_ns, before.st_mtime_ns + 1))
 
         with patch('app.message_request', side_effect=move_during_scan):
             self.assertEqual(self.status(self.store.sync_messages, 'r1', inbox), 409)

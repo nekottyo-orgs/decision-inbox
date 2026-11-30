@@ -75,21 +75,27 @@ Herdr は起動と popup の管理を担い、TUI の task 画面からは担当
 
 ## 依頼の進み具合を追う
 
-判断とは別に、依頼 (task) が今どの段階かを lane で追えます。task の登録は CLI で行い、TUI と Web で確認します。lane は reconciler だけが書くので、`task move` と `task add --lane`、payload の lane は error になります。判断に回答しても task の lane は変わりません (TUI からは選んだ task の担当 pane へ移れます)。
+判断とは別に、依頼 (task) が今どの段階かを lane で追えます。task の登録は CLI で行い、TUI と Web で確認します。lane を書くのは reconciler (`reconcile-lane`) と claim / release だけで、`task move` と `task add --lane`、payload の lane は error になります。判断に回答しても task の lane は変わりません (TUI からは選んだ task の担当 pane へ移れます)。
 
 ```sh
 python3 app.py task add --id fix-login --title "ログイン修正" --kind implement --done-when "https://github.com/example/repo/pull/1 が merge される" --pane 1-2   # 新しい task は todo で始まる。--kind と --done-when は必須。implement は --done-when に PR か issue の URL、decision は --decision が必須
+python3 app.py task claim --id fix-login --worker worker-a   # todo のときだけ doing に移し、claimed_by / claimed_at を記録する。既に doing なら error
+python3 app.py task release --id fix-login [--worker worker-a]   # doing の claim を解放して todo に戻す
 python3 app.py task reconcile-lane --id fix-login --lane human_action --machine "停止の疑い (機械判定 2026-11-19)" [--from worker]   # reconciler だけが使う。lane と機械の欄を同時に書き、remaining は変えない。--from は今の lane が一致するときだけ書く (違えば exit 3)
 python3 app.py task update --id fix-login --remaining "回答待ち" --decision DECISION_ID
-python3 app.py task list
+python3 app.py task list [--stale-seconds 3600]   # doing のまま claimed_at から指定秒数経過した task だけを引く
+python3 app.py task stale --seconds 3600   # 上の --stale-seconds と同じ。回収は消費側が行う
 python3 app.py task delete --id fix-login
 ```
 
+- 着手 (`claim`): `task claim --worker` は todo の task だけを doing に移し、`claimed_by` / `claimed_at` を記録する。SQLite の条件付き UPDATE で、同時に claim したときも成功するのは片方だけ。既に doing の task は明示的に失敗する。claim は任意で、claim せずに `result` を書いて `done` にする従来フローもそのまま動く
+- 解放 (`release`): `task release` は doing の claim だけを解放して todo に戻し、`claimed_by` / `claimed_at` を空にする。`--worker` を渡すと claim した相手と照合する。完了 (`reconcile-lane --lane done`) でも claim は解除される
+- 古い doing (`stale`): `task stale --seconds` と `task list --stale-seconds` は、doing のまま `claimed_at` から指定秒数経過した task を返す。エンジンは DB の事実を提供するだけで、回収の判断と実行は消費側が行う。HTTP では `GET /api/tasks?stale_seconds=...` で同じ一覧を引ける
 - 機械の欄 (`machine`): reconciler だけが書く。停止の疑い (機械判定の日付) や Cue 回答済みの印を入れる。`reconcile-lane` が lane と同時に書き、`--machine` を省くと空になる。`remaining` は窓口の文章だけを書く
 - 種類 (`kind`): `decision` (判断) / `monitor` (監視) / `research` (調査) / `implement` (実装) のどれか。`task add` では `--kind` と、完了の条件 (`--done-when`、1〜1000 字) のどちらかが無いと error。`implement` は完了の条件に PR か issue の URL、`decision` は `--decision` も無いと error。`task update` は指定した項目だけを検査して変える。欄が空の既存 task はそのまま読め、`update` も通る
-- lane: `todo` (未着手) / `human_decision` (人の判断待ち) / `worker` (worker 作業中) / `human_action` (人の操作待ち) / `done` (完了)
+- lane: `todo` (未着手) / `doing` (着手済み) / `human_decision` (人の判断待ち) / `worker` (worker 作業中) / `human_action` (人の操作待ち) / `done` (完了)。Web の task 画面と Board では doing の task と `claimed_by` が見える
 
-TUI では `b` で一覧を開き、↑↓ で task を選択し、Enter で担当 pane へ移ります。完了の lane は既定で畳まれ、「完了 (件数)」だけが出ます。`d` で開閉します (Web でも完了は件数付きで畳まれています。開閉の状態は保存しません)。別 session の pane へ端末ごと移るには tmux が要ります。tmux が無いときは focus だけ行い、その旨を 1 行出します。herdr の popup では移れたら TUI を閉じますが、この 1 行が出たときは閉じません。`b` で戻ります。Web では上部の「task」で lane 別の一覧を読み取り専用で開けます (`/?view=tasks`)。判断にひも付く task は、判断の題名と未回答 / 回答済み / 取り下げを Web・`task list`・TUI のどれでも表示し、Web では判断の画面へ移れます。`PRAGMA user_version` は 2 のままなので、旧 release に戻してもそのまま動きます (tasks 表は無視されます)。
+TUI では `b` で一覧を開き、↑↓ で task を選択し、Enter で担当 pane へ移ります。完了の lane は既定で畳まれ、「完了 (件数)」だけが出ます。`d` で開閉します (Web でも完了は件数付きで畳まれています。開閉の状態は保存しません)。別 session の pane へ端末ごと移るには tmux が要ります。tmux が無いときは focus だけ行い、その旨を 1 行出します。herdr の popup では移れたら TUI を閉じますが、この 1 行が出たときは閉じません。`b` で戻ります。Web では上部の「task」で lane 別の一覧を読み取り専用で開けます (`/?view=tasks`)。判断にひも付く task は、判断の題名と未回答 / 回答済み / 取り下げを Web・`task list`・TUI のどれでも表示し、Web では判断の画面へ移れます。`claimed_by` / `claimed_at` も既存の tasks 表へ列を足すだけで、`PRAGMA user_version` は 2 のままなので、旧 release に戻してもそのまま動きます (tasks 表は無視されます)。
 
 ## msg の受信状態を記録する
 

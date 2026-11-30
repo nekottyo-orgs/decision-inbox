@@ -235,11 +235,25 @@ class HTTPTests(unittest.TestCase):
         seed_task(Store(self.db), {'id': 't1', 'title': '依頼', 'lane': 'human_decision', 'decision_id': decision['id']})
         status, data, _ = self.request('GET', '/api/tasks')
         self.assertEqual(status, 200)
-        self.assertEqual([lane['id'] for lane in data['lanes']], ['todo', 'human_decision', 'worker', 'human_action', 'done'])
-        self.assertEqual(data['lanes'][1]['tasks'][0]['decision'], {'title': '方針の判断', 'answered': False, 'withdrawn': False})
+        self.assertEqual([lane['id'] for lane in data['lanes']], ['todo', 'doing', 'human_decision', 'worker', 'human_action', 'done'])
+        human = next(lane for lane in data['lanes'] if lane['id'] == 'human_decision')
+        self.assertEqual(human['tasks'][0]['decision'], {'title': '方針の判断', 'answered': False, 'withdrawn': False})
         for method, path in (('POST', '/api/tasks'), ('POST', '/api/tasks/t1')):
             self.assertEqual(self.request(method, path, {'lane': 'done'})[0], 404)
         self.assertEqual(Store(self.db).tasks()[0]['lane'], 'human_decision')
+
+    def test_http_tasks_の_stale_seconds_は_doing_の古い_claim_だけを返す(self):
+        store = Store(self.db)
+        seed_task(store, {'id': 'old', 'title': '古い着手'})
+        seed_task(store, {'id': 'new', 'title': '新しい着手'})
+        store.claim_task('old', 'worker-old', now='2020-01-01T00:00:00.000000+00:00')
+        store.claim_task('new', 'worker-new', now='2099-01-01T00:00:00.000000+00:00')
+        status, data, _ = self.request('GET', '/api/tasks?stale_seconds=60')
+        self.assertEqual(status, 200)
+        self.assertEqual([task['id'] for lane in data['lanes'] for task in lane['tasks']], ['old'])
+        self.assertEqual(data['lanes'][0]['tasks'][0]['claimed_by'], 'worker-old')
+        self.assertEqual(self.request('GET', '/api/tasks?stale_seconds=bogus')[0], 400)
+        self.assertEqual(self.request('GET', '/api/tasks?lane=todo&stale_seconds=0')[0], 400)
 
     def test_http_update_と_withdraw(self):
         _, item, _ = self.request('POST', '/api/decisions', request_payload())

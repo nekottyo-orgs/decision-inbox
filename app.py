@@ -21,16 +21,16 @@ import tempfile
 import threading
 import time
 import tomllib
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 131072
 ASSETS = {'/assets/demo-flow.svg': ('assets/demo-flow.svg', 'image/svg+xml')}
-LANES = {'todo': '未着手', 'human_decision': '人の判断待ち', 'worker': 'worker 作業中', 'human_action': '人の操作待ち', 'done': '完了'}
-RECONCILE_HELP = 'reconciler だけが使う。lane と機械の欄 (machine) を同時に書く。remaining は変えない。lane を書く経路はこれだけ。指定した --from 系の条件が一致するときだけ書く (一致しなければ exit 3)'
+LANES = {'todo': '未着手', 'doing': '着手済み', 'human_decision': '人の判断待ち', 'worker': 'worker 作業中', 'human_action': '人の操作待ち', 'done': '完了'}
+RECONCILE_HELP = 'reconciler だけが使う。lane と機械の欄 (machine) を同時に書く。remaining は変えない。reconciler が lane を書く経路はこれだけ (着手と解放は task claim / release)。指定した --from 系の条件が一致するときだけ書く (一致しなければ exit 3)'
 LANE_REFUSED = 'lane は reconciler が書く。手で打っても次の reconcile が派生値に戻す'
-# lane と machine は reconciler 専用 (reconcile_lane だけが書く) なので、add / update の項目に入れない
+# lane と machine は add / update の項目に入れない。lane は reconcile_lane と claim / release だけが書く
 TASK_FIELDS = ('title', 'request', 'pane', 'run', 'result', 'remaining', 'decision_id', 'kind', 'done_when')
 # 依頼の種類。判断 / 監視 / 調査 / 実装
 TASK_KINDS = ('decision', 'monitor', 'research', 'implement')
@@ -460,6 +460,12 @@ class Store:
             for column in ('kind', 'done_when'):
                 if column not in columns:
                     connection.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            # claim (着手) の欄も同じく足すだけ。未 claim は空文字で、旧 release の INSERT も DEFAULT で通る。
+            # 既存の行は空のまま読み、claim した行だけが doing と claimed_by / claimed_at を持つ
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(tasks)')}
+            for column in ('claimed_by', 'claimed_at'):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             # 更新・取り下げは decisions に列を足さず別表に積む。decisions の列や状態の CHECK を変えると
             # 旧 release が開けなくなるため。取り下げ済み = withdraw 行があること。旧 release に戻すと
             # この表は読まれず、取り下げ済みの判断が未回答として再表示される
@@ -807,6 +813,10 @@ class Store:
             ))'''
         params = (identifier, *conditions.values())
         assignment = {'lane': lane, 'machine': machine}
+        # 完了したら claim は解除する。result を記録して done にする従来フローでも同じ経路を通る
+        if lane == 'done':
+            assignment['claimed_by'] = ''
+            assignment['claimed_at'] = ''
         if pane is not None:
             assignment['pane'] = pane
         columns = ','.join(f'{key}=?' for key in assignment)
@@ -1166,20 +1176,80 @@ class Store:
             posts = [dict(item) for item in connection.execute('SELECT * FROM posts WHERE task_id=? ORDER BY id', (task_id,))]
         return {'task': task, 'messages': messages, 'posts': posts, 'sessions': sessions}
 
-    def tasks(self, lane=None):
-        if lane is not None and lane not in LANES:
-            raise AppError(400, 'lane は ' + ' / '.join(LANES) + ' のいずれかを指定してください')
-        with self.db() as connection:
-            rows = [dict(row) for row in connection.execute('''SELECT tasks.*, decisions.payload AS decision_payload, decisions.choice AS decision_choice,
-                EXISTS(SELECT 1 FROM decision_changes WHERE decision_id=tasks.decision_id AND event='withdraw') AS decision_withdrawn
-                FROM tasks LEFT JOIN decisions ON decisions.id=tasks.decision_id ORDER BY tasks.created_at,tasks.id''')]
+    def _task_rows(self, connection, where='', params=(), order='tasks.created_at,tasks.id'):
+        query = '''SELECT tasks.*, decisions.payload AS decision_payload, decisions.choice AS decision_choice,
+            EXISTS(SELECT 1 FROM decision_changes WHERE decision_id=tasks.decision_id AND event='withdraw') AS decision_withdrawn
+            FROM tasks LEFT JOIN decisions ON decisions.id=tasks.decision_id'''
+        if where:
+            query += ' WHERE ' + where
+        query += ' ORDER BY ' + order
+        rows = [dict(row) for row in connection.execute(query, params)]
         # web / CLI / TUI が同じ形で判断の題名と回答の有無を出せるよう、ここで 1 度だけ引く
         for row in rows:
             payload, choice, withdrawn = row.pop('decision_payload'), row.pop('decision_choice'), row.pop('decision_withdrawn')
             row['decision'] = {'title': json.loads(payload)['title'], 'answered': choice is not None, 'withdrawn': bool(withdrawn)} if payload else None
+        return rows
+
+    def tasks(self, lane=None, stale_seconds=None, now=None):
+        if lane is not None and lane not in LANES:
+            raise AppError(400, 'lane は ' + ' / '.join(LANES) + ' のいずれかを指定してください')
+        if stale_seconds is not None:
+            if type(stale_seconds) is not int or stale_seconds < 0:
+                raise AppError(400, 'stale_seconds は 0 以上の整数を指定してください')
+            if lane not in (None, 'doing'):
+                raise AppError(400, 'stale_seconds は lane doing のときだけ指定できます')
+            moment = datetime.fromisoformat(now) if now is not None else datetime.now(timezone.utc)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            cutoff = (moment - timedelta(seconds=stale_seconds)).astimezone(timezone.utc).isoformat(timespec='microseconds')
+            with self.db() as connection:
+                # 回収するかどうかは消費側が決める。ここでは DB の事実 (doing と古い claimed_at) だけを返す
+                return self._task_rows(connection, "tasks.lane='doing' AND tasks.claimed_at<>'' AND tasks.claimed_at<=?",
+                                       (cutoff,), 'tasks.claimed_at,tasks.id')
+        with self.db() as connection:
+            rows = self._task_rows(connection)
         order = list(LANES)
         rows = [row for row in rows if lane is None or row['lane'] == lane]
         return sorted(rows, key=lambda row: order.index(row['lane']) if row['lane'] in order else len(order))
+
+    def stale_tasks(self, older_than_seconds, now=None):
+        return self.tasks(stale_seconds=older_than_seconds, now=now)
+
+    def claim_task(self, identifier, worker, now=None):
+        """todo の task を doing へ原子的に移す。claim 済み (doing) の task は 409 で断る。"""
+        text(worker, 'worker', 200)
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM tasks WHERE id=?', (identifier,)).fetchone()
+            if not row:
+                raise AppError(404, 'task が見つかりません')
+            if row['lane'] != 'todo':
+                raise AppError(409, f"lane が {row['lane']} のため claim できません (todo のときだけ claim できます)")
+            claimed_at = now if now is not None else utc_now()
+            # 条件付き UPDATE で todo のときだけ書き、既に進んだ行は上書きしない
+            cursor = connection.execute(
+                "UPDATE tasks SET lane='doing',claimed_by=?,claimed_at=?,updated_at=? WHERE id=? AND lane='todo'",
+                (worker, claimed_at, timestamp_after(row['updated_at']), identifier))
+            if not cursor.rowcount:
+                raise AppError(409, 'lane が変わったため claim できません')
+            return dict(connection.execute('SELECT * FROM tasks WHERE id=?', (identifier,)).fetchone())
+
+    def release_task(self, identifier, worker=None):
+        """doing の claim を todo に戻して解放する。worker を渡すと claim した相手と照合する。"""
+        if worker is not None:
+            text(worker, 'worker', 200)
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM tasks WHERE id=?', (identifier,)).fetchone()
+            if not row:
+                raise AppError(404, 'task が見つかりません')
+            if row['lane'] != 'doing':
+                raise AppError(409, f"lane が {row['lane']} のため release できません (doing のときだけ解放できます)")
+            if worker is not None and row['claimed_by'] != worker:
+                raise AppError(409, 'claim した worker と違うため release できません')
+            connection.execute("UPDATE tasks SET lane='todo',claimed_by='',claimed_at='',updated_at=? WHERE id=? AND lane='doing'",
+                               (timestamp_after(row['updated_at']), identifier))
+            return dict(connection.execute('SELECT * FROM tasks WHERE id=?', (identifier,)).fetchone())
 
     def claim(self, worker, lease_seconds=300, key_prefix=None, on_claim=None):
         text(worker, 'worker', 200)
@@ -1383,14 +1453,28 @@ class Handler(BaseHTTPRequestHandler):
             self.check_host()
             if not self.path.startswith('/') or self.path.startswith('//'):
                 raise AppError(404, '見つかりません')
-            path = urlsplit(self.path).path
+            parsed = urlsplit(self.path)
+            path = parsed.path
             store = self.server.store
             if self.command == 'GET':
                 if path == '/api/decisions':
                     return self.json_response(200, {'decisions': store.list(), 'demo': self.server.demo})
                 if path == '/api/tasks':
-                    # 書き込みは CLI に一本化しているので、HTTP は一覧の GET だけを出す
-                    return self.json_response(200, task_lanes(store))
+                    # 書き込みは CLI に一本化しているので、HTTP は一覧の GET だけを出す。
+                    # stale_seconds で doing の古い claim だけに絞れる (回収は消費側)
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    stale = query.pop('stale_seconds', None)
+                    lane = query.pop('lane', None)
+                    if query:
+                        raise AppError(400, '未知の query です')
+                    lane = lane[0] if lane is not None else None
+                    stale = stale[0] if stale is not None else None
+                    if stale is not None:
+                        try:
+                            stale = int(stale)
+                        except ValueError:
+                            raise AppError(400, 'stale_seconds は 0 以上の整数を指定してください') from None
+                    return self.json_response(200, task_lanes(store, lane, stale))
                 if path == '/api/board':
                     board = store.affiliation()
                     board['posts'] = store.posts()['posts']
@@ -1532,9 +1616,9 @@ def decision_text(task):
     return f"{state} {decision['title']}  [{task['decision_id']}]"
 
 
-def format_tasks(store, lane=None):
+def format_tasks(store, lane=None, stale_seconds=None):
     lines = []
-    tasks = store.tasks(lane)
+    tasks = store.tasks(lane, stale_seconds)
     for key, label in LANES.items():
         if lane in (None, key):
             group = [task for task in tasks if task['lane'] == key]
@@ -1542,7 +1626,8 @@ def format_tasks(store, lane=None):
             for task in group:
                 lines.append(f"- {task['title']}  [{task['id']}]")
                 updated = datetime.fromisoformat(task['updated_at']).astimezone().strftime('%m-%d %H:%M')
-                parts = [('依頼', task['request']), ('担当', f"{task['pane']} {task['run']}".strip()), ('結果', task['result']), ('種類', task.get('kind', '')), ('完了の条件', task.get('done_when', '')), ('機械', task.get('machine', '')), ('残り', task['remaining']), ('判断', decision_text(task)), ('更新', updated)]
+                claim = f"{task.get('claimed_by', '')} {task.get('claimed_at', '')}".strip()
+                parts = [('依頼', task['request']), ('担当', f"{task['pane']} {task['run']}".strip()), ('claim', claim), ('結果', task['result']), ('種類', task.get('kind', '')), ('完了の条件', task.get('done_when', '')), ('機械', task.get('machine', '')), ('残り', task['remaining']), ('判断', decision_text(task)), ('更新', updated)]
                 lines.append('  ' + ' / '.join(f'{name}: {value}' for name, value in parts if value))
     return '\n'.join(lines)
 
@@ -1568,11 +1653,26 @@ def run_task(store, args):
         return store.update_task(args.id, {key: value for key, value in payload.items() if value is not None})
     if args.task_command == 'delete':
         return store.delete_task(args.id)
-    return task_lanes(store, args.lane) if args.json else None
+    if args.task_command == 'claim':
+        return store.claim_task(args.id, args.worker)
+    if args.task_command == 'release':
+        return store.release_task(args.id, args.worker)
+    if args.task_command == 'stale':
+        # stale は doing のまま古い claim だけを一覧にする。回収は消費側が行う
+        args.lane = 'doing'
+        args.stale_seconds = args.seconds
+        return task_lanes(store, 'doing', args.seconds) if args.json else None
+    if args.task_command == 'list' and args.stale_seconds is not None and args.lane is None:
+        # stale の一覧は doing だけを出す (全 lane の空の見出しを並べない)
+        args.lane = 'doing'
+    return task_lanes(store, args.lane, getattr(args, 'stale_seconds', None)) if args.json else None
 
 
-def task_lanes(store, lane=None):
-    tasks = store.tasks(lane)
+def task_lanes(store, lane=None, stale_seconds=None):
+    if lane is None and stale_seconds is not None:
+        # stale の一覧は doing だけを出す (全 lane の空の見出しを並べない)
+        lane = 'doing'
+    tasks = store.tasks(lane, stale_seconds)
     return {'lanes': [{'id': key, 'label': label, 'tasks': [task for task in tasks if task['lane'] == key]} for key, label in LANES.items() if lane in (None, key)]}
 
 
@@ -3657,10 +3757,18 @@ def main(argv=None):
     backup.add_argument('--output', type=Path, required=True)
     task = commands.add_parser('task', help='依頼の進み具合を管理する')
     task_commands = task.add_subparsers(dest='task_command', required=True)
-    for name in ('add', 'move', 'reconcile-lane', 'update', 'delete', 'list'):
+    for name in ('add', 'move', 'reconcile-lane', 'update', 'delete', 'list', 'claim', 'release', 'stale'):
         # move と add の --lane は Store が断る。error の文を出すため parser には残す (help には出さない)
-        sub = task_commands.add_parser(name, formatter_class=epilog_format, help=RECONCILE_HELP if name == 'reconcile-lane' else None, description=RECONCILE_HELP if name == 'reconcile-lane' else None, epilog='既定は lane ごとの文字の一覧。--json は {"lanes": [{"id": "lane 名", "label": "表示名", "tasks": [task, ...]}, ...]} (lane は ' + ' / '.join(LANES) + ' の順)' if name == 'list' else None)
-        if name != 'list':
+        sub = task_commands.add_parser(
+            name,
+            formatter_class=epilog_format,
+            help={'claim': 'todo の task を doing にして claimed_by / claimed_at を記録する (競合したら失敗)',
+                  'release': 'doing の claim を解放して todo に戻す',
+                  'stale': 'doing のまま claimed_at から指定秒数経過した task を引く (回収は消費側)'}.get(name, RECONCILE_HELP if name == 'reconcile-lane' else None),
+            description=RECONCILE_HELP if name == 'reconcile-lane' else None,
+            epilog='既定は lane ごとの文字の一覧。--json は {"lanes": [{"id": "lane 名", "label": "表示名", "tasks": [task, ...]}, ...]} (lane は ' + ' / '.join(LANES) + ' の順)' if name in ('list', 'stale') else None,
+        )
+        if name not in ('list', 'stale'):
             sub.add_argument('--id', required=True)
         if name == 'add':
             sub.add_argument('--title', required=True)
@@ -3685,8 +3793,16 @@ def main(argv=None):
             sub.add_argument('--from-remaining', dest='expect_remaining', help='書く前の remaining。空文字も比較する' + snapshot_help)
             sub.add_argument('--from-decision-id', dest='expect_decision_id', help='書く前の decision_id。空文字は関連付けなし' + snapshot_help)
             sub.add_argument('--from-updated-at', dest='expect_updated_at', help='書く前の updated_at' + snapshot_help)
+        if name == 'claim':
+            sub.add_argument('--worker', '--by', dest='worker', required=True, help='claim する worker。claimed_by に記録する')
+        if name == 'release':
+            sub.add_argument('--worker', '--by', dest='worker', help='claim した worker。指定すると claimed_by と照合する')
         if name == 'list':
             sub.add_argument('--lane')
+            sub.add_argument('--stale-seconds', '--stale', '--older-than', dest='stale_seconds', type=int, help='lane doing のうち claimed_at から指定秒数経過した task だけを出す')
+            sub.add_argument('--json', action='store_true')
+        if name == 'stale':
+            sub.add_argument('--seconds', '--older-than', dest='seconds', type=int, required=True, help='claimed_at から経過した秒数 (0 以上)')
             sub.add_argument('--json', action='store_true')
     run = commands.add_parser('run', help='agent の実行 (run) と pane の対応を記録する')
     run_commands = run.add_subparsers(dest='run_command', required=True)
@@ -3865,7 +3981,7 @@ def main(argv=None):
         if args.command == 'task':
             result = run_task(store, args)
             if result is None:
-                print(format_tasks(store, args.lane))
+                print(format_tasks(store, args.lane, getattr(args, 'stale_seconds', None)))
                 return 0
             print(json.dumps(result, ensure_ascii=False))
             return 0

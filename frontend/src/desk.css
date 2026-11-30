@@ -138,7 +138,7 @@
 .desk-screens button { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--desk-muted); font: inherit; font-size: 13px; cursor: pointer; }
 .desk-screens button:hover { background: #22323f; }
 .desk-screens button[aria-current="page"] { border-color: var(--desk-line); background: var(--desk-inset); color: var(--desk-text); }
-.task-lanes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.task-lanes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: start; }
 .task-lane, .task-done { min-width: 0; padding: 14px 12px; border: 1px solid var(--desk-line); border-radius: 8px; background: var(--desk-inset); }
 .task-lane.attention { border-color: #c98f6f; box-shadow: inset 0 3px #f1ad94; }
 .task-lane h2, .task-done summary { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; font-weight: 700; }
