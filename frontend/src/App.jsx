@@ -58,6 +58,15 @@ export default function App() {
     async function refresh() {
       if (refreshing.current || saving.current) return;
       refreshing.current = true;
+      // task / board / checks まで取得を終えるまでフラグを保持し、次のポーリングと重ねない。
+      // 古い /api/checks 応答が新しい表示を後から上書きするのを防ぐ。
+      try {
+        await refreshAll();
+      } finally {
+        refreshing.current = false;
+      }
+    }
+    async function refreshAll() {
       const requestedVersion = version.current;
       try {
         const data = await api('/api/decisions');
@@ -108,7 +117,7 @@ export default function App() {
       } catch {
         if (active) setState(previous => ({...previous, loading: false, errorKind: 'load',
           error: '案件を読み込めませんでした。表示中の内容と入力は保持しています。接続を確認してください。自動で再試行します。'}));
-      } finally { refreshing.current = false; }
+      }
       // task の失敗で判断の表示を止めない
       try {
         const data = await api('/api/tasks');

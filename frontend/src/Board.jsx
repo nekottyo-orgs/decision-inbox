@@ -368,7 +368,7 @@ export default function Board({board, lanes, decisions, checks = [], checksLoadi
       </div>
     </aside>
     <main className="board-main">
-      {error && <p className="board-post-error" role="alert">{error}</p>}
+      {error && view !== 'checks' && <p className="board-post-error" role="alert">{error}</p>}
       {view === 'checks' ? <>
           <h2 className="board-view-title">checks <span>— checks テーブルの設定と直近の実行 (読み取り専用)</span></h2>
           <CheckList checks={checks} loading={checksLoading} error={checksError} />
