@@ -242,6 +242,21 @@ sys.exit(2)
         rows = self.query_all(sql, params)
         return rows[0] if rows else None
 
+    def insert_pending_wake_task(self, task_id, *, pane=''):
+        """wake 候補 (needs_wake=1 の todo タスク) を直接仕込む。pane を入れると回収対象になる。"""
+        ts = '2023-11-14T22:13:20.000000+00:00'
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, lane, pane, created_at, updated_at, kind, done_when) "
+                "VALUES(?, ?, 'todo', ?, ?, ?, 'monitor', 'w')",
+                (task_id, task_id, pane, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES(?, 'noop', 'event', '', 's', 1, ?)",
+                (task_id, ts),
+            )
+
     # --- 1. Schema & user_version=2 & readonly list/status ---
 
     def test_additive_tables_keep_user_version_2_and_readonly_commands_do_not_create_db(self):
@@ -1554,6 +1569,166 @@ for key in keys:
         )
         self.assertEqual((failed, truncated, attempted), (set(), False, 4))
         self.assertEqual(order, ['t_fresh_newer', 't_retried_fault', 't_retried_ev', 't_newest'])
+
+    # --- 10b. wake 配送の無効化 (--no-wake) と失敗理由のログ ---
+
+    def test_no_wake_disables_start_and_end_delivery_but_keeps_recovery(self):
+        # 初回 tick で schema を作る (この時点の check は起票しない)
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/fire.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/fire.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        # 次の tick の step (6) で 1 件起票する版へ差し替え、終了時 wake の候補を作る
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/fire.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/fire.sh': '#!/bin/sh\necho \'{"key":"newk","title":"t","body":"b"}\'\n'},
+        )
+        self.insert_pending_wake_task('t_pending')
+        self.insert_pending_wake_task('t_claimed', pane='w1:p2')
+
+        seen = []
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            res, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000100.0,
+                deliver_fn=lambda c, t: seen.append(c['task_id']) or True,
+                wake_enabled=False,
+            )
+        self.assertEqual(rc, 0)
+        # 開始時 (t_pending) と終了時 (起票した newk) の候補があっても配送しない
+        self.assertEqual(seen, [])
+        self.assertEqual(res['wake_failed'], 0)
+        self.assertNotIn('warning:', err_buf.getvalue())
+        # 回収は無効化時も維持する (claim 済みタスクだけ needs_wake=0、notified_at は NULL のまま)
+        claimed = self.query_one('SELECT needs_wake, notified_at FROM check_tasks WHERE task_id=?', ('t_claimed',))
+        self.assertEqual((claimed['needs_wake'], claimed['notified_at']), (0, None))
+        # 配送しなかった候補は needs_wake=1 のまま残る
+        pending = self.query_one('SELECT needs_wake FROM check_tasks WHERE task_id=?', ('t_pending',))
+        self.assertEqual(pending['needs_wake'], 1)
+        created = self.query_one(
+            "SELECT ct.needs_wake FROM check_tasks ct JOIN tasks t ON t.id = ct.task_id "
+            "WHERE t.title = 'newk' OR ct.dedup_key = 'newk'"
+        )
+        self.assertIsNotNone(created)
+        self.assertEqual(created['needs_wake'], 1)
+
+    def test_cli_no_wake_flag_skips_delivery(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/fire.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/fire.sh': '#!/bin/sh\necho \'{"key":"k1","title":"t","body":"b"}\'\n'},
+        )
+        res = self.cli('check', 'tick', '--config', str(self.config), '--no-wake',
+                       env_extra={'CUE_CHECK_NOW': '1700000000'})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        body = json.loads(res.stdout)
+        self.assertEqual(body['wake_failed'], 0)
+        self.assertEqual(body['unnotified_tasks'], 1)
+        self.assertNotIn('warning:', res.stderr)
+        # run-inbox は send されたときだけログを書く -> 無効化時はファイルができず配送もされない
+        self.assertFalse(self.wake_log.exists())
+
+    def test_no_wake_suppresses_delivery_even_when_config_is_invalid(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        self.insert_pending_wake_task('t_pending')
+        self.commit_config('not valid = [')
+
+        seen = []
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            res, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000300.0,
+                deliver_fn=lambda c, t: seen.append(c['task_id']) or True,
+                wake_enabled=False,
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(res['status'], 'config_error')
+        # config 検証より前に走る開始時 wake も抑止される
+        self.assertEqual(seen, [])
+        self.assertEqual(res['wake_failed'], 0)
+        self.assertNotIn('warning:', err_buf.getvalue())
+        self.assertEqual(
+            self.query_one('SELECT needs_wake FROM check_tasks WHERE task_id=?', ('t_pending',))['needs_wake'],
+            1,
+        )
+
+    def test_wake_delivery_runs_by_default(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        self.insert_pending_wake_task('t_pending')
+
+        seen = []
+        res, rc = run_check_tick(
+            self.db, self.config,
+            now_fn=lambda: 1700000100.0,
+            deliver_fn=lambda c, t: seen.append(c['task_id']) or True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, ['t_pending'])
+        self.assertEqual(res['wake_failed'], 0)
+        self.assertEqual(
+            self.query_one('SELECT needs_wake FROM check_tasks WHERE task_id=?', ('t_pending',))['needs_wake'],
+            0,
+        )
+
+    def test_wake_failure_reason_is_logged(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        self.insert_pending_wake_task('t_pending')
+
+        err_buf = io.StringIO()
+        with mock.patch(
+            'app._deliver_wake_run_inbox',
+            return_value=(False, 'run-inbox send failed (rc=127): no run-inbox.sh'),
+        ), contextlib.redirect_stderr(err_buf):
+            res, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000100.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(res['wake_failed'], 1)
+        self.assertIn('warning: check tick wake issue', err_buf.getvalue())
+        self.assertIn('t_pending: run-inbox send failed (rc=127): no run-inbox.sh', err_buf.getvalue())
+
+    def test_wake_failure_reason_with_newlines_and_long_text_stays_one_line(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        self.insert_pending_wake_task('t_pending')
+
+        forged_reason = 'line1\nline2\r\ninjected: warning: fake\n' + 'A' * 1000
+        err_buf = io.StringIO()
+        with mock.patch('app._deliver_wake_run_inbox', return_value=(False, forged_reason)), \
+                contextlib.redirect_stderr(err_buf):
+            res, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000100.0,
+            )
+        self.assertEqual((rc, res['wake_failed']), (0, 1))
+        stderr_text = err_buf.getvalue()
+        warning_lines = [ln for ln in stderr_text.splitlines() if 'warning: check tick wake issue' in ln]
+        self.assertEqual(len(warning_lines), 1)
+        line = warning_lines[0]
+        self.assertIn('line1 line2', line)
+        self.assertIn('...', line)
+        self.assertLess(len(line), 400)
+        # 改行で偽装した行が独立した行として出ていないこと
+        self.assertFalse(any(ln.startswith('injected:') for ln in stderr_text.splitlines()))
+        self.assertFalse(any(ln.startswith('line2') for ln in stderr_text.splitlines()))
 
     # --- 11. 30 日 prune と CLI list / status 表示 ---
 

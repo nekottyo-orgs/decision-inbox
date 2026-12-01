@@ -3196,6 +3196,24 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
     return True, ''
 
 
+CHECK_WAKE_REASON_LOG_LIMIT = 200
+
+
+def _sanitize_wake_failure_reason(reason, limit=CHECK_WAKE_REASON_LOG_LIMIT):
+    """配送失敗の理由を 1 行のログ断片にする (改行・制御文字の偽装と長大な行を防ぐ)。"""
+    text = ''.join(ch if ch.isprintable() else ' ' for ch in str(reason))
+    text = ' '.join(text.split())
+    if len(text) > limit:
+        text = text[:max(0, limit - 3)] + '...'
+    return text
+
+
+def _format_wake_failure_reasons(reasons):
+    if not reasons:
+        return ''
+    return ' reasons=[' + '; '.join(_sanitize_wake_failure_reason(r) for r in reasons) + ']'
+
+
 def run_wake_pass(
     db_path, *, now_iso_fn, mono_fn=time.monotonic,
     run_inbox_bin=None, wake_run_id=None, skip_task_ids=None,
@@ -3204,10 +3222,13 @@ def run_wake_pass(
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
     stop_on_db_contention=False,
     failed_ids_out=None,
+    delivery_enabled=True,
+    failure_reasons_out=None,
 ):
     """1 回の wake パスを実行する。
     (1) I/O ループ前に回収 (claim 済み・終了済みの needs_wake=0) を無条件に一括 UPDATE。
     (2) トランザクション外で run-inbox 投入 (1 件 5 秒、パス合計 20 秒、2 件連続失敗で CB)。
+    delivery_enabled=False では回収だけ行い、候補取得・配送・打ち切り判定をしない。
     戻り値: (failed_task_ids: set[str], truncated_by_budget: bool, attempted_count: int)。"""
     pass_budget_pos = max(0.0, float(pass_budget))
     pass_deadline = mono_fn() + pass_budget_pos
@@ -3236,6 +3257,10 @@ def run_wake_pass(
                            AND tasks.run = ''
                      )'''
             )
+
+        if not delivery_enabled:
+            # 配送を無効化しても回収 (claim 済み・終了済みの needs_wake=0) は維持する。
+            return set(), False, 0
 
         # 候補取得 (I/O 中はトランザクションを保持しない)
         with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
@@ -3276,9 +3301,15 @@ def run_wake_pass(
         attempted += 1
         attempt_iso = now_iso_fn()
         if deliver_fn is not None:
-            ok = bool(deliver_fn(candidate, item_timeout))
+            delivered = deliver_fn(candidate, item_timeout)
+            if isinstance(delivered, tuple):
+                ok = bool(delivered[0])
+                reason = str(delivered[1]) if len(delivered) > 1 and delivered[1] is not None else ''
+            else:
+                ok = bool(delivered)
+                reason = '' if ok else 'deliver_fn returned false'
         else:
-            ok, _reason = _deliver_wake_run_inbox(
+            ok, reason = _deliver_wake_run_inbox(
                 candidate, run_inbox_bin=inbox_bin, run_id_box=run_id_box, timeout=item_timeout, mono_fn=mono_fn,
             )
         if ok:
@@ -3287,6 +3318,10 @@ def run_wake_pass(
             failed_ids.add(candidate['task_id'])
             if failed_ids_out is not None:
                 failed_ids_out.add(candidate['task_id'])
+            if failure_reasons_out is not None:
+                failure_reasons_out.append(
+                    f"{candidate['task_id']}: {reason or 'unknown failure reason'}"
+                )
             consecutive_failures += 1
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
@@ -3450,6 +3485,7 @@ def run_check_tick(
     commit_reserve=None,
     commit_busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
     deliver_fn=None,
+    wake_enabled=True,
 ):
     """app.py check tick の本体。設計書 (issue-701-v9) の処理順 (1)〜(9) を厳密に実行する。"""
     db_path = _resolve_check_db_path(db_path)
@@ -3508,6 +3544,7 @@ def run_check_tick(
             tick_id = cursor.lastrowid
 
         all_failed = set()
+        wake_failure_reasons = []
         any_wake_truncated = False
 
         def _finalize_tick(status, exit_code, checks_deferred_val, *, error_msg=None, end_wake_skipped=False):
@@ -3540,7 +3577,8 @@ def run_check_tick(
 
             if all_failed or any_wake_truncated:
                 print(
-                    f'warning: check tick wake issue (wake_failed={len(all_failed)}, truncated={any_wake_truncated}, unnotified={unnotified})',
+                    f'warning: check tick wake issue (wake_failed={len(all_failed)}, truncated={any_wake_truncated}, unnotified={unnotified})'
+                    f'{_format_wake_failure_reasons(wake_failure_reasons)}',
                     file=sys.stderr,
                 )
 
@@ -3562,6 +3600,8 @@ def run_check_tick(
                 deliver_fn=deliver_fn,
                 busy_timeout_ms=commit_busy_timeout_ms,
                 failed_ids_out=all_failed,
+                delivery_enabled=wake_enabled,
+                failure_reasons_out=wake_failure_reasons,
             )
         except sqlite3.Error as db_error:
             any_wake_truncated = True
@@ -3708,6 +3748,8 @@ def run_check_tick(
                     deliver_fn=deliver_fn,
                     busy_timeout_ms=commit_busy_timeout_ms,
                     stop_on_db_contention=True,
+                    delivery_enabled=wake_enabled,
+                    failure_reasons_out=wake_failure_reasons,
                 )
                 all_failed |= end_failed
                 any_wake_truncated = any_wake_truncated or end_truncated
@@ -4153,6 +4195,7 @@ def main(argv=None):
     check_tick.add_argument('--config', type=Path, default=None, help='checks.toml の絶対パス (既定は環境変数 CUE_CHECKS_CONFIG)')
     check_tick.add_argument('--run-inbox', dest='run_inbox', default=None, help='run-inbox.sh のパス (既定は CUE_RUN_INBOX_BIN)')
     check_tick.add_argument('--run', dest='wake_run', default=None, help='通知先の run id (省略時は run-inbox.sh active で解決)')
+    check_tick.add_argument('--no-wake', dest='no_wake', action='store_true', help='wake の run-inbox 配送を行わない (needs_wake の回収のみ)')
     check_list = check_commands.add_parser('list', help='checks テーブルの鏡一覧を表示する')
     check_list.add_argument('--json', action='store_true', help='JSON で出力する')
     check_status = check_commands.add_parser('status', help='tick 履歴・未通知タスク・遅延などの稼働状態を表示する')
@@ -4183,6 +4226,7 @@ def main(argv=None):
                     args.db, config,
                     run_inbox_bin=args.run_inbox,
                     wake_run_id=args.wake_run,
+                    wake_enabled=not args.no_wake,
                 )
                 print(json.dumps(result, ensure_ascii=False))
                 return exit_code
