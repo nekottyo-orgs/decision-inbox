@@ -53,7 +53,8 @@ run (比較対象の中核):
 | `exit_code`, `outcome`, `events_deferred`, `clock_anomaly` | 同上 |
 | `stdout_excerpt`, `stderr_excerpt` | 同上。再生時の入力として使う (§2 の fidelity に従う) |
 | `events` | `check_run_events` の列: `{dedup_key, outcome, task_id, suppressed_by_task_id}`。task_id はゴールデン内の対応付け専用で、内容の比較には使わない |
-| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake}` |
+| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake}`。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない |
+| `tasks_final` | この run が作ったタスクの、抽出時点での最終状態: `{task_id, lane, updated_at}`。§2.1 の完了近似の材料であり、最終 lane が `"done"` のタスクは `updated_at` を完了近似時刻とする。タスク内容の比較には使わない |
 | `fault_task_created` | 故障タスクを作ったかどうか。故障タスクと run の対応付けは `check_tasks.kind='fault'` かつ同一 check かつ `created_at` が run の `finished_at` と一致することによる。一致で引けない場合は tick の区間内で最も近い run に付け、`fidelity` に `fault_link: "approx"` を記録する |
 
 stagnation:
@@ -70,6 +71,7 @@ stagnation:
 ケースごとに、再生入力が元の入力とどこまで一致するかを記録する。比較の可否と不一致の分類はこの値で決まる。
 
 - `stdout_maybe_truncated`: `stdout_excerpt` のバイト長が切り詰め上限 (4096) 付近 (4000 バイト以上) の場合に立てる。元の stdout は 4096 バイトで切り詰められる (`_excerpt_4k`) ため、このケースは入力を完全には再現できない。**比較対象から外し、件数を報告する**。
+- `stdout_maybe_lossy`: `stdout_excerpt` に置換文字 (U+FFFD) を含む場合に立てる。元の stdout の解釈は厳密な UTF-8 デコードで行われ、不正なバイト列は `failed_output` になるが、抜粋は `errors='replace'` で保存されるため、再生入力からは元のバイト列を復元できない (4000 バイト未満の短い stdout でも起こる)。正当な出力に U+FFFD 自体が含まれる場合も区別できないため、このケースも**比較対象から外し、件数を報告する**。
 - `timed_out` は台帳に列がないため `outcome == "failed_timeout"` から推定する。推定であることを `timed_out: "inferred"` として記録する (判断内容の比較には影響しない)。
 - `state_approx`: §2 のタスク完了近似に、その run の抑止判断が依存する場合に立てる。
 
@@ -80,7 +82,7 @@ stagnation:
 再生はスクラッチ DB (一時ファイル) に対して行い、ゴールデンの tick / run を時刻順に適用する。
 
 - `checks` 行は header のスナップショットから作り、`fault_count=0`、`last_started` / `last_actual_started_at` / `last_outcome` は NULL で初期化する。以後の状態は再生自体が進める。
-- タスクの完了は台帳に完了時刻の列がないため、`tasks.lane='done'` の行について `updated_at` を完了時刻の近似として使う。tick と tick の間に完了近似時刻が来るタスクは、その時点でスクラッチ側でも `lane='done'` にする。
+- タスクの完了は台帳に完了時刻の列がないため、ゴールデンの `tasks_final` で最終 lane が `"done"` のタスクについて、`updated_at` を完了時刻の近似 (完了近似時刻) として使う。各 tick の再生を始める前に、完了近似時刻がその tick の開始時刻以前にあるタスクはすべてスクラッチ側でも `lane='done'` にする (前の tick の区間内に完了近似時刻があるタスクも、次の tick の開始時点でまとめて適用する)。同一 tick の区間内にある完了は、その tick の途中では適用しない。
   - 抑止 (suppressed) の有無がこの近似に依存するケース (抑止元タスクの完了近似時刻が、対象 run と同じ tick 区間内にある場合) は `state_approx` とし、不一致の分類を `state_reconstruction_gap` とする。
 - 手動タスクなど check 由来でないタスクは抑止の対象にならないため、再構成の対象外とする。
 
@@ -105,7 +107,7 @@ stagnation:
 
 ### 2.3 比較とレポート
 
-比較項目は run ごとに: `outcome`、`events` (dedup_key ごとの fired / suppressed と抑止先)、`events_deferred`、`tasks_created` (正規化内容)、`fault_task_created`。tick ごとに: 滞留の起票有無 (条件付き)。
+比較項目は run ごとに: `outcome`、`events` (dedup_key ごとの fired / suppressed と抑止先)、`events_deferred`、`tasks_created` (正規化内容)、`fault_task_created`。tick ごとに: 滞留の起票有無と、起票されたタスクの正規化内容 (条件付き)。
 
 レポートは JSON で出力し、次を含む。
 
@@ -116,7 +118,7 @@ stagnation:
 
 | 分類 | 意味 |
 | --- | --- |
-| `input_truncated` | §1.3 の切り詰め疑いで入力を再現できない (原則は比較対象外だが、比較した場合の不一致に付ける) |
+| `input_truncated` | §1.3 の切り詰め疑い / 置換疑いで入力を再現できない (原則は比較対象外だが、比較した場合の不一致に付ける) |
 | `state_reconstruction_gap` | 事前状態の再構成 (完了近似・初期状態) の曖昧さで説明できる不一致 |
 | `unclassified` | 上記で説明できない不一致。人が次の 3 つに切り分ける |
 | `spec_error` | 仕様 (モデル・文書) の誤り |
@@ -128,7 +130,7 @@ stagnation:
 - 抽出と再生が再実行可能な形 (スクリプトまたはテスト) になっていること → `scripts/difftest.py` の `extract` / `replay` サブコマンドと `tests/test_difftest.py`。
 - 現行 Python 実装同士で全件一致すること:
   - 合成フィクスチャ台帳 (実際の tick を scripted check で駆動して作る台帳) では、**全ケース一致**をテストで要求する。フィクスチャは ok_silent / fired / suppressed / failed_exit / failed_output / fault 閾値到達による故障起票 / 滞留起票を含むこと。
-  - 実台帳では、fidelity が完全なケース (切り詰め疑いなし、抑止が完了近似に依存しない) の全件一致を確認し、対象外ケースは件数と理由を報告する。
+  - 実台帳では、fidelity が完全なケース (切り詰め疑い・置換疑いなし、抑止が完了近似に依存しない) の全件一致を確認し、対象外ケースは件数と理由を報告する。
 - 基盤が差分を検出できることの証跡として、ゴールデンの判断を 1 件人為的に書き換えた場合に、レポートがそのケースだけを不一致として挙げることをテストで確認する。
 
 ## 4. 運用上の注意
