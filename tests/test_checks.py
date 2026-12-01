@@ -299,6 +299,57 @@ sys.exit(2)
                  'created_at', 'updated_at', 'machine', 'kind', 'done_when', 'claimed_by', 'claimed_at'},
             )
 
+    def test_ensure_check_schema_migrates_legacy_check_ticks_adding_wake_disabled(self):
+        Store(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('''CREATE TABLE check_ticks (
+                id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL,
+                wake_failed INTEGER NOT NULL DEFAULT 0,
+                unnotified_tasks INTEGER NOT NULL DEFAULT 0,
+                checks_deferred INTEGER)''')
+            conn.execute(
+                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, ?, 'ok', 0, 0, 0)",
+                ('2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z'),
+            )
+            conn.commit()
+            cols_before = {r[1] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            self.assertNotIn('wake_disabled', cols_before)
+
+        # 未移行 DB でも読み取り専用の check_status_data は落ちずに wake_disabled=0 として読める
+        pre_status = check_status_data(self.db)
+        self.assertEqual(len(pre_status['recent_ticks']), 1)
+        self.assertEqual(pre_status['recent_ticks'][0]['wake_disabled'], 0)
+
+        ensure_check_schema(self.db)
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            cols_after = {r['name'] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            self.assertIn('wake_disabled', cols_after)
+            legacy_row = conn.execute('SELECT status, wake_disabled FROM check_ticks WHERE id=1').fetchone()
+            self.assertEqual((legacy_row['status'], legacy_row['wake_disabled']), ('ok', 0))
+            conn.execute(
+                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, 'ok', 0, 0, 0, 1)",
+                ('2026-12-01T00:01:00Z', '2026-12-01T00:01:01Z'),
+            )
+            conn.commit()
+            new_row = conn.execute('SELECT wake_disabled FROM check_ticks WHERE id=2').fetchone()
+            self.assertEqual(new_row['wake_disabled'], 1)
+
+        # 移行後の DB で run_check_tick (--no-wake 相当) も通る
+        self.commit_config(
+            '[[checks]]\nname = "c1"\ninterval = 300\ncommand = "scripts/ok.sh"\ntimeout = 30\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        res, rc = run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, wake_enabled=False)
+        self.assertEqual((rc, res['status']), (0, 'ok'))
+        tick_row = self.query_one('SELECT wake_disabled FROM check_ticks WHERE id=?', (res['tick_id'],))
+        self.assertEqual(tick_row['wake_disabled'], 1)
+
     # --- 2. 同時 tick の skip (flock) と lockfile の inode 維持 ---
 
     def test_concurrent_tick_is_skipped_without_unlinking_lockfile(self):
@@ -376,6 +427,59 @@ sys.exit(2)
         self.assertEqual(mode_after, mode_before)
         for tbl in ('checks', 'check_runs', 'check_run_events', 'check_ticks', 'check_tasks'):
             self.assertNotIn(tbl, tables_after)
+
+    def test_skip_on_legacy_check_ticks_without_wake_disabled_records_row_without_ddl(self):
+        # wake_disabled 列を持たない旧スキーマ check_ticks の DB で、ensure_check_schema 前に
+        # flock 競合が起きても skip 行を 1 件記録できること (DDL は行わない)
+        Store(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            mode_before = conn.execute('PRAGMA journal_mode').fetchone()[0].lower()
+            conn.execute('''CREATE TABLE check_ticks (
+                id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL,
+                wake_failed INTEGER NOT NULL DEFAULT 0,
+                unnotified_tasks INTEGER NOT NULL DEFAULT 0,
+                checks_deferred INTEGER)''')
+            conn.commit()
+            cols_before = {r[1] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            self.assertNotIn('wake_disabled', cols_before)
+
+        lock_file = check_lock_path(self.db)
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        err_buf = io.StringIO()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with contextlib.redirect_stderr(err_buf):
+                res, rc = run_check_tick(
+                    self.db, self.config,
+                    now_fn=lambda: 1700000000.0,
+                    wake_enabled=False,
+                )
+        finally:
+            os.close(fd)
+
+        self.assertEqual((rc, res['status']), (0, 'skipped'))
+        self.assertIsNotNone(res['tick_id'])
+        self.assertEqual(err_buf.getvalue(), '')
+
+        rows = self.query_all('SELECT id, status, checks_deferred FROM check_ticks ORDER BY id')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['id'], rows[0]['status'], rows[0]['checks_deferred']), (res['tick_id'], 'skipped', None))
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            mode_after = conn.execute('PRAGMA journal_mode').fetchone()[0].lower()
+            cols_after = {r[1] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            tables_after = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertEqual(mode_after, mode_before)
+        self.assertNotIn('wake_disabled', cols_after)
+        self.assertNotIn('check_tasks', tables_after)
+
+        st_data = check_status_data(self.db, now_fn=lambda: 1700000010.0)
+        self.assertEqual(len(st_data['recent_ticks']), 1)
+        self.assertEqual((st_data['recent_ticks'][0]['status'], st_data['recent_ticks'][0]['wake_disabled']), ('skipped', 0))
 
     def test_symlink_db_path_shares_lockfile_with_real_path(self):
         self.commit_config(
@@ -1741,6 +1845,127 @@ for key in keys:
             self.query_one('SELECT needs_wake FROM check_tasks WHERE task_id=?', ('t_pending',))['needs_wake'],
             0,
         )
+
+    def test_tick_records_wake_disabled_and_exposes_in_recent_ticks(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        res_enabled, rc1 = run_check_tick(
+            self.db, self.config,
+            now_fn=lambda: 1700000000.0,
+            deliver_fn=lambda c, t: True,
+        )
+        self.assertEqual((rc1, res_enabled['status']), (0, 'ok'))
+
+        res_disabled, rc2 = run_check_tick(
+            self.db, self.config,
+            now_fn=lambda: 1700000100.0,
+            deliver_fn=lambda c, t: True,
+            wake_enabled=False,
+        )
+        self.assertEqual((rc2, res_disabled['status']), (0, 'ok'))
+
+        lock_file = check_lock_path(self.db)
+        fd = os.open(lock_file, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res_skipped, rc3 = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000200.0,
+                wake_enabled=False,
+            )
+            self.assertEqual((rc3, res_skipped['status']), (0, 'skipped'))
+        finally:
+            os.close(fd)
+
+        rows = self.query_all('SELECT id, status, wake_disabled FROM check_ticks ORDER BY id')
+        self.assertEqual(
+            [(r['id'], r['status'], r['wake_disabled']) for r in rows],
+            [
+                (res_enabled['tick_id'], 'ok', 0),
+                (res_disabled['tick_id'], 'ok', 1),
+                (res_skipped['tick_id'], 'skipped', 1),
+            ],
+        )
+
+        st_data = check_status_data(self.db, now_fn=lambda: 1700000250.0)
+        self.assertTrue(all('wake_disabled' in t for t in st_data['recent_ticks']))
+        self.assertEqual([t['wake_disabled'] for t in st_data['recent_ticks']], [0, 1, 1])
+
+        st_cli = self.cli('check', 'status', '--json', env_extra={'CUE_CHECK_NOW': '1700000250'})
+        self.assertEqual(st_cli.returncode, 0, st_cli.stderr)
+        st_json = json.loads(st_cli.stdout)
+        self.assertTrue(all('wake_disabled' in t for t in st_json['recent_ticks']))
+        self.assertEqual([t['wake_disabled'] for t in st_json['recent_ticks']], [0, 1, 1])
+
+    def test_no_wake_suppresses_end_wake_budget_exhausted_warning(self):
+        # 未通知タスクがあり、終了時 wake の予算切れ (end_wake_skipped_by_budget) が起きても
+        # wake_enabled=False なら warning は出ず、wake_enabled=True なら warning が出ること
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/fire.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/fire.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, deliver_fn=lambda c, t: True)
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/fire.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/fire.sh': '#!/bin/sh\necho \'{"key":"k1","title":"t","body":"b"}\'\n'},
+        )
+
+        def _run_with_budget_exhaustion(wake_enabled, wall_base, mono_base):
+            with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute('DELETE FROM check_tasks')
+                conn.execute('DELETE FROM tasks')
+                conn.execute("UPDATE checks SET last_started=NULL, last_actual_started_at=NULL, last_outcome=NULL")
+
+            clock = FakeClock(wall=wall_base, mono=mono_base)
+            delivered = []
+
+            def slow_check(*args, **kwargs):
+                res = run_check_command(*args, **kwargs)
+                clock.advance(237.0)
+                return res
+
+            def slow_commit(*args, **kwargs):
+                res = commit_check_run(*args, **kwargs)
+                clock.advance(2.0)
+                return res
+
+            err_buf = io.StringIO()
+            with mock.patch('app.run_check_command', side_effect=slow_check), \
+                    mock.patch('app.commit_check_run', side_effect=slow_commit), \
+                    contextlib.redirect_stderr(err_buf):
+                body, rc = run_check_tick(
+                    self.db, self.config,
+                    now_fn=clock.now,
+                    mono_fn=clock.monotonic,
+                    tick_budget=240.0,
+                    wake_pass_budget=20.0,
+                    wake_item_timeout=5.0,
+                    deliver_fn=lambda cand, _timeout: delivered.append(cand['task_id']) or True,
+                    wake_enabled=wake_enabled,
+                )
+            return body, rc, delivered, err_buf.getvalue()
+
+        body_off, rc_off, delivered_off, stderr_off = _run_with_budget_exhaustion(
+            False, 1700000100.0, 1000.0,
+        )
+        self.assertEqual((rc_off, body_off['status']), (0, 'ok'))
+        self.assertEqual(body_off['unnotified_tasks'], 1)
+        self.assertEqual(body_off['wake_failed'], 0)
+        self.assertEqual(delivered_off, [])
+        self.assertNotIn('warning: check tick wake issue', stderr_off)
+
+        body_on, rc_on, delivered_on, stderr_on = _run_with_budget_exhaustion(
+            True, 1700000300.0, 2000.0,
+        )
+        self.assertEqual((rc_on, body_on['status']), (0, 'ok'))
+        self.assertEqual(body_on['unnotified_tasks'], 1)
+        self.assertEqual(body_on['wake_failed'], 0)
+        self.assertEqual(delivered_on, [])
+        self.assertIn('warning: check tick wake issue', stderr_on)
+        self.assertIn('truncated=True', stderr_on)
+        self.assertIn('unnotified=1', stderr_on)
 
     def test_wake_failure_reason_is_logged(self):
         self.commit_config(

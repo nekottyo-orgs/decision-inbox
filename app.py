@@ -2251,7 +2251,10 @@ def ensure_check_schema(db_path):
                 status TEXT NOT NULL,
                 wake_failed INTEGER NOT NULL DEFAULT 0,
                 unnotified_tasks INTEGER NOT NULL DEFAULT 0,
-                checks_deferred INTEGER)''')
+                checks_deferred INTEGER,
+                wake_disabled INTEGER NOT NULL DEFAULT 0)''')
+            if 'wake_disabled' not in {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}:
+                connection.execute('ALTER TABLE check_ticks ADD COLUMN wake_disabled INTEGER NOT NULL DEFAULT 0')
             connection.execute('CREATE INDEX IF NOT EXISTS check_ticks_started ON check_ticks(started_at)')
             connection.execute('''CREATE TABLE IF NOT EXISTS check_tasks (
                 task_id TEXT PRIMARY KEY,
@@ -2269,7 +2272,7 @@ def ensure_check_schema(db_path):
         connection.close()
 
 
-def _record_skipped_tick(db_path, started_iso):
+def _record_skipped_tick(db_path, started_iso, *, wake_enabled=True):
     """ロック不取得時の最小 skip 記録。DDL・WAL 切替は行わず、競合で書けない場合は stderr に残して終了する。"""
     resolved = _resolve_check_db_path(db_path)
     if not resolved.exists():
@@ -2281,10 +2284,17 @@ def _record_skipped_tick(db_path, started_iso):
         connection = sqlite3.connect(str(resolved), timeout=0.5)
         connection.execute('PRAGMA busy_timeout=500')
         with connection:
-            cursor = connection.execute(
-                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, ?, 'skipped', 0, 0, NULL)",
-                (started_iso, started_iso),
-            )
+            tick_columns = {row[1] for row in connection.execute('PRAGMA table_info(check_ticks)')}
+            if 'wake_disabled' in tick_columns:
+                cursor = connection.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, 'skipped', 0, 0, NULL, ?)",
+                    (started_iso, started_iso, int(not wake_enabled)),
+                )
+            else:
+                cursor = connection.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, ?, 'skipped', 0, 0, NULL)",
+                    (started_iso, started_iso),
+                )
             return cursor.lastrowid
     except sqlite3.Error as error:
         print(f'warning: check tick skipped (failed to record skip: {error})', file=sys.stderr)
@@ -3554,7 +3564,7 @@ def run_check_tick(
             if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
                 raise
             # ロック不取得: WAL 切替・DDL を行わず最小の skip 記録だけ行う
-            skip_id = _record_skipped_tick(db_path, tick_started_iso)
+            skip_id = _record_skipped_tick(db_path, tick_started_iso, wake_enabled=wake_enabled)
             return {
                 'tick_id': skip_id, 'status': 'skipped', 'started_at': tick_started_iso,
                 'finished_at': tick_started_iso, 'wake_failed': 0, 'unnotified_tasks': 0,
@@ -3568,8 +3578,8 @@ def run_check_tick(
         with _check_db(db_path) as connection:
             connection.execute('BEGIN IMMEDIATE')
             cursor = connection.execute(
-                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, NULL, 'running', 0, 0, NULL)",
-                (tick_started_iso,),
+                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, NULL, 'running', 0, 0, NULL, ?)",
+                (tick_started_iso, int(not wake_enabled)),
             )
             tick_id = cursor.lastrowid
 
@@ -3605,7 +3615,7 @@ def run_check_tick(
             if end_wake_skipped and (unnotified is None or unnotified > 0):
                 any_wake_truncated = True
 
-            if all_failed or any_wake_truncated:
+            if wake_enabled and (all_failed or any_wake_truncated):
                 print(
                     f'warning: check tick wake issue (wake_failed={len(all_failed)}, truncated={any_wake_truncated}, unnotified={unnotified})'
                     f'{_format_wake_failure_reasons(wake_failure_reasons)}',
@@ -3953,10 +3963,12 @@ def check_status_data(db_path, *, limit=20, now_fn=None):
             ).fetchone()
             empty['last_ok_tick_at'] = ok_row['ts'] if ok_row else None
 
+            tick_columns = {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}
+            wake_disabled_col = 'wake_disabled' if 'wake_disabled' in tick_columns else '0 AS wake_disabled'
             ticks = [
                 dict(row)
                 for row in connection.execute(
-                    'SELECT id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred FROM check_ticks ORDER BY id DESC LIMIT ?',
+                    f'SELECT id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, {wake_disabled_col} FROM check_ticks ORDER BY id DESC LIMIT ?',
                     (max(1, int(limit)),),
                 )
             ]
