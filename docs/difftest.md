@@ -54,7 +54,7 @@ run (比較対象の中核):
 | `exit_code`, `outcome`, `events_deferred`, `clock_anomaly` | 同上 |
 | `stdout_excerpt`, `stderr_excerpt` | 同上。再生時の入力として使う (§2 の fidelity に従う) |
 | `events` | `check_run_events` の列: `{dedup_key, outcome, task_id, suppressed_by_task_id}`。task_id はゴールデン内の対応付け専用で、内容の比較には使わない |
-| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake}`。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない。ただし `title` / `request` / `task_kind` / `done_when` は作成後に `update_task` で変更され得るため、抽出時点の行の値が作成時の値と一致する保証はない (§1.3 の `content_maybe_updated`) |
+| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake, created_at}`。`created_at` は滞留の最古タスク同着判定に使う。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない。ただし `title` / `request` / `task_kind` / `done_when` は作成後に `update_task` で変更され得るため、抽出時点の行の値が作成時の値と一致する保証はない (§1.3 の `content_maybe_updated`) |
 | `tasks_final` | この run が作ったタスクの、抽出時点での最終状態: `{task_id, lane, updated_at}`。§2.1 の完了近似の材料であり、最終 lane が `"done"` のタスクは `updated_at` を完了近似時刻とする。タスク内容の比較には使わない |
 | `fault_task_created` | 故障タスクを作ったかどうか。故障タスクと run の対応付けは `check_tasks.kind='fault'` かつ同一 check かつ `created_at` が run の `finished_at` と一致することによる。一致で引けない場合は tick の区間内で最も近い run に付け、`fidelity` に `fault_link: "approx"` を記録する |
 
@@ -106,10 +106,10 @@ stagnation:
 }
 ```
 
-- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。
+- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。`created_at` が同一のタスクが複数あり、ゴールデン側と再生側で選ばれた `oldest_task_id` が同着により異なる場合 (両タスクのゴールデン記録上の `created_at` が一致する場合) は、埋め込み ID をプレースホルダへ置換して一致とみなす。
 - Python アダプタは `app.py` の `commit_check_run` を直接呼び、コミット後の DB 差分から判断結果を組み立てる。
-- 外部アダプタ (将来の新言語実装) は `--adapter-cmd` で指定し、ケース JSON を標準入力で受け取り、判断 JSON を標準出力に返す形とする。ケース JSON には run レコードと、事前状態として必要な `checks` 行・open タスク一覧 (dedup_key と kind) を含める。
-- 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を tick の終了時に呼び、起票の有無と作られたタスクの正規化内容を比較する。呼び出しの時刻引数にはその tick の開始時刻 (`check_ticks.started_at`) を渡す (`app.py` が `tick_started_ts` を渡す実装に合わせる)。
+- 外部アダプタ (将来の新言語実装) は `--adapter-cmd` で指定し、ケース JSON を標準入力で受け取り、判断 JSON を標準出力に返す形とする。ケース JSON には run の判断入力 (check 設定、時刻、`exit_code`、`stdout_excerpt` / `stderr_excerpt`、`clock_anomaly`、入力側 `fidelity`) と、事前状態として必要な `checks` 行・open タスク一覧 (`dedup_key` と `kind`)・`tick`・`stagnation` 設定を含める。**ケース JSON には期待結果 (`outcome` / `events` / `events_deferred` / `tasks_created` / `tasks_final` / `fault_task_created`) を含めない**。
+- 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を tick の終了時に呼び、起票の有無と作られたタスクの正規化内容を比較する。呼び出しの時刻引数にはその tick の開始時刻 (`check_ticks.started_at`) を渡す (`app.py` が `tick_started_ts` を渡す実装に合わせる)。ただし外部アダプタ (`--adapter-cmd`) 使用時は Python 実装による肩代わりを避けるため滞留レコードを比較対象外とし、レポートのサマリで `excluded` に理由 `adapter_stagnation_unsupported` 付きで数える。
 
 ### 2.3 比較とレポート
 
@@ -117,7 +117,7 @@ stagnation:
 
 レポートは JSON で出力し、次を含む。
 
-- サマリ: 全ケース数、比較したケース数、一致数、不一致数 (分類別)、比較対象外のケース数 (理由別)。
+- サマリ: 全ケース数、比較したケース数、一致数、不一致数 (分類別)、滞留検出の曖昧ケース数 (`detection_ambiguous_cases`)、比較対象外のケース数 (理由別)。
 - 不一致の明細: tick / run の識別、フィールド、ゴールデン側の値、再生側の値、分類。
 
 不一致の分類:
@@ -126,6 +126,7 @@ stagnation:
 | --- | --- |
 | `input_truncated` | §1.3 の切り詰め疑い / 置換疑いで入力を再現できない (原則は比較対象外だが、比較した場合の不一致に付ける) |
 | `state_reconstruction_gap` | 事前状態の再構成 (完了近似・初期状態) の曖昧さで説明できる不一致 |
+| `detection_ambiguous` | 滞留 `created` の不一致のうち `golden=false` かつ `replay=true` のもの。元 tick で予算不足等により検出自体が skip されたかを台帳から判別できないため、明細に分類付きで残しつつサマリに別掲し、不一致数と終了コードには数えない (`golden=true` / `replay=false` は通常の不一致とする) |
 | `unclassified` | 上記で説明できない不一致。人が次の 3 つに切り分ける |
 | `spec_error` | 仕様 (モデル・文書) の誤り |
 | `impl_error` | 実装の誤り (新旧どちらか) |
