@@ -28,6 +28,7 @@ lean +leanprover/lean4:v4.36.0 proofs/SessionRegistry.lean
 lean +leanprover/lean4:v4.36.0 proofs/ReleaseSwitch.lean
 lean +leanprover/lean4:v4.36.0 proofs/DeliveryAttempt.lean
 lean +leanprover/lean4:v4.36.0 proofs/CheckRunner.lean
+lean +leanprover/lean4:v4.36.0 proofs/TickSemantics.lean
 lean +leanprover/lean4:v4.36.0 proofs/TaskStagnation.lean
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
@@ -108,6 +109,64 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `shouldSendWake` / `wakeDelivered` | `_deliver_wake_run_inbox` は発行成功または旧受信側の未対応時だけ、同じ期限の残り時間で送信する。`run_wake_pass` は送信成功後に `notified_at` を記録。旧受信側の未対応の判定 (rc=2 と stderr 1 行目の照合) はモデル外で、`tests/test_checks.py` が検査する |
 
 前提は、flock により tick が直列化されること、SQLite の `BEGIN IMMEDIATE` が 1 check 実行の確定を原子的に直列化すること、および単調時計が逆行しないこと。モデルの期限検証は各フェーズが計算上の期限を厳密に守る理想時計上の境界を扱い、OS スケジューリングによる待ち復帰オーバーヘッドや `SIGKILL` 後の uninterruptible sleep (D-state)、finalization 中も別 writer が DB ロックを保持し続けるケース (best-effort 終了処理の限界) は対象外。flock の競合・skip 記録、git checkout 検査、TOML 検証、JSONL 64KiB/スキーマ検証、プロセスグループ SIGTERM/SIGKILL・割り込み時 cleanup、run-inbox への wake (20 秒上限・CB・回収)、実プロセス遅延・SQLite ロック競合下の予算境界テスト、30 日 prune、`PRAGMA user_version = 2` 互換は `tests/test_checks.py` で検査する。
+
+## check tick のイベント起票・故障・lane (C5〜C9)
+
+[TickSemantics.lean](TickSemantics.lean) は、`app.py check tick` の C5 (イベント起票)、C6 (重複抑止)、C7 (fault の蓄積と故障起票)、C8 (task key / task id の生成)、C9 (tick が起こす lane 遷移) を、`CheckRunner.lean` / `TaskStagnation.lean` が扱わない範囲を補う形で検査する。C3 の出力検証が C5 の入力前提を与えることも含む。
+
+| モデル | 実装 |
+| --- | --- |
+| `keyValid` / `Event.keyOk` / `runValid` / `dedupKeys` / `noDupList` | `parse_check_jsonl` (`app.py:2813-2857`) が `CHECK_KEY_RE` (`app.py:2072`) と長さ 1〜200 で key を検証し、同一 stdout 内の `dedup_key` 重複を run 全体の不正にする (`app.py:2853-2855`) |
+| `processRun` / `invalid_run_skips_filing_and_accumulates_fault` / `processEvents_premise` | `commit_check_run` が `valid=False` を `failed_output` にし、イベントを 1 件も起票しない (`app.py:3044-3054`)。`processEvents_premise` が `CheckRunner.processEvents` の「検証済みで dedup_key が重複しない」前提を与える |
+| `fileEvents` / `Batch` / `event_filed_when_no_open_and_room` / `event_suppressed_when_open` | `commit_check_run` のイベントループが既存 open を `suppressed`、上限 `CHECK_EVENT_CAP=20` 未満を起票、上限後を `events_deferred` にする (`app.py:3072-3116`) |
+| `applyFailure` / `runFailureStreak` / `fault_detection_at_threshold` | `commit_check_run` の失敗系処理 (`app.py:3117-3153`)。open fault がある間はカウンタを進めず、閾値到達で `kind=fault`, `dedup_key=''` の task を todo で起票する |
+| `mkEventTask` / `mkFaultTask` / `mkStagnationTask` / `openCount` / `OpenUnique` | `check_tasks` の `(check_name, kind, dedup_key)` と `tasks.lane != 'done'` の照合 (`app.py:3076-3084`, `app.py:3119-3126`, `app.py:2654-2661`)。task id は `nextId` から生成し、一意性は UUID に依存する前提とする |
+| `applyStagnation` / `updateStagnationRequest` / `updateTaskById` | `detect_task_stagnation` の起票と、`request` が変わったときだけの `request` / `updated_at` 更新 (`app.py:2654-2706`)。どちらも lane を変えない |
+| `TickOp` / `runTick` / `TickSafety` / `runTick_preserves_safety` / `tickSequenceUnique_holds` | `run_check_tick` が複数 check を逐次処理し、flock と `BEGIN IMMEDIATE` で直列化する (`app.py:3530-3774`, `app.py:3056-3057`)。1 tick 内と tick 列の合成で open の一意性・新規 todo・既存 lane の保持を証明する |
+
+前提:
+
+- tick は `run_check_tick` の固定 lockfile による flock で直列化される。
+- 1 check 実行の確定は SQLite の `BEGIN IMMEDIATE` で原子的に行われる。
+- task id は `uuid.uuid4().hex` で生成され、モデルでは新規 id が既存 id と衝突しないことを仮定する。
+- 時刻は単調な自然数で表し、タイムゾーン付き ISO 8601 の比較はモデル外とする。
+- tick の間に外部 writer が同じ `(check, kind, dedup_key)` の open task を追加しない。追加されると `tickSequenceUnique_holds` の前提が崩れる。
+- 活性の公平性: 対象 check が due であり続け同じ key を出力し続けること、成功系や設定変更が失敗の連続を中断しないこと、対象の open task を外部が完了させないこと。tick 間の活性では、これに加えて対象 key に到達した時点で起票上限に空きがある tick が列に存在することを前提にする。
+
+既存モデルとの関係:
+
+- `CheckRunner.lean` は due 判定、outcome 優先順位、fault counter、20 件上限、`hasIncomplete` / `processEvents` を扱う。本ファイルは `processEvents` の入力前提を C3 側で保証し、tick 全体の合成と C8 / C9 を補う。既存モデルを置き換えない。
+- `TaskStagnation.lean` は滞留検出の `decide` (閾値、再通知間隔、候補選択) を扱う。本ファイルは滞留通知の task key と lane だけを扱う。
+- `CheckRunner.als` は有界モデルで重複抑止・故障カウンタ・名前空間分離を検査する。本ファイルは Alloy を置き換えず、tick レベルの合成と C8 / C9 を Lean で補う。
+
+命題のみ (証明は別途):
+
+- `EventEventuallyFiledAcrossTicks`: 公平な tick 列の下で、open task が無く起票上限に余裕がある event がいずれかの tick で起票されること。tick 列の公平性に加え、列の中に「対象 key に到達した時点で起票上限に空きがある tick」が存在することを前提に置く。`hasRoomTick` が、その tick の開始時点で対象 key より前に現れる key がすべて open で抑止されるため上限を消費しないことを表し、`initial = []`、`cap = 1`、`ticks = [["first", "target"]]` のように先行 key が上限を使う反例を排除する。対象 key が tick の先頭に現れる場合は空の先行列として前提が成り立つ。1 tick 分は `event_filed_when_no_open_and_room` で証明済みで、証明の穴は使わない。
+- `TickSequenceUnique` は命題として定義するが、`tickSequenceUnique_holds` で証明する (命題のみの一覧には含めない)。
+
+検査対象外:
+
+- C9 の下流 lane 遷移 (`Store.claim_task` / `Store.reconcile_lane` / `Store.update_task`) は tick の外なので扱わない。
+- C10 の滞留判定そのもの、C11 の wake、C12 の prune は扱わない。
+- `title` / `body` の NUL・サロゲート・長さ検査は key 検証ほどにはモデル化せず、`tests/test_checks.py` に残す。
+- task id の一意性、UUID の衝突、時計の巻き戻り、SQLite の実ロック競合はモデル外。
+
+### 仕様と実装の食い違い
+
+`docs/core-boundary.md` §6 の 8 件を再掲する。本仕様は実装も既存の記述も変更せず、tick 意味論のモデル化で参照した範囲を明示するだけである。件数: 8 件。
+
+| # | 参照 | 内容 | 本仕様との関係 |
+| --- | --- | --- | --- |
+| 1 | `proofs/README.md:102` | due 判定を `check_is_due` と呼ぶが、実装は `check_due_info` (`app.py:2761`) | 名称のずれ。C5〜C9 のモデルには影響しない |
+| 2 | `proofs/README.md:98` | mirror skip を `app.py:3264-3266` とするが、実際は `app.py:3671-3673` | 行番号のずれ。C5〜C9 のモデルには影響しない |
+| 3 | `proofs/README.md:98`, `proofs/CheckRunner.lean:525-538` | cleanup を `min(phaseStart + configured, cleanupDeadline)` で上限するとするが、実装は残量に応じて比例縮小する (`app.py:2343-2355`) | モデルと実装の差。本仕様の対象外 |
+| 4 | `API.md:160`, `app.py:3268-3271` | wake 回収の記述が実際の `(lane='todo' AND pane='' AND run='')` より狭い (`app.py:3288-3298`) | 挙動の記述不足。C11 のため本仕様の対象外 |
+| 5 | `API.md:164`, `app.py:2613-2615` | 未完了通知は常に `request` / `updated_at` を更新すると読めるが、実装は `request` が変わったときだけ更新する (`app.py:2662-2670`) | C10 の lane 更新。本仕様の `updateStagnationRequest` は実装側に合わせる |
+| 6 | `API.md:164` | 直近 done の `tasks.updated_at` を done 遷移時刻と同一視するが、done 後の更新でも進む (`app.py:786-805`, `app.py:853-868`) | 再通知の起点。本仕様は lane だけを扱い、再通知間隔は `TaskStagnation.lean` の範囲 |
+| 7 | `API.md:160` | check 用テーブルは追加のみとするが、レガシー DB では `Store.__init__` が `tasks` に列を追加する (`app.py:485-498`) | スキーマ移行の記述漏れ。本仕様の対象外 |
+| 8 | `app.py:3530` | `run_check_tick` の処理順コメントに (6.5) 滞留検出が無いが、実装は (6) と (7) の間で実行する (`app.py:3753-3774`) | コメント更新漏れ。本仕様の tick 合成は (6.5) を含む順序を前提にしない |
+
+
 
 ## check 由来タスクの滞留検出
 
