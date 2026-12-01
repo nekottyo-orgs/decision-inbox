@@ -131,7 +131,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - task id は `uuid.uuid4().hex` で生成され、モデルでは新規 id が既存 id と衝突しないことを仮定する。
 - 時刻は単調な自然数で表し、タイムゾーン付き ISO 8601 の比較はモデル外とする。
 - tick の間に外部 writer が同じ `(check, kind, dedup_key)` の open task を追加しない。追加されると `tickSequenceUnique_holds` の前提が崩れる。
-- 活性の公平性: 対象 check が due であり続け同じ key を出力し続けること、成功系や設定変更が失敗の連続を中断しないこと、対象の open task を外部が完了させないこと。
+- 活性の公平性: 対象 check が due であり続け同じ key を出力し続けること、成功系や設定変更が失敗の連続を中断しないこと、対象の open task を外部が完了させないこと。tick 間の活性では、これに加えて対象 key に到達した時点で起票上限に空きがある tick が列に存在することを前提にする。
 
 既存モデルとの関係:
 
@@ -141,7 +141,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 命題のみ (証明は別途):
 
-- `EventEventuallyFiledAcrossTicks`: 公平な tick 列の下で、open task が無く起票上限に余裕がある event がいずれかの tick で起票されること。1 tick 分は `event_filed_when_no_open_and_room` で証明済みで、tick 列の公平性を仮定に残す。証明の穴は使わない。
+- `EventEventuallyFiledAcrossTicks`: 公平な tick 列の下で、open task が無く起票上限に余裕がある event がいずれかの tick で起票されること。tick 列の公平性に加え、列の中に「対象 key に到達した時点で起票上限に空きがある tick」が存在することを前提に置く。`hasRoomTick` が、その tick の開始時点で対象 key より前に現れる key がすべて open で抑止されるため上限を消費しないことを表し、`initial = []`、`cap = 1`、`ticks = [["first", "target"]]` のように先行 key が上限を使う反例を排除する。対象 key が tick の先頭に現れる場合は空の先行列として前提が成り立つ。1 tick 分は `event_filed_when_no_open_and_room` で証明済みで、証明の穴は使わない。
 - `TickSequenceUnique` は命題として定義するが、`tickSequenceUnique_holds` で証明する (命題のみの一覧には含めない)。
 
 検査対象外:

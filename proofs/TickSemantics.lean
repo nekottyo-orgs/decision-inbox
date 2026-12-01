@@ -1045,10 +1045,44 @@ def runEventTicks (chk : String) (cap : Nat) (finishedAt : Nat) :
           nextId := st.nextId + b.created.length
           created := st.created ++ b.created }
 
+/-- 1 tick の key 列を先頭から見て、`key` の最初の出現より前に現れる key が
+    すべて `tasks` で既に open なら true。既存 open は重複抑止されるため起票上限を
+    消費しないので、このとき `key` の処理時点で上限に空きがある。 -/
+def reachesKeyWithRoom (chk : String) (tasks : List TaskRecord)
+    (keys : List String) (key : String) : Bool :=
+  match keys with
+  | [] => false
+  | k :: rest =>
+      if k = key then true
+      else if hasOpen tasks chk .event k then reachesKeyWithRoom chk tasks rest key
+      else false
+
+/-- tick 列を先頭から実行し、各 tick の開始時点の tasks で `reachesKeyWithRoom` を評価する。
+    対象 key に到達した時点で起票上限に空きがある tick が 1 つでもあれば true。 -/
+def hasRoomTick (chk : String) (cap : Nat) (finishedAt : Nat)
+    (ticks : List (List String)) (st : TickState) (key : String) : Bool :=
+  match ticks with
+  | [] => false
+  | ks :: rest =>
+      let b := fileEvents chk cap st.nextId finishedAt st.tasks ks
+      reachesKeyWithRoom chk st.tasks ks key ||
+        hasRoomTick chk cap finishedAt rest
+          { tasks := b.tasks
+            nextId := st.nextId + b.created.length
+            created := st.created ++ b.created }
+          key
+
 /-- 命題のみ (証明は別途): 公平な tick 列の下で、open task が無く起票上限に余裕がある
     event は、いずれかの tick で起票される。1 tick 分は
     `event_filed_when_no_open_and_room` で証明済みで、ここでは tick 列の公平性
-    (対象 check が due であり続け、同じ key を出力し続けること) を仮定に残す。 -/
+    (対象 check が due であり続け、同じ key を出力し続けること) を仮定に残す。
+
+    先行 key が上限を消費して対象 key が deferred になる反例
+    (`initial = []`, `cap = 1`, `ticks = [["first", "target"]]`) を排除するため、
+    「対象 key に到達した時点で起票上限に空きがある tick が列に存在する」ことを
+    `hasRoomTick` で前提に加える。`hasRoomTick` は、その tick の開始時点で対象 key
+    より前に現れる key がすべて open で抑止されるため上限を消費しないことを表す。
+    対象 key が tick の先頭に現れる場合は、空の先行列としてこの前提が成り立つ。 -/
 def EventEventuallyFiledAcrossTicks
     (chk : String) (key : String) (cap : Nat) (finishedAt : Nat)
     (ticks : List (List String)) (initial : List TaskRecord) : Prop :=
@@ -1056,6 +1090,7 @@ def EventEventuallyFiledAcrossTicks
   (∀ ks ∈ ticks, key ∈ ks) →
   0 < cap →
   hasOpen initial chk .event key = false →
+  hasRoomTick chk cap finishedAt ticks ⟨initial, 0, []⟩ key = true →
   hasOpen (runEventTicks chk cap finishedAt ticks ⟨initial, 0, []⟩).tasks chk .event key = true
 
 /-! ## 具体例の検査
@@ -1123,6 +1158,34 @@ def EventEventuallyFiledAcrossTicks
   guard ((st2.tasks.filter (fun t => t.id == 3)).all (fun t => t.request == "new request"))
   guard ((st2.tasks.filter (fun t => t.id == 3)).all (fun t => t.updatedAt == 15))
   guard (openCount st2.tasks "task-stagnation" .stagnation "" == 1)
+  pure true) == some true
+
+#guard (do
+  -- tick 間の活性: 先行 key が上限を消費する反例では、旧前提は成り立つが
+  -- 結論 (target が open) は偽で、新しい前提も成り立たない
+  let chk := "c"
+  let key := "target"
+  let cap := 1
+  let finishedAt := 10
+  let cexTicks : List (List String) := [["first", "target"]]
+  guard (cexTicks.isEmpty == false)
+  guard (cexTicks.all (fun ks => ks.contains key))
+  guard (decide (0 < cap))
+  guard (hasOpen ([] : List TaskRecord) chk .event key == false)
+  let stCex := runEventTicks chk cap finishedAt cexTicks ⟨[], 0, []⟩
+  guard (hasOpen stCex.tasks chk .event key == false)
+  guard (hasRoomTick chk cap finishedAt cexTicks ⟨[], 0, []⟩ key == false)
+  -- 対象 key が tick の先頭なら、新しい前提が成り立ち、key は起票される
+  let okTicks : List (List String) := [[key]]
+  guard (hasRoomTick chk cap finishedAt okTicks ⟨[], 0, []⟩ key == true)
+  let stOk := runEventTicks chk cap finishedAt okTicks ⟨[], 0, []⟩
+  guard (hasOpen stOk.tasks chk .event key == true)
+  -- 先行 key が前の tick で起票済みなら、後の tick では抑止され上限を消費しない
+  let seed := fileEvents chk cap 0 finishedAt [] ["first"]
+  let afterSeedTicks : List (List String) := [["first", "target"]]
+  guard (hasRoomTick chk cap finishedAt afterSeedTicks ⟨seed.tasks, 0, []⟩ key == true)
+  let stAfterSeed := runEventTicks chk cap finishedAt afterSeedTicks ⟨seed.tasks, 0, []⟩
+  guard (hasOpen stAfterSeed.tasks chk .event key == true)
   pure true) == some true
 
 end TickSemantics
