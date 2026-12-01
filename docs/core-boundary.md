@@ -54,7 +54,7 @@
 | --- | --- | --- | --- |
 | `skipped` | lock 不取得。skip 行だけ記録 | 0 | `app.py:3566-3572`, `app.py:2290-2297` |
 | `running` | tick 実行中。異常終了すると残留し得る | - | `app.py:3580-3584` |
-| `ok` | 完走 (全 check の commit が成功)。個別 check の失敗 (`failed_exit` 等) は含み得る | 0 | `app.py:3698-3699`, `app.py:3811` |
+| `ok` | 完走。個別 check の失敗 (`failed_exit` 等) や、残り時間が timeout 未満の後続 check の延期 (未実行のまま `checks_deferred` に計上) を含み得る | 0 | `app.py:3698-3699`, `app.py:3811` |
 | `aborted` | 予算切れ・中断。中断した check 自身は状態を進めないが、それ以前に commit 済みの check の状態更新は残る | 0 | `app.py:3701-3716`, `app.py:3748-3751` |
 | `config_error` | checkout / TOML 検証失敗 | 1 | `app.py:3658-3661` |
 | `failed` | DB エラー、commit 失敗、滞留検出失敗 | 1 | `app.py:3675-3682`, `app.py:3741-3746`, `app.py:3806-3808` |
@@ -331,7 +331,7 @@
 
 **維持している不変条件**
 
-- `fault_count` は通常 `fault_threshold` 未満で、閾値到達時に 0 に戻る。例外として、設定変更で `fault_threshold` を既存の `fault_count` 以下に下げた場合、鏡同期は count を保持するため (C1)、同期直後は `fault_count >= fault_threshold` になり得る。次の失敗系 outcome で故障起票と 0 へのリセットが起きる (`app.py:2722-2734`)。
+- `fault_count` は通常 `fault_threshold` 未満で、閾値到達時に 0 に戻る。例外として、設定変更で `fault_threshold` を既存の `fault_count` 以下に下げた場合、鏡同期は count を保持するため (C1)、同期直後は `fault_count >= fault_threshold` になり得る。間に成功系 outcome が来れば count は 0 に戻って起票は起きず、成功を挟まず次の失敗系 outcome が来た場合に故障起票と 0 へのリセットが起きる (`app.py:2722-2734`)。
 - open fault がある間は `fault_count=0` が維持され、二重起票しない。
 - `command` 変更または無効化で `fault_count=0`。`env` / `timeout` の変更では保持する (`app.py:2723-2724`, `app.py:2748-2753`)。
 
