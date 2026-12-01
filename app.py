@@ -2284,10 +2284,17 @@ def _record_skipped_tick(db_path, started_iso, *, wake_enabled=True):
         connection = sqlite3.connect(str(resolved), timeout=0.5)
         connection.execute('PRAGMA busy_timeout=500')
         with connection:
-            cursor = connection.execute(
-                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, 'skipped', 0, 0, NULL, ?)",
-                (started_iso, started_iso, int(not wake_enabled)),
-            )
+            tick_columns = {row[1] for row in connection.execute('PRAGMA table_info(check_ticks)')}
+            if 'wake_disabled' in tick_columns:
+                cursor = connection.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, 'skipped', 0, 0, NULL, ?)",
+                    (started_iso, started_iso, int(not wake_enabled)),
+                )
+            else:
+                cursor = connection.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, ?, 'skipped', 0, 0, NULL)",
+                    (started_iso, started_iso),
+                )
             return cursor.lastrowid
     except sqlite3.Error as error:
         print(f'warning: check tick skipped (failed to record skip: {error})', file=sys.stderr)
