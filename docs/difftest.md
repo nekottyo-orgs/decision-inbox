@@ -35,7 +35,7 @@ header:
 | `source` | 抽出元 DB の識別情報 (ファイル名、tick の期間、抽出時刻) |
 | `checks` | `checks` テーブルのスナップショット: `name`, `skill`, `fault_threshold`, `interval`, `enabled` の列 |
 | `stagnation` | 滞留設定 `{enabled, threshold_seconds}`。抽出時に checks.toml を渡された場合のみ記録する。実台帳の抽出では「現在の設定を仮定した」ことが分かるよう `assumed: true` を付ける |
-| `initial_tasks` | 最初の保持 tick より前に作成され、抽出時点で台帳に残っているタスク: `{task_id, kind, dedup_key (タスク行から引ける場合), lane (抽出時点の最終状態), updated_at}`。保持期間より前の run / event は prune で消えているため、§2.1 の初期状態の材料にする |
+| `initial_tasks` | 最初の保持 tick より前に作成され、抽出時点で台帳に残っているタスク: `{task_id, kind, dedup_key (タスク行から引ける場合), check_name, task_kind, skill, needs_wake, lane (抽出時点の最終状態), created_at, updated_at}`。`check_name` は再生での抑止照合に、`created_at` は滞留の age 計算に使う。保持期間より前の run / event は prune で消えているため、§2.1 の初期状態の材料にする |
 
 tick:
 
@@ -109,11 +109,11 @@ stagnation:
 - タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。
 - Python アダプタは `app.py` の `commit_check_run` を直接呼び、コミット後の DB 差分から判断結果を組み立てる。
 - 外部アダプタ (将来の新言語実装) は `--adapter-cmd` で指定し、ケース JSON を標準入力で受け取り、判断 JSON を標準出力に返す形とする。ケース JSON には run レコードと、事前状態として必要な `checks` 行・open タスク一覧 (dedup_key と kind) を含める。
-- 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を「tick 終了時刻」で呼び、起票の有無と作られたタスクの正規化内容を比較する。
+- 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を tick の終了時に呼び、起票の有無と作られたタスクの正規化内容を比較する。呼び出しの時刻引数にはその tick の開始時刻 (`check_ticks.started_at`) を渡す (`app.py` が `tick_started_ts` を渡す実装に合わせる)。
 
 ### 2.3 比較とレポート
 
-比較項目は run ごとに: `outcome`、`events` (dedup_key ごとの fired / suppressed と抑止先)、`events_deferred`、`tasks_created` (正規化内容)、`fault_task_created`。tick ごとに: 滞留の起票有無と、起票されたタスクの正規化内容 (条件付き)。
+比較項目は run ごとに: `outcome`、`events` (dedup_key ごとの fired / suppressed と抑止先)、`events_deferred`、`tasks_created` (正規化内容)、`fault_task_created`。tick ごとに: 滞留の起票有無と、起票されたタスクの正規化内容 (条件付き)。滞留通知の内容比較にも §1.3 の `content_maybe_updated` の規則を適用する (フラグが立つ通知については内容の不一致を `state_reconstruction_gap` に分類する)。
 
 レポートは JSON で出力し、次を含む。
 
