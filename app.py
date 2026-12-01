@@ -3205,7 +3205,8 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
         # 旧受信側へも通知を届けるため、機能未対応を明示した場合に限り従来の送信に戻す
         if rc != 2 or issue_error.partition('\n')[0] not in (
             '--periodic は health / drift / review',
-            '不明なサブコマンド: issue-periodic',
+            # #829 より前の version はサブコマンド検査より先にオプション解析で止まる
+            '不明なオプション: --periodic',
         ):
             return False, f'run-inbox issue-periodic failed (rc={rc}): {issue_error}'
         periodic = []
@@ -3216,7 +3217,7 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
         return False, 'send timeout'
     rc, _out, err, timed_out = _run_subprocess_bounded(
         [run_inbox_bin, 'send', *args, *periodic, message],
-        env=automation_env if periodic else None,
+        env=automation_env,
         timeout=rem,
         kill_grace=0.2,
     )

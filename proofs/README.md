@@ -105,7 +105,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `applyOutcome` | `commit_check_run` が 1 つの `BEGIN IMMEDIATE` 内で `check_runs` / `check_run_events` / `tasks` / `check_tasks` / `checks` を更新 (`aborted` は `check_runs` のみ) |
 | `syncFaultCount` | `sync_checks_mirror` が `command` 変更または無効化時に `fault_count = 0` へリセット |
 | `TickBudget` / `phaseDeadline` / `cappedMirrorBusy` | `run_check_tick` が 4 段階期限 (`exec_deadline` / `commit_start_deadline` / `end_work_deadline` / `tick_deadline`) を算出し、`_terminate_process_group` と `run_check_command` が絶対期限 `cleanup_deadline` と同一時計 `mono_fn` で各フェーズを上限。mirror 同期は `end_work_deadline` までの残り作業時間で `busy_timeout_ms` を上限し、残量 0 以下なら書き込みを開始せず終了処理へ進む |
-| `shouldSendWake` / `wakeDelivered` | `_deliver_wake_run_inbox` は発行成功または旧受信側の未対応時だけ、同じ期限の残り時間で送信する。`run_wake_pass` は送信成功後に `notified_at` を記録 |
+| `shouldSendWake` / `wakeDelivered` | `_deliver_wake_run_inbox` は発行成功または旧受信側の未対応時だけ、同じ期限の残り時間で送信する。`run_wake_pass` は送信成功後に `notified_at` を記録。旧受信側の未対応の判定 (rc=2 と stderr 1 行目の照合) はモデル外で、`tests/test_checks.py` が検査する |
 
 前提は、flock により tick が直列化されること、SQLite の `BEGIN IMMEDIATE` が 1 check 実行の確定を原子的に直列化すること、および単調時計が逆行しないこと。モデルの期限検証は各フェーズが計算上の期限を厳密に守る理想時計上の境界を扱い、OS スケジューリングによる待ち復帰オーバーヘッドや `SIGKILL` 後の uninterruptible sleep (D-state)、finalization 中も別 writer が DB ロックを保持し続けるケース (best-effort 終了処理の限界) は対象外。flock の競合・skip 記録、git checkout 検査、TOML 検証、JSONL 64KiB/スキーマ検証、プロセスグループ SIGTERM/SIGKILL・割り込み時 cleanup、run-inbox への wake (20 秒上限・CB・回収)、実プロセス遅延・SQLite ロック競合下の予算境界テスト、30 日 prune、`PRAGMA user_version = 2` 互換は `tests/test_checks.py` で検査する。
 

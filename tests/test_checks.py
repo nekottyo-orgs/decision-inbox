@@ -1411,7 +1411,7 @@ for key in keys:
         cases = (
             ('発行と送信が成功', issued, 1, issued, True, '[check]'),
             ('旧版の予約タグが未対応', (2, b'', legacy_kind_error, False), 1, issued, True, '[info]'),
-            ('旧版の発行コマンドが未対応', (2, b'', '不明なサブコマンド: issue-periodic\nusage'.encode(), False),
+            ('旧版の発行コマンドが未対応', (2, b'', '不明なオプション: --periodic\nusage'.encode(), False),
              1, issued, True, '[info]'),
             ('発行が失敗', (2, b'', b'could not write the issue record', False), 1, issued, False, None),
             ('対応外の終了コード', (3, b'', legacy_kind_error, False), 1, issued, False, None),
@@ -1449,7 +1449,7 @@ for key in keys:
                     send_flags = periodic if tag == '[check]' else []
                     expected_calls.append(mock.call(
                         ['run-inbox', 'send', *args, *send_flags, f'{tag} {body}'],
-                        detached=bool(send_flags), timeout=5 - elapsed, kill_grace=0.2,
+                        detached=True, timeout=5 - elapsed, kill_grace=0.2,
                     ))
                 self.assertEqual(delivered, expected)
                 # 環境全体を比較すると、テスト失敗時に継承した値まで出力される
