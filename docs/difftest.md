@@ -35,6 +35,7 @@ header:
 | `source` | 抽出元 DB の識別情報 (ファイル名、tick の期間、抽出時刻) |
 | `checks` | `checks` テーブルのスナップショット: `name`, `skill`, `fault_threshold`, `interval`, `enabled` の列 |
 | `stagnation` | 滞留設定 `{enabled, threshold_seconds}`。抽出時に checks.toml を渡された場合のみ記録する。実台帳の抽出では「現在の設定を仮定した」ことが分かるよう `assumed: true` を付ける |
+| `initial_tasks` | 最初の保持 tick より前に作成され、抽出時点で台帳に残っているタスク: `{task_id, kind, dedup_key (タスク行から引ける場合), lane (抽出時点の最終状態), updated_at}`。保持期間より前の run / event は prune で消えているため、§2.1 の初期状態の材料にする |
 
 tick:
 
@@ -53,7 +54,7 @@ run (比較対象の中核):
 | `exit_code`, `outcome`, `events_deferred`, `clock_anomaly` | 同上 |
 | `stdout_excerpt`, `stderr_excerpt` | 同上。再生時の入力として使う (§2 の fidelity に従う) |
 | `events` | `check_run_events` の列: `{dedup_key, outcome, task_id, suppressed_by_task_id}`。task_id はゴールデン内の対応付け専用で、内容の比較には使わない |
-| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake}`。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない |
+| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake}`。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない。ただし `title` / `request` / `task_kind` / `done_when` は作成後に `update_task` で変更され得るため、抽出時点の行の値が作成時の値と一致する保証はない (§1.3 の `content_maybe_updated`) |
 | `tasks_final` | この run が作ったタスクの、抽出時点での最終状態: `{task_id, lane, updated_at}`。§2.1 の完了近似の材料であり、最終 lane が `"done"` のタスクは `updated_at` を完了近似時刻とする。タスク内容の比較には使わない |
 | `fault_task_created` | 故障タスクを作ったかどうか。故障タスクと run の対応付けは `check_tasks.kind='fault'` かつ同一 check かつ `created_at` が run の `finished_at` と一致することによる。一致で引けない場合は tick の区間内で最も近い run に付け、`fidelity` に `fault_link: "approx"` を記録する |
 
@@ -65,6 +66,7 @@ stagnation:
 | `tick_id` | 起票が起きた tick |
 | `created` | その tick で滞留通知を作ったか (bool) |
 | `task` | 作った場合の正規化した内容 (tasks_created と同じ形式、`kind` は `"stagnation"`) |
+| `task_final` | 作った場合、その通知タスクの抽出時点での最終状態: `{lane, updated_at}`。通知が完了した後に条件が続くと元の検出は次の通知を作るため、§2.1 の完了近似の材料にする (tasks_final と同じ規則で適用する) |
 
 ### 1.3 fidelity (入力再現の完全さ)
 
@@ -73,6 +75,7 @@ stagnation:
 - `stdout_maybe_truncated`: `stdout_excerpt` のバイト長が切り詰め上限 (4096) 付近 (4000 バイト以上) の場合に立てる。元の stdout は 4096 バイトで切り詰められる (`_excerpt_4k`) ため、このケースは入力を完全には再現できない。**比較対象から外し、件数を報告する**。
 - `stdout_maybe_lossy`: `stdout_excerpt` に置換文字 (U+FFFD) を含む場合に立てる。元の stdout の解釈は厳密な UTF-8 デコードで行われ、不正なバイト列は `failed_output` になるが、抜粋は `errors='replace'` で保存されるため、再生入力からは元のバイト列を復元できない (4000 バイト未満の短い stdout でも起こる)。正当な出力に U+FFFD 自体が含まれる場合も区別できないため、このケースも**比較対象から外し、件数を報告する**。
 - `timed_out` は台帳に列がないため `outcome == "failed_timeout"` から推定する。推定であることを `timed_out: "inferred"` として記録する (判断内容の比較には影響しない)。
+- `content_maybe_updated`: タスク行の `updated_at` が `created_at` と異なる場合に立てる。作成後の更新 (内容変更・lane 変更) があった可能性があり、作成時の `title` / `request` / `task_kind` / `done_when` を台帳から復元できない。このフラグが立つタスクについては、内容の不一致を `state_reconstruction_gap` に分類する (存在・kind・dedup_key の比較は通常どおり行う)。
 - `state_approx`: §2 のタスク完了近似に、その run の抑止判断が依存する場合に立てる。
 
 ## 2. 再生と比較
@@ -82,9 +85,12 @@ stagnation:
 再生はスクラッチ DB (一時ファイル) に対して行い、ゴールデンの tick / run を時刻順に適用する。
 
 - `checks` 行は header のスナップショットから作り、`fault_count=0`、`last_started` / `last_actual_started_at` / `last_outcome` は NULL で初期化する。以後の状態は再生自体が進める。
-- タスクの完了は台帳に完了時刻の列がないため、ゴールデンの `tasks_final` で最終 lane が `"done"` のタスクについて、`updated_at` を完了時刻の近似 (完了近似時刻) として使う。各 tick の再生を始める前に、完了近似時刻がその tick の開始時刻以前にあるタスクはすべてスクラッチ側でも `lane='done'` にする (前の tick の区間内に完了近似時刻があるタスクも、次の tick の開始時点でまとめて適用する)。同一 tick の区間内にある完了は、その tick の途中では適用しない。
+- タスクの完了は台帳に完了時刻の列がないため、ゴールデンの `tasks_final` (滞留通知については stagnation レコードの `task_final`) で最終 lane が `"done"` のタスクについて、`updated_at` を完了時刻の近似 (完了近似時刻) として使う。各 tick の再生を始める前に、完了近似時刻がその tick の開始時刻以前にあるタスクはすべてスクラッチ側でも `lane='done'` にする (前の tick の区間内に完了近似時刻があるタスクも、次の tick の開始時点でまとめて適用する)。同一 tick の区間内にある完了は、その tick の途中では適用しない。
   - 抑止 (suppressed) の有無がこの近似に依存するケース (抑止元タスクの完了近似時刻が、対象 run と同じ tick 区間内にある場合) は `state_approx` とし、不一致の分類を `state_reconstruction_gap` とする。
-- 手動タスクなど check 由来でないタスクは抑止の対象にならないため、再構成の対象外とする。
+  - 最終 lane が `"doing"` のタスク (claim されたタスク) についても、`updated_at` をその lane への遷移時刻の近似として、tick 開始時点でスクラッチ側でも `lane='doing'` にする。claim の正確な時刻は台帳に残らないため近似であり、滞留の起票有無がこの近似に依存する場合は `state_approx` とし、不一致の分類を `state_reconstruction_gap` とする。
+- 保持期間 (`prune_check_history` が `check_runs` / `check_run_events` / `check_ticks` を消す 30 日) より前に作られたタスクは台帳に残るため、header の `initial_tasks` をスクラッチ DB の初期タスクとして投入する。完了近似は `tasks_final` と同じ規則を適用する。`dedup_key` が引けないタスクについては、そのタスクによる抑止に依存し得る run を `state_approx` とし、不一致は `state_reconstruction_gap` に分類する。
+- 比較対象外とした run (切り詰め疑い・置換疑い) についても、判断の再計算はしないが、ゴールデンに記録された効果はスクラッチ DB に適用する: `tasks_created` のタスクをゴールデン側 ID との対応付けを保って挿入し、`fault_count` は記録された `outcome` と `fault_task_created` に従って進める。これにより、除外された run が作ったタスクによる後続 run の抑止が再生でも再現される。効果の適用自体が近似になる場合 (fault タスクと run の対応付けが `approx` の場合など) は、依存する後続ケースを `state_approx` とする。
+- 手動タスクなど check 由来でないタスクは抑止の対象にならないため、再構成の対象外とする (ただし `initial_tasks` に含まれる check 由来のタスクは上記のとおり初期状態として投入する)。
 
 ### 2.2 アダプタ契約
 
@@ -100,7 +106,7 @@ stagnation:
 }
 ```
 
-- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。
+- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。
 - Python アダプタは `app.py` の `commit_check_run` を直接呼び、コミット後の DB 差分から判断結果を組み立てる。
 - 外部アダプタ (将来の新言語実装) は `--adapter-cmd` で指定し、ケース JSON を標準入力で受け取り、判断 JSON を標準出力に返す形とする。ケース JSON には run レコードと、事前状態として必要な `checks` 行・open タスク一覧 (dedup_key と kind) を含める。
 - 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を「tick 終了時刻」で呼び、起票の有無と作られたタスクの正規化内容を比較する。
