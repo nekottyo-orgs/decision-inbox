@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import (
     CHECK_FAULT_SKILL,
     Store,
+    _deliver_wake_run_inbox,
     _run_subprocess_bounded,
     _terminate_process_group,
     check_due_info,
@@ -206,6 +207,8 @@ if cmd == 'active':
         sys.stderr.write('no active run\\n')
         sys.exit(rc)
     print('run-test-1')
+    sys.exit(0)
+if cmd == 'issue-periodic':
     sys.exit(0)
 if cmd == 'send':
     rc = int(os.environ.get('FAKE_SEND_RC', {str(send_rc)!r}))
@@ -1399,6 +1402,65 @@ for key in keys:
         self.assertEqual(self.query_one("SELECT fault_count FROM checks WHERE name='flaky'")['fault_count'], 0)
 
     # --- 10. wake (run-inbox 投入・回収・再試行・順序・20 秒上限・CB・開始時失敗スキップ) ---
+
+    def test_wake_issue_and_send_share_the_delivery_deadline(self):
+        candidate = {'task_id': 't1', 'check_name': 'w', 'kind': 'event', 'skill': 'wake-skill'}
+        body = 'check=w kind=event task_id=t1 skill=wake-skill'
+        issued = (0, b'', b'', False)
+        legacy_kind_error = '--periodic は health / drift / review\nusage'.encode()
+        cases = (
+            ('発行と送信が成功', issued, 1, issued, True, '[check]'),
+            ('旧版の予約タグが未対応', (2, b'', legacy_kind_error, False), 1, issued, True, '[info]'),
+            ('旧版の発行コマンドが未対応', (2, b'', '不明なサブコマンド: issue-periodic\nusage'.encode(), False),
+             1, issued, True, '[info]'),
+            ('発行が失敗', (2, b'', b'could not write the issue record', False), 1, issued, False, None),
+            ('対応外の終了コード', (3, b'', legacy_kind_error, False), 1, issued, False, None),
+            ('発行がタイムアウト', (2, b'', legacy_kind_error, True), 1, issued, False, None),
+            ('発行後に期限切れ', issued, 5, issued, False, None),
+            ('送信が失敗', issued, 1, (1, b'', b'send failed', False), False, '[check]'),
+        )
+
+        for name, issue_result, elapsed, send_result, expected, tag in cases:
+            with self.subTest(name=name):
+                clock = FakeClock()
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'issue-periodic':
+                        clock.advance(elapsed)
+                        return issue_result
+                    return send_result
+
+                with mock.patch.dict(os.environ, {'HERDR_PANE_ID': 'w1:p2'}), \
+                        mock.patch('app._run_subprocess_bounded', side_effect=run) as process:
+                    delivered, _ = _deliver_wake_run_inbox(
+                        candidate, run_inbox_bin='run-inbox', run_id_box=['r1'],
+                        timeout=5, mono_fn=clock.monotonic,
+                    )
+
+                args = ['--run', 'r1', '--req', 't1']
+                periodic = ['--periodic', 'check']
+                expected_calls = [
+                    mock.call(
+                        ['run-inbox', 'issue-periodic', *args, *periodic, f'[check] {body}'],
+                        detached=True, timeout=5, kill_grace=0.2,
+                    ),
+                ]
+                if tag is not None:
+                    send_flags = periodic if tag == '[check]' else []
+                    expected_calls.append(mock.call(
+                        ['run-inbox', 'send', *args, *send_flags, f'{tag} {body}'],
+                        detached=bool(send_flags), timeout=5 - elapsed, kill_grace=0.2,
+                    ))
+                self.assertEqual(delivered, expected)
+                # 環境全体を比較すると、テスト失敗時に継承した値まで出力される
+                actual_calls = []
+                for call in process.call_args_list:
+                    args = dict(call.kwargs)
+                    env = args.pop('env', None)
+                    actual_calls.append(mock.call(*call.args, detached=env is not None, **args))
+                    if env is not None:
+                        self.assertTrue('HERDR_PANE_ID' not in env)
+                self.assertEqual(actual_calls, expected_calls)
 
     def test_wake_delivery_gc_retry_cb_order_and_budget(self):
         self.commit_config(

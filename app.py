@@ -3183,11 +3183,40 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
 
     rem = deadline - mono_fn()
     if rem <= 0:
-        return False, 'send timeout'
-    # 非信頼データ (title / body) は載せず、返信不要タグ [info] と静的メタデータのみ送る
-    message = f"[info] check={candidate['check_name']} kind={candidate['kind']} task_id={candidate['task_id']} skill={candidate['skill']}"
+        return False, 'issue-periodic timeout'
+    # 非信頼データ (title / body) は載せず、静的メタデータだけを発行と送信で揃える
+    args = ['--run', target_run, '--req', candidate['task_id']]
+    periodic = ['--periodic', 'check']
+    body = f"check={candidate['check_name']} kind={candidate['kind']} task_id={candidate['task_id']} skill={candidate['skill']}"
+    message = f'[check] {body}'
+    # 手動 tick でも発行元は Cue なので、起動した pane の所属を通知に引き継がない
+    automation_env = os.environ.copy()
+    automation_env.pop('HERDR_PANE_ID', None)
     rc, _out, err, timed_out = _run_subprocess_bounded(
-        [run_inbox_bin, 'send', '--run', target_run, '--req', candidate['task_id'], message],
+        [run_inbox_bin, 'issue-periodic', *args, *periodic, message],
+        env=automation_env,
+        timeout=rem,
+        kill_grace=0.2,
+    )
+    issue_error = err.decode('utf-8', errors='replace').strip()
+    if timed_out:
+        return False, 'issue-periodic timeout'
+    if rc != 0:
+        # 旧受信側へも通知を届けるため、機能未対応を明示した場合に限り従来の送信に戻す
+        if rc != 2 or issue_error.partition('\n')[0] not in (
+            '--periodic は health / drift / review',
+            '不明なサブコマンド: issue-periodic',
+        ):
+            return False, f'run-inbox issue-periodic failed (rc={rc}): {issue_error}'
+        periodic = []
+        message = f'[info] {body}'
+
+    rem = deadline - mono_fn()
+    if rem <= 0:
+        return False, 'send timeout'
+    rc, _out, err, timed_out = _run_subprocess_bounded(
+        [run_inbox_bin, 'send', *args, *periodic, message],
+        env=automation_env if periodic else None,
         timeout=rem,
         kill_grace=0.2,
     )

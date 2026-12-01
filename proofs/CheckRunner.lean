@@ -666,4 +666,32 @@ theorem mirror_budget_zero_when_exhausted (now endWorkDeadline configuredBusy : 
   guard (cappedMirrorBusy 238500 b.endWorkDeadline 5000 == 0)
   pure true) == some true
 
+
+/-- 発行に成功するか、旧版が未対応を通知し、期限内に send できるときだけ配送を試みる。 -/
+inductive WakeIssue where
+  | issued | unsupported | failed
+  deriving DecidableEq
+
+def shouldSendWake (issue : WakeIssue) (hasTime : Bool) : Bool :=
+  hasTime && issue != .failed
+
+def wakeDelivered (issue : WakeIssue) (hasTime sent : Bool) : Bool :=
+  shouldSendWake issue hasTime && sent
+
+theorem wake_requires_send (issue : WakeIssue) (hasTime : Bool) :
+    wakeDelivered issue hasTime false = false := by
+  cases issue <;> cases hasTime <;> rfl
+
+theorem wake_stops_when_issue_fails_or_time_expires :
+    (∀ hasTime, shouldSendWake .failed hasTime = false) ∧
+    (∀ issue, shouldSendWake issue false = false) := by
+  constructor
+  · intro hasTime
+    cases hasTime <;> rfl
+  · intro issue
+    cases issue <;> rfl
+
+#guard wakeDelivered .issued true true
+#guard wakeDelivered .unsupported true true
+
 end CheckRunner
