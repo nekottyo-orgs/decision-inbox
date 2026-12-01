@@ -14,6 +14,7 @@ import argparse
 from collections import OrderedDict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -30,6 +31,7 @@ import app  # noqa: E402
 GOLDEN_SCHEMA = 1
 TRUNCATED_THRESHOLD = 4000
 SUCCESS_OUTCOMES = frozenset(app.CHECK_SUCCESS_OUTCOMES)
+CONTENT_UPDATE_FIELDS = frozenset(('title', 'request', 'task_kind', 'done_when'))
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +67,22 @@ def _sqlite_ro(db_path):
     connection.row_factory = sqlite3.Row
     connection.execute('PRAGMA query_only=ON')
     connection.execute('PRAGMA busy_timeout=5000')
+    # extract の全 SELECT を同一の read transaction で読む。並行する tick / prune が
+    # 途中でコミットしても、ゴールデン内で tick / run / tasks の見える時点がずれない。
+    connection.execute('BEGIN')
     return connection
+
+
+def _same_file(path_a, path_b):
+    """2 つのパスが同じファイルを指すか (シンボリックリンク経由の alias を含む)。"""
+    try:
+        if os.path.exists(path_a) and os.path.exists(path_b):
+            if os.path.samefile(path_a, path_b):
+                return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.expanduser(str(path_a))) == \
+        os.path.realpath(os.path.expanduser(str(path_b)))
 
 
 def _write_jsonl(path, records):
@@ -120,20 +137,34 @@ def _remap_text(text, mapping):
     return text
 
 
-def _normalize_stagnation_request(text):
-    """滞留通知 request から検出時刻に依存する値を落とす。
+def _extract_stagnation_field(text, key):
+    if not isinstance(text, str):
+        return None
+    prefix = f'{key}='
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    return None
 
-    再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、再構成した
-    created_at の近似ずれで age_seconds が完全一致しない場合があるための吸収策。
-    起票判断に効く閾値・ID・件数は残す。
+
+def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
+    """滞留通知 request から検出時刻に依存する値や同着 ID を正規化する。
+
+    再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、run 経由の
+    タスクは再構成時の created_at が近似になり得るため、initial_tasks 由来の exact な場合だけ
+    age_seconds をそのまま比較し、それ以外は <volatile> に潰す。
     """
     if not isinstance(text, str):
         return text
     lines = []
     for line in text.splitlines():
-        if line.startswith('age_seconds='):
+        if not keep_age and line.startswith('age_seconds='):
             lines.append('age_seconds=<volatile>')
+        elif tie_id and line == f'oldest_task_id={tie_id}':
+            lines.append('oldest_task_id=<oldest_task_id>')
         else:
+            if tie_id and len(tie_id) >= 16:
+                line = line.replace(tie_id, '<oldest_task_id>')
             lines.append(line)
     return '\n'.join(lines)
 
@@ -148,7 +179,11 @@ def _load_stagnation_config(config_path):
 
     with open(config_path, 'rb') as handle:
         raw = tomllib.load(handle)
-    parsed = app.parse_task_stagnation_config(raw.get('task_stagnation'))
+    try:
+        parsed = app.parse_task_stagnation_config(raw.get('task_stagnation'))
+    except app.CheckConfigError as error:
+        # CLI のエラーハンドラ (difftest: ... / 終了コード 2) に乗せる。
+        raise ValueError(str(error)) from error
     return {
         'enabled': bool(parsed['enabled']),
         'threshold_seconds': int(parsed['threshold_seconds']),
@@ -326,6 +361,8 @@ def extract_golden(db_path, config_path=None):
                     'needs_wake': int((check_task or {}).get('needs_wake', 0) or 0),
                 })
 
+        tick_by_id = {tick['id']: tick for tick in ticks}
+
         # 各 run の tasks_created / tasks_final / events / fidelity を組み立てる。
         run_records = []
         for run in runs:
@@ -346,6 +383,7 @@ def extract_golden(db_path, config_path=None):
                 check_task = check_tasks_by_task.get(task_id)
                 kind = (check_task or {}).get('kind') or ('fault' if task_id in fault_by_run.get(run['id'], []) else 'event')
                 normalized = _normalize_task(task, check_task, kind=kind, lane='todo')
+                normalized['created_at'] = (task or {}).get('created_at')
                 normalized['content_maybe_updated'] = bool(
                     task is not None and task.get('updated_at') != task.get('created_at')
                 )
@@ -367,7 +405,7 @@ def extract_golden(db_path, config_path=None):
                 for row in event_rows
             ]
 
-            tick = next((t for t in ticks if t['id'] == run.get('tick_id')), None) or {
+            tick = tick_by_id.get(run.get('tick_id')) or {
                 'id': run.get('tick_id'),
                 'started_at': run.get('started_at'),
                 'finished_at': run.get('finished_at'),
@@ -481,13 +519,15 @@ def extract_golden(db_path, config_path=None):
             notices = stagnation_by_tick.get(tick.get('id'), [])
             if notices:
                 check_task, task = notices[0]
+                notice_task = _normalize_task(
+                    task, check_task, kind=app.CHECK_STAGNATION_KIND, lane='todo'
+                )
+                notice_task['created_at'] = task.get('created_at')
                 records.append({
                     'type': 'stagnation',
                     'tick_id': tick.get('id'),
                     'created': True,
-                    'task': _normalize_task(
-                        task, check_task, kind=app.CHECK_STAGNATION_KIND, lane='todo'
-                    ),
+                    'task': notice_task,
                     'task_final': {
                         'lane': task.get('lane'),
                         'updated_at': task.get('updated_at'),
@@ -615,7 +655,8 @@ class ScratchLedger:
                 if at_ts is None or at_ts > tick_ts:
                     continue
                 connection.execute(
-                    'UPDATE tasks SET lane=? WHERE id=?', (target['lane'], target['task_id'])
+                    'UPDATE tasks SET lane=?, updated_at=? WHERE id=?',
+                    (target['lane'], target['at'], target['task_id']),
                 )
                 self._applied.add(key)
 
@@ -656,18 +697,19 @@ class ScratchLedger:
                 if not task_id:
                     task_id = uuid.uuid4().hex
                 created_ids.append(task_id)
+                task_created_at = item.get('created_at') or created_at
                 self._insert_task_row(
                     connection, task_id=task_id,
                     title=item.get('title'), request=item.get('request'),
                     lane=item.get('lane') or 'todo',
                     task_kind=item.get('task_kind') or 'monitor',
-                    done_when=item.get('done_when'), created_at=created_at,
+                    done_when=item.get('done_when'), created_at=task_created_at,
                 )
                 self._insert_check_task(
                     connection, task_id=task_id, check_name=check_name,
                     kind=item.get('kind'), dedup_key=item.get('dedup_key') or '',
                     skill=item.get('skill') or '', needs_wake=item.get('needs_wake') or 0,
-                    created_at=created_at,
+                    created_at=task_created_at,
                 )
         return created_ids
 
@@ -785,23 +827,65 @@ def _replay_with_python(scratch, header, tick, run):
     return _decision_from_db(scratch, result['run_id'], result['created_task_ids'])
 
 
+ADAPTER_TIMEOUT_SECONDS = 120.0
+
+
+def _adapter_timeout():
+    """アダプタのタイムアウト。テストから短縮できるよう環境変数で上書きできる。"""
+    raw = os.environ.get('DIFFTEST_ADAPTER_TIMEOUT')
+    if raw is None:
+        return ADAPTER_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return ADAPTER_TIMEOUT_SECONDS
+    return value if value > 0 else ADAPTER_TIMEOUT_SECONDS
+
+
+def _adapter_run_input(run):
+    """外部アダプタへ渡す run の入力。期待結果 (outcome / events / tasks_created 等) は含めない。"""
+    fidelity = run.get('fidelity') or {}
+    return {
+        'tick_id': run.get('tick_id'),
+        'run_id': run.get('run_id'),
+        'check_name': run.get('check_name'),
+        'started_at': run.get('started_at'),
+        'finished_at': run.get('finished_at'),
+        'exit_code': run.get('exit_code'),
+        'stdout_excerpt': run.get('stdout_excerpt', ''),
+        'stderr_excerpt': run.get('stderr_excerpt', ''),
+        'clock_anomaly': run.get('clock_anomaly', 0),
+        'fidelity': {
+            key: fidelity[key]
+            for key in ('stdout_maybe_truncated', 'stdout_maybe_lossy', 'timed_out')
+            if key in fidelity
+        },
+    }
+
+
 def _replay_with_external(scratch, header, tick, run, adapter_cmd):
     case = {
         'schema': GOLDEN_SCHEMA,
         'tick': tick,
-        'run': run,
+        'run': _adapter_run_input(run),
         'checks': scratch.current_checks(),
         'open_tasks': scratch.open_tasks(),
         'stagnation': header.get('stagnation'),
     }
-    completed = subprocess.run(
-        adapter_cmd if not isinstance(adapter_cmd, list) else adapter_cmd,
-        shell=isinstance(adapter_cmd, str),
-        input=json.dumps(case, ensure_ascii=False),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    try:
+        completed = subprocess.run(
+            adapter_cmd if not isinstance(adapter_cmd, list) else adapter_cmd,
+            shell=isinstance(adapter_cmd, str),
+            input=json.dumps(case, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=_adapter_timeout(),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f"外部アダプタがタイムアウトしました (run_id={run.get('run_id')}, "
+            f"check_name={run.get('check_name')!r}, timeout={_adapter_timeout()}s)"
+        ) from error
     if completed.returncode != 0:
         raise RuntimeError(
             f'external adapter failed (rc={completed.returncode}): {completed.stderr.strip()}'
@@ -821,13 +905,15 @@ def _replay_with_external(scratch, header, tick, run, adapter_cmd):
 
 
 def _golden_task_info(records):
-    """ゴールデン内の task_id -> {kind, dedup_key} 対応。"""
+    """ゴールデン内の task_id -> {kind, dedup_key, created_at, source} 対応。"""
     info = {}
     header = records[0]
     for item in header.get('initial_tasks', []):
         info[item['task_id']] = {
             'kind': item.get('kind'),
             'dedup_key': item.get('dedup_key'),
+            'created_at': item.get('created_at'),
+            'source': 'initial',
         }
     for record in records[1:]:
         if record.get('type') == 'run':
@@ -836,6 +922,8 @@ def _golden_task_info(records):
                     info[item['task_id']] = {
                         'kind': item.get('kind'),
                         'dedup_key': item.get('dedup_key'),
+                        'created_at': item.get('created_at'),
+                        'source': 'run',
                     }
         elif record.get('type') == 'stagnation' and record.get('created'):
             item = record.get('task') or {}
@@ -843,6 +931,8 @@ def _golden_task_info(records):
                 info[item['task_id']] = {
                     'kind': item.get('kind'),
                     'dedup_key': item.get('dedup_key'),
+                    'created_at': item.get('created_at'),
+                    'source': 'stagnation',
                 }
     return info
 
@@ -898,7 +988,7 @@ def _classify(run, field, golden_task=None):
     if fidelity.get('state_approx'):
         return 'state_reconstruction_gap'
     if golden_task is not None and golden_task.get('content_maybe_updated'):
-        if field in ('title', 'request', 'task_kind', 'done_when'):
+        if field in CONTENT_UPDATE_FIELDS:
             return 'state_reconstruction_gap'
     return 'unclassified'
 
@@ -970,7 +1060,7 @@ def _compare_run(scratch, run, decision, golden_info, report):
             scratch.add_target(mapped, final.get('lane'), final.get('updated_at'))
 
 
-def _compare_stagnation(scratch, record, action, tick, report):
+def _compare_stagnation(scratch, record, action, tick, golden_info, report):
     mismatches = report['mismatches']
     tick_id = record.get('tick_id')
 
@@ -988,14 +1078,19 @@ def _compare_stagnation(scratch, record, action, tick, report):
         return False
 
     created = bool(action.get('action') == 'created')
-    if bool(record.get('created')) != created:
+    golden_created = bool(record.get('created'))
+    if golden_created != created:
+        if not golden_created and created:
+            classification = 'detection_ambiguous'
+        else:
+            classification = 'state_reconstruction_gap' if _state_approx() else 'unclassified'
         mismatches.append({
             'kind': 'stagnation',
             'tick_id': tick_id,
             'field': 'created',
-            'golden': bool(record.get('created')),
+            'golden': golden_created,
             'replay': created,
-            'classification': 'state_reconstruction_gap' if _state_approx() else 'unclassified',
+            'classification': classification,
         })
         return
 
@@ -1017,22 +1112,59 @@ def _compare_stagnation(scratch, record, action, tick, report):
     )
     scratch.golden_to_scratch[golden_task.get('task_id')] = replay_task['task_id']
 
+    golden_oldest_id = _extract_stagnation_field(golden_task.get('request'), 'oldest_task_id')
+    replay_oldest_id = action.get('oldest_task_id') or _extract_stagnation_field(
+        replay_task.get('request'), 'oldest_task_id'
+    )
+    scratch_to_golden = {
+        scratch_id: golden_id
+        for golden_id, scratch_id in scratch.golden_to_scratch.items()
+    }
+    replay_oldest_golden_id = scratch_to_golden.get(replay_oldest_id)
+
+    golden_oldest_info = (golden_info or {}).get(golden_oldest_id) or {}
+    replay_oldest_info = (golden_info or {}).get(replay_oldest_golden_id) or {}
+
+    tie_golden_id = None
+    tie_replay_id = None
+    if (
+        golden_oldest_id
+        and replay_oldest_golden_id
+        and golden_oldest_id != replay_oldest_golden_id
+        and golden_oldest_info.get('created_at') is not None
+        and golden_oldest_info.get('created_at') == replay_oldest_info.get('created_at')
+    ):
+        tie_golden_id = scratch.golden_to_scratch.get(golden_oldest_id, golden_oldest_id)
+        tie_replay_id = replay_oldest_id
+
+    keep_age = (
+        golden_oldest_info.get('source') == 'initial'
+        and (not replay_oldest_golden_id or replay_oldest_info.get('source') == 'initial')
+    )
+
     golden_item = dict(golden_task)
     golden_item['request'] = _normalize_stagnation_request(
-        _remap_text(golden_item.get('request'), scratch.golden_to_scratch)
+        _remap_text(golden_item.get('request'), scratch.golden_to_scratch),
+        keep_age=keep_age,
+        tie_id=tie_golden_id,
     )
     replay_task = dict(replay_task)
-    replay_task['request'] = _normalize_stagnation_request(replay_task.get('request'))
-    fields = ['kind', 'dedup_key', 'title', 'lane', 'task_kind', 'done_when', 'skill', 'needs_wake']
-    # 滞留通知の request は detector が後続 tick で更新し得る。更新前の値は台帳に残らないため、
-    # 更新の疑いがある場合は作成時の内容として比較しない (§0 / §1.3)。
-    if not (record.get('fidelity') or {}).get('content_maybe_updated'):
-        fields.append('request')
+    replay_task['request'] = _normalize_stagnation_request(
+        replay_task.get('request'),
+        keep_age=keep_age,
+        tie_id=tie_replay_id,
+    )
+
+    content_maybe_updated = bool((record.get('fidelity') or {}).get('content_maybe_updated'))
+    fields = [
+        'kind', 'dedup_key', 'title', 'request', 'lane',
+        'task_kind', 'done_when', 'skill', 'needs_wake',
+    ]
     for field in fields:
         if golden_item.get(field) != replay_task.get(field):
             classification = (
                 'state_reconstruction_gap'
-                if (record.get('fidelity') or {}).get('content_maybe_updated')
+                if content_maybe_updated and field in CONTENT_UPDATE_FIELDS
                 else 'unclassified'
             )
             mismatches.append({
@@ -1057,6 +1189,7 @@ def _new_report():
             'compared_cases': 0,
             'matched_cases': 0,
             'mismatched_cases': 0,
+            'detection_ambiguous_cases': 0,
             'excluded_cases': 0,
             'excluded_by_reason': {},
             'mismatches_by_class': {},
@@ -1200,24 +1333,31 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                 if len(report['mismatches']) == before:
                     report['summary']['matched_cases'] += 1
 
-            # 滞留の比較は header に設定がある場合だけ。
+            # 滞留の比較は header に設定がある場合だけ (外部アダプタ使用時は対象外)。
             stagnation_config = header.get('stagnation')
             record = stagnation_by_tick.get(tick.get('tick_id'))
             if stagnation_config is not None and record is not None:
                 report['summary']['total_cases'] += 1
-                report['summary']['compared_cases'] += 1
-                before = len(report['mismatches'])
-                now_ts = _parse_ts(tick.get('started_at') or tick.get('finished_at'))
-                config = {
-                    'enabled': bool(stagnation_config.get('enabled')),
-                    'threshold_seconds': int(stagnation_config.get('threshold_seconds')),
-                }
-                action = app.detect_task_stagnation(scratch.path, now_ts, config)
-                _compare_stagnation(scratch, record, action, tick, report)
-                if len(report['mismatches']) == before:
-                    report['summary']['matched_cases'] += 1
+                if adapter_cmd:
+                    report['summary']['excluded_cases'] += 1
+                    _bump(report['summary']['excluded_by_reason'], 'adapter_stagnation_unsupported')
+                    report['excluded'].append({
+                        'kind': 'stagnation',
+                        'tick_id': tick.get('tick_id'),
+                        'reasons': ['adapter_stagnation_unsupported'],
+                    })
                 else:
-                    report['summary']['mismatched_cases'] += 1
+                    report['summary']['compared_cases'] += 1
+                    before = len(report['mismatches'])
+                    now_ts = _parse_ts(tick.get('started_at') or tick.get('finished_at'))
+                    config = {
+                        'enabled': bool(stagnation_config.get('enabled')),
+                        'threshold_seconds': int(stagnation_config.get('threshold_seconds')),
+                    }
+                    action = app.detect_task_stagnation(scratch.path, now_ts, config)
+                    _compare_stagnation(scratch, record, action, tick, golden_info, report)
+                    if len(report['mismatches']) == before:
+                        report['summary']['matched_cases'] += 1
 
         # tick レコードが無い run (通常は起きない) も再生する。
         for tick_id, tick_runs in runs_by_tick.items():
@@ -1255,13 +1395,22 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                 if len(report['mismatches']) == before:
                     report['summary']['matched_cases'] += 1
 
-        # 不一致ケース数を数える。
+        # 不一致ケース数と曖昧ケース数を数える。
         mismatch_cases = {
             (item.get('kind'), item.get('tick_id'), item.get('run_id'))
             for item in report['mismatches']
+            if item.get('classification') != 'detection_ambiguous'
+        }
+        ambiguous_cases = {
+            (item.get('kind'), item.get('tick_id'), item.get('run_id'))
+            for item in report['mismatches']
+            if item.get('classification') == 'detection_ambiguous'
         }
         report['summary']['mismatched_cases'] = len(mismatch_cases)
+        report['summary']['detection_ambiguous_cases'] = len(ambiguous_cases)
         for item in report['mismatches']:
+            if item.get('classification') == 'detection_ambiguous':
+                continue
             _bump(report['summary']['mismatches_by_class'], item.get('classification') or 'unclassified')
 
         return report
@@ -1276,6 +1425,8 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
 
 
 def _cmd_extract(args):
+    if _same_file(args.db, args.out):
+        raise ValueError(f'出力先が入力 DB と同じファイルを指しています: {args.out}')
     records = extract_golden(args.db, args.config)
     _write_jsonl(args.out, records)
     return 0
@@ -1288,7 +1439,7 @@ def _cmd_replay(args):
         Path(args.out).write_text(text + '\n', encoding='utf-8')
     else:
         print(text)
-    return 1 if report['mismatches'] else 0
+    return 1 if report['summary']['mismatched_cases'] else 0
 
 
 def build_parser():
