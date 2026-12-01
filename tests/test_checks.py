@@ -299,6 +299,57 @@ sys.exit(2)
                  'created_at', 'updated_at', 'machine', 'kind', 'done_when', 'claimed_by', 'claimed_at'},
             )
 
+    def test_ensure_check_schema_migrates_legacy_check_ticks_adding_wake_disabled(self):
+        Store(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('''CREATE TABLE check_ticks (
+                id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL,
+                wake_failed INTEGER NOT NULL DEFAULT 0,
+                unnotified_tasks INTEGER NOT NULL DEFAULT 0,
+                checks_deferred INTEGER)''')
+            conn.execute(
+                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) VALUES(?, ?, 'ok', 0, 0, 0)",
+                ('2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z'),
+            )
+            conn.commit()
+            cols_before = {r[1] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            self.assertNotIn('wake_disabled', cols_before)
+
+        # 未移行 DB でも読み取り専用の check_status_data は落ちずに wake_disabled=0 として読める
+        pre_status = check_status_data(self.db)
+        self.assertEqual(len(pre_status['recent_ticks']), 1)
+        self.assertEqual(pre_status['recent_ticks'][0]['wake_disabled'], 0)
+
+        ensure_check_schema(self.db)
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            cols_after = {r['name'] for r in conn.execute('PRAGMA table_info(check_ticks)')}
+            self.assertIn('wake_disabled', cols_after)
+            legacy_row = conn.execute('SELECT status, wake_disabled FROM check_ticks WHERE id=1').fetchone()
+            self.assertEqual((legacy_row['status'], legacy_row['wake_disabled']), ('ok', 0))
+            conn.execute(
+                "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, 'ok', 0, 0, 0, 1)",
+                ('2026-12-01T00:01:00Z', '2026-12-01T00:01:01Z'),
+            )
+            conn.commit()
+            new_row = conn.execute('SELECT wake_disabled FROM check_ticks WHERE id=2').fetchone()
+            self.assertEqual(new_row['wake_disabled'], 1)
+
+        # 移行後の DB で run_check_tick (--no-wake 相当) も通る
+        self.commit_config(
+            '[[checks]]\nname = "c1"\ninterval = 300\ncommand = "scripts/ok.sh"\ntimeout = 30\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        res, rc = run_check_tick(self.db, self.config, now_fn=lambda: 1700000000.0, wake_enabled=False)
+        self.assertEqual((rc, res['status']), (0, 'ok'))
+        tick_row = self.query_one('SELECT wake_disabled FROM check_ticks WHERE id=?', (res['tick_id'],))
+        self.assertEqual(tick_row['wake_disabled'], 1)
+
     # --- 2. 同時 tick の skip (flock) と lockfile の inode 維持 ---
 
     def test_concurrent_tick_is_skipped_without_unlinking_lockfile(self):
@@ -1741,6 +1792,59 @@ for key in keys:
             self.query_one('SELECT needs_wake FROM check_tasks WHERE task_id=?', ('t_pending',))['needs_wake'],
             0,
         )
+
+    def test_tick_records_wake_disabled_and_exposes_in_recent_ticks(self):
+        self.commit_config(
+            '[[checks]]\nname = "c"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        res_enabled, rc1 = run_check_tick(
+            self.db, self.config,
+            now_fn=lambda: 1700000000.0,
+            deliver_fn=lambda c, t: True,
+        )
+        self.assertEqual((rc1, res_enabled['status']), (0, 'ok'))
+
+        res_disabled, rc2 = run_check_tick(
+            self.db, self.config,
+            now_fn=lambda: 1700000100.0,
+            deliver_fn=lambda c, t: True,
+            wake_enabled=False,
+        )
+        self.assertEqual((rc2, res_disabled['status']), (0, 'ok'))
+
+        lock_file = check_lock_path(self.db)
+        fd = os.open(lock_file, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res_skipped, rc3 = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1700000200.0,
+                wake_enabled=False,
+            )
+            self.assertEqual((rc3, res_skipped['status']), (0, 'skipped'))
+        finally:
+            os.close(fd)
+
+        rows = self.query_all('SELECT id, status, wake_disabled FROM check_ticks ORDER BY id')
+        self.assertEqual(
+            [(r['id'], r['status'], r['wake_disabled']) for r in rows],
+            [
+                (res_enabled['tick_id'], 'ok', 0),
+                (res_disabled['tick_id'], 'ok', 1),
+                (res_skipped['tick_id'], 'skipped', 1),
+            ],
+        )
+
+        st_data = check_status_data(self.db, now_fn=lambda: 1700000250.0)
+        self.assertTrue(all('wake_disabled' in t for t in st_data['recent_ticks']))
+        self.assertEqual([t['wake_disabled'] for t in st_data['recent_ticks']], [0, 1, 1])
+
+        st_cli = self.cli('check', 'status', '--json', env_extra={'CUE_CHECK_NOW': '1700000250'})
+        self.assertEqual(st_cli.returncode, 0, st_cli.stderr)
+        st_json = json.loads(st_cli.stdout)
+        self.assertTrue(all('wake_disabled' in t for t in st_json['recent_ticks']))
+        self.assertEqual([t['wake_disabled'] for t in st_json['recent_ticks']], [0, 1, 1])
 
     def test_wake_failure_reason_is_logged(self):
         self.commit_config(
