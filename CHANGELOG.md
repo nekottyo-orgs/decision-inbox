@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.8](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.7...v0.0.8) - 2026-12-01
+
+- feat: check tick にタスク滞留検出を内蔵する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/79
+- fix: Cue のチェック通知に発行記録を付ける by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/81
+- fix: tick の wake 配送を --no-wake で無効化し失敗理由を記録する (#850) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/82
+- fix: --no-wake 時の警告抑制と tick への wake_disabled 記録 (#900) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/83
+
 ## [v0.0.7](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.6...v0.0.7) - 2026-11-30
 
 - feat: CUE_WEB_ALLOWED_HOSTS で serve の許可 Host を拡張する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/73
