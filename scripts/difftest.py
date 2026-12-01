@@ -123,8 +123,9 @@ def _remap_text(text, mapping):
 def _normalize_stagnation_request(text):
     """滞留通知 request から検出時刻に依存する値を落とす。
 
-    detector は tick 開始時刻を now として age_seconds を作るが、仕様どおり再生は tick 終了
-    時刻で呼ぶため、age_seconds は完全一致しない。起票判断に効く閾値・ID・件数は残す。
+    再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、再構成した
+    created_at の近似ずれで age_seconds が完全一致しない場合があるための吸収策。
+    起票判断に効く閾値・ID・件数は残す。
     """
     if not isinstance(text, str):
         return text
@@ -316,6 +317,7 @@ def extract_golden(db_path, config_path=None):
                     'kind': kind,
                     'dedup_key': dedup_key,
                     'lane': task.get('lane'),
+                    'created_at': task.get('created_at'),
                     'updated_at': task.get('updated_at'),
                     # spec の必須項目ではないが、再生で抑制の照合に check_name が要る。
                     'check_name': check_name,
@@ -579,7 +581,7 @@ class ScratchLedger:
                     # 手動タスクは抑止の対象にならないので再構成しない (§2.1)。
                     continue
                 task_id = item['task_id']
-                created_at = item.get('updated_at') or '1970-01-01T00:00:00+00:00'
+                created_at = item.get('created_at') or item.get('updated_at') or '1970-01-01T00:00:00+00:00'
                 self._insert_task_row(
                     connection, task_id=task_id, title=f'initial {task_id}', request='',
                     lane='todo', task_kind=item.get('task_kind') or 'monitor',
@@ -1205,7 +1207,7 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                 report['summary']['total_cases'] += 1
                 report['summary']['compared_cases'] += 1
                 before = len(report['mismatches'])
-                now_ts = _parse_ts(tick.get('finished_at') or tick.get('started_at'))
+                now_ts = _parse_ts(tick.get('started_at') or tick.get('finished_at'))
                 config = {
                     'enabled': bool(stagnation_config.get('enabled')),
                     'threshold_seconds': int(stagnation_config.get('threshold_seconds')),
