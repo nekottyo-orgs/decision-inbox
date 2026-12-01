@@ -54,12 +54,12 @@
 | --- | --- | --- | --- |
 | `skipped` | lock 不取得。skip 行だけ記録 | 0 | `app.py:3566-3572`, `app.py:2290-2297` |
 | `running` | tick 実行中。異常終了すると残留し得る | - | `app.py:3580-3584` |
-| `ok` | 完了。check の失敗・中断なし | 0 | `app.py:3698-3699`, `app.py:3811` |
-| `aborted` | 予算切れ・中断。check 状態は更新しない | 0 | `app.py:3701-3716`, `app.py:3748-3751` |
+| `ok` | 完走 (全 check の commit が成功)。個別 check の失敗 (`failed_exit` 等) は含み得る | 0 | `app.py:3698-3699`, `app.py:3811` |
+| `aborted` | 予算切れ・中断。中断した check 自身は状態を進めないが、それ以前に commit 済みの check の状態更新は残る | 0 | `app.py:3701-3716`, `app.py:3748-3751` |
 | `config_error` | checkout / TOML 検証失敗 | 1 | `app.py:3658-3661` |
 | `failed` | DB エラー、commit 失敗、滞留検出失敗 | 1 | `app.py:3675-3682`, `app.py:3741-3746`, `app.py:3806-3808` |
 
-`_finalize_tick` は `app.py:3590-3632`。最終 UPDATE 自体が失敗した場合は、`config_error` 以外を `failed` に落とし、`unnotified_tasks` は `check_tasks.needs_wake=1` の件数で記録する (`app.py:3600-3606`)。
+`_finalize_tick` は `app.py:3590-3632`。最終 UPDATE 自体が失敗した場合は、戻り値の status を `config_error` 以外は `failed` に落とすが、DB の tick 行は更新されず `running` のまま残る。`unnotified_tasks` が DB へ記録されるのは UPDATE 成功時だけで、失敗時は戻り値でも `None` になり得る (`app.py:3599-3614`)。
 
 ### 1.3 関係するテーブル
 
@@ -195,7 +195,7 @@
 
 **維持している不変条件**
 
-- 検証は DB 書き込み前に行われ、1 行でも不正ならイベントを 1 件も起票しない。`commit_check_run` は `valid=False` を `failed_output` にし、`check_runs` だけを記録する (`app.py:3052-3054`, `app.py:3117-3118`)。
+- 検証は DB 書き込み前に行われ、1 行でも不正ならイベントを 1 件も起票しない。`commit_check_run` は `valid=False` を `failed_output` にする。イベント起票はしないが、失敗系 outcome として fault 蓄積の対象になり (C7)、`checks` の更新や故障タスクの起票が起こり得る (`app.py:3052-3054`, `app.py:3127-3151`)。
 - 検証に到達するのは、timeout せず・aborted でなく・exit code が 0 のときだけ (`app.py:3046-3054`)。
 
 **I/O からの分離**
@@ -234,7 +234,7 @@
 
 **I/O からの分離**
 
-- 優先順位の判断は純粋だが、`commit_check_run` の SQL トランザクション内で outcome 決定後の書き込みまで一続きになっている。`run_check_command` 側の deadline 分類も subprocess 回収と同じ関数にある。
+- 優先順位の判断は純粋だが、分類の実行位置は分かれる。timeout / abort / exit code / stdout 検証による分類は `BEGIN IMMEDIATE` の前 (`app.py:3045-3055`) で、正常イベントの fired / suppressed 判定と書き込みはトランザクション内にある。`run_check_command` 側の deadline 分類も subprocess 回収と同じ関数にある。
 
 ### C5. イベント起票
 
@@ -331,7 +331,7 @@
 
 **維持している不変条件**
 
-- `fault_count` は `fault_threshold` 未満で、閾値到達時に 0 に戻る。
+- `fault_count` は通常 `fault_threshold` 未満で、閾値到達時に 0 に戻る。例外として、設定変更で `fault_threshold` を既存の `fault_count` 以下に下げた場合、鏡同期は count を保持するため (C1)、同期直後は `fault_count >= fault_threshold` になり得る。次の失敗系 outcome で故障起票と 0 へのリセットが起きる (`app.py:2722-2734`)。
 - open fault がある間は `fault_count=0` が維持され、二重起票しない。
 - `command` 変更または無効化で `fault_count=0`。`env` / `timeout` の変更では保持する (`app.py:2723-2724`, `app.py:2748-2753`)。
 
@@ -419,7 +419,7 @@
 
 **出力**
 
-- action は `disabled` / `none` / `invalid_created_at` / `within_threshold` / `updated` / `suppressed` / `created` (`app.py:2618-2706`)。
+- action は `disabled` / `none` / `updated` / `suppressed` / `created`。`invalid_created_at` と `within_threshold` は action ではなく `action=none` のときの `reason` の値である (他の reason に `no_candidates`、`suppressed` の `renotify_interval` がある) (`app.py:2618-2706`)。
 - 起票時は `tasks` に `title=CHECK_STAGNATION_TITLE`, `request=固定行`, `remaining=固定行`, `lane='todo'`, `kind='monitor'`, `done_when=CHECK_STAGNATION_DONE_WHEN` を INSERT し、`check_tasks` に `kind='stagnation'`, `dedup_key=''`, `needs_wake=1` を INSERT する (`app.py:2695-2706`)。
 - 未完了の通知があるときは、`request` が変わった場合だけ `tasks.request` と `tasks.updated_at` を更新する (`app.py:2665-2669`)。`remaining` は上書きしない。
 
@@ -456,7 +456,7 @@
 1. 回収: `needs_wake=1` のうち、`tasks` が `(lane='todo' AND pane='' AND run='')` を満たさない行を `needs_wake=0` にする。`notified_at` は NULL のまま (`app.py:3284-3299`)。
 2. `delivery_enabled=False` ならここで終了。候補取得・配送・打ち切り判定をしない (`app.py:3301-3303`)。
 3. 候補: `needs_wake=1` かつ `(lane='todo' AND pane='' AND run='')` の task。`COALESCE(last_wake_attempt_at, created_at) ASC`、`kind='fault'` を先、`task_id` の順 (`app.py:3309-3321`)。
-4. 配送: 1 件ごとに `_deliver_wake_run_inbox` を呼ぶ。`run-inbox active` で run を解決し、`issue-periodic --periodic check`、続いて `send --periodic check` を同じ期限で呼ぶ (`app.py:3177-3236`)。通知本文は `check` / `kind` / `task_id` / `skill` だけで、event の title / body を含めない (`app.py:3197-3201`)。
+4. 配送: 1 件ごとに `_deliver_wake_run_inbox` を呼ぶ。run id が指定されていればそれを使い、無ければ `run-inbox active` で解決する。`issue-periodic --periodic check`、続いて `send --periodic check` を同じ期限で呼ぶ。例外として、受信側が periodic 未対応を明示した場合 (rc=2 と特定のエラー文) は `send` を `--periodic check` なしで呼び、本文の接頭辞も `[info]` になる (`app.py:3177-3236`)。通知本文は `check` / `kind` / `task_id` / `skill` だけで、event の title / body を含めない (`app.py:3197-3201`)。
 5. 成功: `needs_wake=0`, `notified_at=attempt_iso`, `last_wake_attempt_at=attempt_iso` (`app.py:3369-3373`)。
 6. 失敗: `last_wake_attempt_at` だけ更新し、`needs_wake=1` のまま (`app.py:3374-3378`)。連続失敗が `cb_limit` に達したらそのパスを打ち切る (`app.py:3383-3384`)。
 7. 残り予算が 1 件分に満たなければ `truncated=True` で打ち切る (`app.py:3336-3340`)。
