@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1872,6 +1873,429 @@ skill = "s1"
             'tasks_created[event:k1].title': 'state_reconstruction_gap',
             'tasks_created[event:k1].skill': 'unclassified',
         })
+
+
+class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
+    def _write_header_only_golden(self, path=None):
+        target = path or self.golden
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'source': {'db': 'fixture.sqlite3'},
+            'checks': [{
+                'name': 'c1', 'skill': 's1', 'fault_threshold': 3,
+                'interval': 60, 'enabled': 1,
+            }],
+            'initial_tasks': [],
+        }
+        target.write_text(json.dumps(header, ensure_ascii=False) + '\n', encoding='utf-8')
+
+    def test_zero_compared_cases_header_only_golden_emits_warning(self):
+        self._write_header_only_golden()
+        result, report = self.replay()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report['summary']['total_cases'], 0)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertIn('no_compared_cases', report['warnings'][0])
+        self.assertIn('difftest: warning:', result.stderr)
+        self.assertIn('no_compared_cases', result.stderr)
+
+    def test_all_excluded_cases_emits_warning_and_nonempty_compared_has_no_warning(self):
+        FidelityExtractionTests._make_single_run_ledger(self, 'x' * 4000, 'ok_silent')
+        result_excl, report_excl = self.replay()
+        self.assertEqual(result_excl.returncode, 0, result_excl.stderr)
+        self.assertEqual(report_excl['summary']['total_cases'], 1)
+        self.assertEqual(report_excl['summary']['compared_cases'], 0)
+        self.assertEqual(len(report_excl['warnings']), 1)
+        self.assertIn('no_compared_cases', report_excl['warnings'][0])
+        self.assertIn('difftest: warning:', result_excl.stderr)
+
+        db_ok = self.root / 'ok.sqlite3'
+        golden_ok = self.root / 'ok.jsonl'
+        report_ok_path = self.root / 'ok-report.json'
+        Store(db_ok)
+        ensure_check_schema(db_ok)
+        ts = '2023-11-14T22:13:20.000000+00:00'
+        with contextlib.closing(sqlite3.connect(db_ok)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold,
+                                      enabled, toml_order, last_started, last_actual_started_at,
+                                      last_outcome, fault_count, prev_command, updated_at)
+                   VALUES('c1', 60, 'x', 10, 's', '{}', 3, 1, 0, NULL, NULL, NULL, 0, '', ?)''',
+                (ts,),
+            )
+            conn.execute(
+                '''INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed,
+                                           unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(1, ?, ?, 'ok', 0, 0, 0, 1)''',
+                (ts, ts),
+            )
+            conn.execute(
+                '''INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code,
+                                          outcome, stdout_excerpt, stderr_excerpt, events_deferred,
+                                          clock_anomaly)
+                   VALUES(1, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)''',
+                (ts, ts),
+            )
+        ext = self.difftest('extract', '--db', str(db_ok), '--out', str(golden_ok))
+        self.assertEqual(ext.returncode, 0, ext.stderr)
+        res_ok, rep_ok = self.replay(golden_ok, out=report_ok_path)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(rep_ok['summary']['compared_cases'], 1)
+        self.assertEqual(rep_ok['warnings'], [])
+        self.assertNotIn('difftest: warning:', res_ok.stderr)
+
+    def test_scratch_dir_rejects_existing_db_file(self):
+        self._write_header_only_golden()
+        scratch_dir = self.root / 'scratch-existing'
+        scratch_dir.mkdir()
+        existing_db = scratch_dir / 'scratch.sqlite3'
+        Store(existing_db)
+        ensure_check_schema(existing_db)
+        before = existing_db.read_bytes()
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=scratch_dir)
+        self.assertEqual(existing_db.read_bytes(), before)
+
+        header = json.loads(self.golden.read_text(encoding='utf-8').splitlines()[0])
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(existing_db, header)
+        self.assertEqual(existing_db.read_bytes(), before)
+
+    def test_scratch_dir_rejects_symlink_and_broken_symlink(self):
+        self._write_header_only_golden()
+        target_db = self.root / 'real-target.sqlite3'
+        Store(target_db)
+        ensure_check_schema(target_db)
+        before = target_db.read_bytes()
+
+        scratch_dir = self.root / 'scratch-symlink'
+        scratch_dir.mkdir()
+        symlink_db = scratch_dir / 'scratch.sqlite3'
+        os.symlink(target_db, symlink_db)
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=scratch_dir)
+        self.assertTrue(os.path.islink(symlink_db))
+        self.assertEqual(target_db.read_bytes(), before)
+
+        header = json.loads(self.golden.read_text(encoding='utf-8').splitlines()[0])
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(symlink_db, header)
+        self.assertEqual(target_db.read_bytes(), before)
+
+        # dangling symlink も拒否する。
+        broken_dir = self.root / 'scratch-broken'
+        broken_dir.mkdir()
+        broken_link = broken_dir / 'scratch.sqlite3'
+        missing_target = self.root / 'does-not-exist.sqlite3'
+        os.symlink(missing_target, broken_link)
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=broken_dir)
+        self.assertTrue(os.path.islink(broken_link))
+        self.assertFalse(missing_target.exists())
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(broken_link, header)
+        self.assertTrue(os.path.islink(broken_link))
+        self.assertFalse(missing_target.exists())
+
+    def test_scratch_dir_allows_fresh_empty_directory(self):
+        self._write_header_only_golden()
+        fresh_dir = self.root / 'scratch-fresh'
+        fresh_dir.mkdir()
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=fresh_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        scratch_db = fresh_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_creates_missing_nested_directory(self):
+        self._write_header_only_golden()
+        nested_dir = self.root / 'missing' / 'nested' / 'scratch'
+        self.assertFalse((self.root / 'missing').exists())
+        old_umask = os.umask(0o022)
+        try:
+            report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o700)
+        scratch_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+        # 制限的な umask (0o277) の下でも新規作成する scratch_dir は 0700、DB は 0600 になる。
+        restricted_dir = self.root / 'missing-restricted-umask'
+        self.assertFalse(restricted_dir.exists())
+        old_umask = os.umask(0o277)
+        try:
+            report_restricted = difftest_mod.replay_golden(self.golden, scratch_dir=restricted_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report_restricted['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(restricted_dir.stat().st_mode), 0o700)
+        restricted_db = restricted_dir / 'scratch.sqlite3'
+        self.assertTrue(restricted_db.exists())
+        self.assertEqual(stat.S_IMODE(restricted_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_preserves_existing_directory_mode(self):
+        self._write_header_only_golden()
+        existing_dir = self.root / 'scratch-existing-mode'
+        existing_dir.mkdir()
+        os.chmod(existing_dir, 0o750)
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=existing_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o750)
+        scratch_db = existing_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+        # 多段の欠けた子を作成しても既存の最上位祖先の mode は変わらない。
+        top_dir = self.root / 'scratch-existing-top-mode'
+        top_dir.mkdir()
+        os.chmod(top_dir, 0o750)
+        nested_dir = top_dir / 'missing' / 'nested' / 'scratch'
+        nested_report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        self.assertEqual(nested_report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(top_dir.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o700)
+        nested_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(nested_db.exists())
+        self.assertEqual(stat.S_IMODE(nested_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_creates_missing_nested_directory_under_restricted_umask(self):
+        self._write_header_only_golden()
+        top_dir = self.root / 'existing-top-restricted'
+        top_dir.mkdir()
+        os.chmod(top_dir, 0o750)
+        nested_dir = top_dir / 'missing' / 'nested' / 'scratch'
+        self.assertFalse((top_dir / 'missing').exists())
+
+        old_umask = os.umask(0o277)
+        try:
+            report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(top_dir.stat().st_mode), 0o750)
+        for created_dir in (
+            top_dir / 'missing',
+            top_dir / 'missing' / 'nested',
+            nested_dir,
+        ):
+            self.assertEqual(stat.S_IMODE(created_dir.stat().st_mode), 0o700)
+        scratch_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+        # owner read も削る umask (0o777) 下でも O_PATH 経路で各段 0700 を確定して降りられる。
+        # root 実行時は O_RDONLY が素通りし得るため、作成対象ディレクトリへの O_RDONLY | O_DIRECTORY
+        # だけを PermissionError で拒否し、O_PATH + /proc/self/fd 経路を決定的に踏ませる。
+        o_directory = getattr(os, 'O_DIRECTORY', 0)
+        if hasattr(os, 'O_PATH') and o_directory and os.path.isdir('/proc/self/fd'):
+            top_opath = self.root / 'existing-top-opath'
+            top_opath.mkdir()
+            os.chmod(top_opath, 0o750)
+            nested_opath = top_opath / 'missing' / 'nested' / 'scratch'
+            created_dirs = (
+                top_opath / 'missing',
+                top_opath / 'missing' / 'nested',
+                nested_opath,
+            )
+            created_dir_set = set(created_dirs)
+            o_path = os.O_PATH
+            real_open = os.open
+            real_chmod = os.chmod
+            rdonly_rejected = []
+            opath_opened = []
+            proc_fd_chmods = []
+
+            def wrapped_open(path, flags, *args, **kwargs):
+                target = Path(os.fsdecode(os.fspath(path)))
+                if (
+                    target in created_dir_set
+                    and (flags & o_directory) == o_directory
+                    and (flags & os.O_ACCMODE) == os.O_RDONLY
+                    and not (flags & o_path)
+                ):
+                    rdonly_rejected.append(target)
+                    raise PermissionError(errno.EACCES, 'Permission denied', os.fspath(path))
+                fd = real_open(path, flags, *args, **kwargs)
+                if target in created_dir_set and (flags & o_path):
+                    opath_opened.append((fd, target))
+                return fd
+
+            def wrapped_chmod(path, mode, *args, **kwargs):
+                if isinstance(path, (str, bytes, os.PathLike)):
+                    path_str = os.fsdecode(os.fspath(path))
+                    if path_str.startswith('/proc/self/fd/'):
+                        fd_num = int(path_str.rsplit('/', 1)[-1])
+                        proc_fd_chmods.append((fd_num, mode))
+                return real_chmod(path, mode, *args, **kwargs)
+
+            old_umask = os.umask(0o777)
+            try:
+                with mock.patch('os.open', wrapped_open), mock.patch('os.chmod', wrapped_chmod):
+                    report_opath = difftest_mod.replay_golden(self.golden, scratch_dir=nested_opath)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(report_opath['summary']['compared_cases'], 0)
+            self.assertEqual(rdonly_rejected, list(created_dirs))
+            self.assertEqual([target for _, target in opath_opened], list(created_dirs))
+            self.assertEqual(
+                proc_fd_chmods,
+                [(fd, 0o700) for fd, _ in opath_opened],
+            )
+            self.assertEqual(stat.S_IMODE(top_opath.stat().st_mode), 0o750)
+            for created_dir in created_dirs:
+                self.assertEqual(stat.S_IMODE(created_dir.stat().st_mode), 0o700)
+            opath_db = nested_opath / 'scratch.sqlite3'
+            self.assertTrue(opath_db.exists())
+            self.assertEqual(stat.S_IMODE(opath_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_preserves_intermediate_existing_directory_mode(self):
+        self._write_header_only_golden()
+        top_dir = self.root / 'scratch-intermediate-top'
+        top_dir.mkdir()
+        os.chmod(top_dir, 0o750)
+        mid_dir = top_dir / 'existing-mid'
+        mid_dir.mkdir()
+        os.chmod(mid_dir, 0o755)
+        nested_dir = mid_dir / 'missing' / 'scratch'
+
+        old_umask = os.umask(0o277)
+        try:
+            report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(top_dir.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(mid_dir.stat().st_mode), 0o755)
+        for created_dir in (mid_dir / 'missing', nested_dir):
+            self.assertEqual(stat.S_IMODE(created_dir.stat().st_mode), 0o700)
+        scratch_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_rejects_regular_file_in_intermediate_path(self):
+        self._write_header_only_golden()
+        blocker_file = self.root / 'blocker-file'
+        blocker_file.write_bytes(b'not-a-directory')
+        os.chmod(blocker_file, 0o644)
+        nested_dir = blocker_file / 'missing' / 'scratch'
+
+        with self.assertRaises(OSError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+
+        header = json.loads(self.golden.read_text(encoding='utf-8').splitlines()[0])
+        with self.assertRaises(OSError):
+            difftest_mod.ScratchLedger(nested_dir / 'scratch.sqlite3', header)
+
+        self.assertTrue(blocker_file.is_file())
+        self.assertFalse(blocker_file.is_symlink())
+        self.assertEqual(blocker_file.read_bytes(), b'not-a-directory')
+        self.assertEqual(stat.S_IMODE(blocker_file.stat().st_mode), 0o644)
+        self.assertFalse(os.path.lexists(blocker_file / 'missing'))
+        self.assertFalse(os.path.lexists(nested_dir))
+        self.assertFalse(os.path.lexists(nested_dir / 'scratch.sqlite3'))
+
+    def test_scratch_dir_symlink_does_not_change_target_mode(self):
+        self._write_header_only_golden()
+        real_dir = self.root / 'scratch-real-dir'
+        real_dir.mkdir()
+        os.chmod(real_dir, 0o750)
+        symlink_dir = self.root / 'scratch-dir-symlink'
+        os.symlink(real_dir, symlink_dir)
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=symlink_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertTrue(os.path.islink(symlink_dir))
+        self.assertEqual(stat.S_IMODE(real_dir.stat().st_mode), 0o750)
+        scratch_db = real_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_ledger_creates_0600_regardless_of_umask(self):
+        scratch_dir = self.root / 'scratch-umask'
+        scratch_dir.mkdir(mode=0o700)
+        scratch_db = scratch_dir / 'scratch.sqlite3'
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [],
+            'initial_tasks': [],
+        }
+        old_umask = os.umask(0o277)
+        try:
+            difftest_mod.ScratchLedger(scratch_db, header)
+        finally:
+            os.umask(old_umask)
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_ledger_cleans_up_after_schema_creation_failure(self):
+        scratch_dir = self.root / 'scratch-fail'
+        scratch_dir.mkdir()
+        scratch_db = scratch_dir / 'scratch.sqlite3'
+        bad_header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [{'name': 'c1', 'interval': 'not-a-number'}],
+            'initial_tasks': [],
+        }
+        with self.assertRaises(ValueError):
+            difftest_mod.ScratchLedger(scratch_db, bad_header)
+        self.assertFalse(os.path.lexists(scratch_db))
+        self.assertFalse(os.path.lexists(f'{scratch_db}-wal'))
+        self.assertFalse(os.path.lexists(f'{scratch_db}-shm'))
+
+    def test_scratch_ledger_cleanup_removes_wal_shm_and_skips_replaced_file(self):
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [{'name': 'c1', 'interval': 60}],
+            'initial_tasks': [],
+        }
+
+        # 同一ファイル (st_dev, st_ino 一致) のときは本体と -wal / -shm を削除する。
+        same_dir = self.root / 'scratch-same-inode'
+        same_dir.mkdir()
+        same_db = same_dir / 'scratch.sqlite3'
+
+        def fail_with_wal_shm(_self):
+            Path(f'{same_db}-wal').write_bytes(b'wal')
+            Path(f'{same_db}-shm').write_bytes(b'shm')
+            raise RuntimeError('init failed after open')
+
+        with mock.patch.object(difftest_mod.ScratchLedger, '_insert_checks', fail_with_wal_shm):
+            with self.assertRaises(RuntimeError):
+                difftest_mod.ScratchLedger(same_db, header)
+        self.assertFalse(os.path.lexists(same_db))
+        self.assertFalse(os.path.lexists(f'{same_db}-wal'))
+        self.assertFalse(os.path.lexists(f'{same_db}-shm'))
+
+        # 他者がファイルを差し替えた (st_ino 等が変わった) 場合は本体も -wal / -shm も削除しない。
+        replaced_dir = self.root / 'scratch-replaced'
+        replaced_dir.mkdir()
+        replaced_db = replaced_dir / 'scratch.sqlite3'
+        replacement_tmp = replaced_dir / 'replacement.tmp'
+
+        def replace_and_fail(_self):
+            replacement_tmp.write_bytes(b'other-owner')
+            os.replace(replacement_tmp, replaced_db)
+            Path(f'{replaced_db}-wal').write_bytes(b'other-wal')
+            Path(f'{replaced_db}-shm').write_bytes(b'other-shm')
+            raise RuntimeError('init failed after replacement')
+
+        with mock.patch.object(difftest_mod.ScratchLedger, '_insert_checks', replace_and_fail):
+            with self.assertRaises(RuntimeError):
+                difftest_mod.ScratchLedger(replaced_db, header)
+        self.assertTrue(replaced_db.exists())
+        self.assertEqual(replaced_db.read_bytes(), b'other-owner')
+        self.assertTrue(Path(f'{replaced_db}-wal').exists())
+        self.assertTrue(Path(f'{replaced_db}-shm').exists())
 
 
 if __name__ == '__main__':

@@ -14,6 +14,7 @@ import argparse
 from bisect import bisect_left
 from collections import OrderedDict
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -809,22 +810,97 @@ def extract_golden(db_path, config_path=None):
 # ---------------------------------------------------------------------------
 
 
+def _cleanup_scratch_files(target, expected_id):
+    if expected_id is None:
+        return
+    try:
+        current = os.lstat(target)
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) != expected_id:
+        return
+    for candidate in (f'{target}-wal', f'{target}-shm', target):
+        try:
+            os.unlink(candidate)
+        except OSError:
+            pass
+
+
+def _chmod_created_dir_0700(path):
+    """新規作成したディレクトリの mode を fd 経由で 0700 に確定する。"""
+    base_flags = getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    opened_with_path = False
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | base_flags)
+    except PermissionError:
+        o_path = getattr(os, 'O_PATH', None)
+        if o_path is None:
+            raise
+        dir_fd = os.open(path, o_path | base_flags)
+        opened_with_path = True
+    try:
+        if not opened_with_path:
+            os.fchmod(dir_fd, 0o700)
+            return
+        try:
+            os.fchmod(dir_fd, 0o700)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            os.chmod(f'/proc/self/fd/{dir_fd}', 0o700)
+    finally:
+        os.close(dir_fd)
+
+
+def _ensure_private_dir(path):
+    """欠けた祖先ディレクトリを 1 段ずつ作成し、新規作成した段だけを 0700 にする。"""
+    for ancestor in [*reversed(path.parents), path]:
+        if ancestor == ancestor.parent:
+            continue
+        try:
+            os.mkdir(ancestor, 0o700)
+            created = True
+        except FileExistsError:
+            created = False
+        if created:
+            _chmod_created_dir_0700(ancestor)
+
+
 class ScratchLedger:
     def __init__(self, path, header):
-        self.path = str(path)
-        app.ensure_check_schema(self.path)
-        self.header = header
-        self.checks = {item['name']: item for item in header.get('checks', [])}
-        self._insert_checks()
-        self.targets = []
-        self._applied = set()
-        self.golden_to_scratch = {}
-        initial_tasks = header.get('initial_tasks', [])
-        immediate = [item for item in initial_tasks if item.get('after_run_id') is None]
-        self.deferred_initial_tasks = [
-            item for item in initial_tasks if item.get('after_run_id') is not None
-        ]
-        self._insert_initial_tasks(immediate)
+        target = Path(path).expanduser()
+        if os.path.lexists(target):
+            raise FileExistsError(f'スクラッチ DB が既に存在します: {path}')
+        _ensure_private_dir(target.parent)
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        if hasattr(os, 'O_NOFOLLOW'):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(target, flags, 0o600)
+        created_id = None
+        try:
+            try:
+                created_stat = os.fstat(fd)
+                created_id = (created_stat.st_dev, created_stat.st_ino)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            self.path = str(target)
+            app.ensure_check_schema(self.path)
+            self.header = header
+            self.checks = {item['name']: item for item in header.get('checks', [])}
+            self._insert_checks()
+            self.targets = []
+            self._applied = set()
+            self.golden_to_scratch = {}
+            initial_tasks = header.get('initial_tasks', [])
+            immediate = [item for item in initial_tasks if item.get('after_run_id') is None]
+            self.deferred_initial_tasks = [
+                item for item in initial_tasks if item.get('after_run_id') is not None
+            ]
+            self._insert_initial_tasks(immediate)
+        except BaseException:
+            _cleanup_scratch_files(target, created_id)
+            raise
 
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=5.0)
@@ -1581,6 +1657,7 @@ def _new_report():
         },
         'mismatches': [],
         'excluded': [],
+        'warnings': [],
     }
 
 
@@ -1766,7 +1843,7 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
         temp_context = tempfile.TemporaryDirectory(prefix='difftest-')
         scratch_dir = temp_context.name
     try:
-        scratch_path = Path(scratch_dir) / 'scratch.sqlite3'
+        scratch_path = Path(scratch_dir).expanduser() / 'scratch.sqlite3'
         scratch = ScratchLedger(scratch_path, header)
 
         seen_tick_ids = set()
@@ -1843,6 +1920,11 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                 continue
             _bump(report['summary']['mismatches_by_class'], item.get('classification') or 'unclassified')
 
+        if report['summary']['compared_cases'] == 0:
+            report['warnings'].append(
+                'no_compared_cases: 比較されたケースが 0 件のため、replay 成功はゴールデンの完全性・網羅性を保証しません'
+            )
+
         return report
     finally:
         if temp_context is not None:
@@ -1876,6 +1958,8 @@ def _cmd_replay(args):
         if os.path.lexists(out_path):
             raise FileExistsError(f'出力先が既に存在します: {args.out}')
     report = replay_golden(golden_path, adapter_cmd=args.adapter_cmd)
+    for warning in report.get('warnings', []):
+        print(f'difftest: warning: {warning}', file=sys.stderr)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if out_path is not None:
         _write_exclusive_atomic(out_path, lambda handle: handle.write(text + '\n'))
