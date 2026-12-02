@@ -301,6 +301,10 @@ class FidelityExtractionTests(DiffTestFixture):
     def _write_deriving_adapter(self, path):
         path.write_text(
             'import json, sys\n'
+            'sys.stdin.reconfigure(encoding="utf-8")\n'
+            'sys.stdout.reconfigure(encoding="utf-8")\n'
+            'def emit(obj):\n'
+            '    print(json.dumps(obj, ensure_ascii=False))\n'
             'case = json.load(sys.stdin)\n'
             'run = case["run"]\n'
             'for forbidden in ("outcome", "events", "events_deferred", "tasks_created", "tasks_final", "fault_task_created"):\n'
@@ -326,11 +330,11 @@ class FidelityExtractionTests(DiffTestFixture):
             '        })\n'
             '    return {"outcome": outcome, "events": [], "events_deferred": 0, "tasks_created": tasks, "fault_task_created": fault_created}\n'
             'if fidelity.get("timed_out"):\n'
-            '    print(json.dumps(fault_result("failed_timeout")))\n'
+            '    emit(fault_result("failed_timeout"))\n'
             'elif run.get("aborted"):\n'
-            '    print(json.dumps({"outcome": "aborted", "events": [], "events_deferred": 0, "tasks_created": [], "fault_task_created": False}))\n'
+            '    emit({"outcome": "aborted", "events": [], "events_deferred": 0, "tasks_created": [], "fault_task_created": False})\n'
             'elif run["exit_code"] != 0:\n'
-            '    print(json.dumps(fault_result("failed_exit")))\n'
+            '    emit(fault_result("failed_exit"))\n'
             'else:\n'
             '    stdout = run.get("stdout_excerpt", "")\n'
             '    lines = [line for line in stdout.splitlines() if line.strip()]\n'
@@ -347,7 +351,7 @@ class FidelityExtractionTests(DiffTestFixture):
             '            break\n'
             '        parsed.append(obj)\n'
             '    if invalid:\n'
-            '        print(json.dumps(fault_result("failed_output")))\n'
+            '        emit(fault_result("failed_output"))\n'
             '    else:\n'
             '        events = []\n'
             '        tasks = []\n'
@@ -370,7 +374,7 @@ class FidelityExtractionTests(DiffTestFixture):
             '                    "skill": check["skill"], "needs_wake": 1,\n'
             '                })\n'
             '        outcome = "mixed" if fired and suppressed else ("fired" if fired else ("suppressed" if suppressed else "ok_silent"))\n'
-            '        print(json.dumps({"outcome": outcome, "events": events, "events_deferred": 0, "tasks_created": tasks, "fault_task_created": False}))\n',
+            '        emit({"outcome": outcome, "events": events, "events_deferred": 0, "tasks_created": tasks, "fault_task_created": False})\n',
             encoding='utf-8',
         )
 
@@ -558,7 +562,7 @@ skill = "jp-skill"
             'replay', '--golden', str(self.golden),
             '--adapter-cmd', shlex.join([sys.executable, str(adapter)]),
             '--out', str(self.report),
-            env_extra={'LC_ALL': 'C', 'LANG': 'C'},
+            env_extra={'LC_ALL': 'C', 'LANG': 'C', 'PYTHONUTF8': '0'},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(self.report.read_text(encoding='utf-8'))
@@ -1566,6 +1570,77 @@ class LedgerReconstructionAndOrderTests(DiffTestFixture):
         self.assertEqual(len(run3_mismatches), 1)
         self.assertEqual(run3_mismatches[0]['field'], 'fault_task_created')
         self.assertEqual(run3_mismatches[0]['classification'], 'unclassified')
+
+    def test_golden_fault_tracker_prunes_completed_faults_and_keeps_future_or_unknown_open(self):
+        t1 = '2023-11-14T22:10:00.000000+00:00'
+        t2 = '2023-11-14T22:11:00.000000+00:00'
+        t3 = '2023-11-14T22:12:00.000000+00:00'
+        t4 = '2023-11-14T22:13:00.000000+00:00'
+        tracker = difftest_mod._GoldenFaultTracker([
+            {
+                'task_id': 'f_done_t2', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_done', 'lane': 'done', 'updated_at': t2,
+            },
+            {
+                'task_id': 'f_future_t4', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_future', 'lane': 'done', 'updated_at': t4,
+            },
+            {
+                'task_id': 'f_unknown_ts', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_unknown', 'lane': 'done', 'updated_at': 'not-a-timestamp',
+            },
+            {
+                'task_id': 'f_missing_ts', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_missing', 'lane': 'done', 'updated_at': None,
+            },
+            {
+                'task_id': 'f_todo', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_todo', 'lane': 'todo', 'updated_at': t1,
+            },
+            {
+                'task_id': 'f_deferred', 'kind': 'fault', 'dedup_key': '',
+                'check_name': 'c_deferred', 'lane': 'done', 'updated_at': t3,
+                'after_run_id': 1,
+            },
+        ])
+        tracker.record_run({
+            'check_name': 'c_run_done',
+            'tasks_created': [{'task_id': 'rf1', 'kind': 'fault'}],
+            'tasks_final': [{'task_id': 'rf1', 'lane': 'done', 'updated_at': t2}],
+        })
+
+        tracker.apply_targets(t1)
+        self.assertTrue(tracker.has_open_fault('c_done'))
+        self.assertTrue(tracker.has_open_fault('c_run_done'))
+        self.assertTrue(tracker.has_open_fault('c_future'))
+        self.assertFalse(tracker.has_open_fault('c_deferred'))
+
+        tracker.apply_targets(t2)
+        self.assertFalse(tracker.has_open_fault('c_done'))
+        self.assertNotIn('c_done', tracker._faults)
+        self.assertFalse(tracker.has_open_fault('c_run_done'))
+        self.assertNotIn('c_run_done', tracker._faults)
+        self.assertTrue(tracker.has_open_fault('c_future'))
+        self.assertEqual(len(tracker._faults['c_future']), 1)
+        self.assertTrue(tracker.has_open_fault('c_unknown'))
+        self.assertEqual(len(tracker._faults['c_unknown']), 1)
+        self.assertTrue(tracker.has_open_fault('c_missing'))
+        self.assertEqual(len(tracker._faults['c_missing']), 1)
+        self.assertTrue(tracker.has_open_fault('c_todo'))
+        self.assertEqual(len(tracker._faults['c_todo']), 1)
+
+        tracker.promote(2)
+        tracker.apply_targets(t3)
+        self.assertFalse(tracker.has_open_fault('c_deferred'))
+        self.assertNotIn('c_deferred', tracker._faults)
+        self.assertTrue(tracker.has_open_fault('c_future'))
+
+        tracker.apply_targets(t4)
+        self.assertFalse(tracker.has_open_fault('c_future'))
+        self.assertNotIn('c_future', tracker._faults)
+        self.assertTrue(tracker.has_open_fault('c_unknown'))
+        self.assertTrue(tracker.has_open_fault('c_missing'))
+        self.assertTrue(tracker.has_open_fault('c_todo'))
 
     def test_positioned_initial_task_does_not_suppress_earlier_retained_run(self):
         t_late = '2023-11-14T22:20:00.000000+00:00'

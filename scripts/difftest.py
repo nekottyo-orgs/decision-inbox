@@ -326,10 +326,10 @@ class _GoldenFaultTracker:
     def _add_fault(self, check_name, final_lane, updated_at):
         if not check_name:
             return
+        # 完了時刻が不明・不正なものは open のまま残す (done_at_ts is None)。
+        done_at_ts = _parse_ts(updated_at) if final_lane == 'done' else None
         self._faults.setdefault(check_name, []).append({
-            'lane': 'todo',
-            'final_lane': final_lane,
-            'updated_at': updated_at,
+            'done_at_ts': done_at_ts,
         })
 
     def promote(self, run_id):
@@ -347,12 +347,15 @@ class _GoldenFaultTracker:
         tick_ts = _parse_ts(tick_started_at)
         if tick_ts is None:
             return
-        for faults in self._faults.values():
-            for ft in faults:
-                if ft['lane'] != 'done' and ft.get('final_lane') == 'done':
-                    at_ts = _parse_ts(ft.get('updated_at'))
-                    if at_ts is not None and at_ts <= tick_ts:
-                        ft['lane'] = 'done'
+        remaining_by_check = {}
+        for check_name, faults in self._faults.items():
+            still_open = [
+                ft for ft in faults
+                if ft['done_at_ts'] is None or ft['done_at_ts'] > tick_ts
+            ]
+            if still_open:
+                remaining_by_check[check_name] = still_open
+        self._faults = remaining_by_check
 
     def record_run(self, run):
         check_name = run.get('check_name')
@@ -373,7 +376,7 @@ class _GoldenFaultTracker:
             self._add_fault(check_name, None, None)
 
     def has_open_fault(self, check_name):
-        return any(ft['lane'] != 'done' for ft in self._faults.get(check_name, ()))
+        return bool(self._faults.get(check_name))
 
 
 def _has_fault_history_gap(check_name, threshold, actual_fault_count, check_runs,
