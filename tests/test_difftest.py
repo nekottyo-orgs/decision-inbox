@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -527,6 +528,109 @@ class FidelityExtractionTests(DiffTestFixture):
         self.assertEqual(report['summary']['compared_cases'], 1)
         self.assertEqual(report['mismatches'], [])
 
+    def test_external_adapter_uses_utf8_under_ascii_locale(self):
+        self.commit_config(
+            '''
+[[checks]]
+name = "jp"
+interval = 60
+command = "scripts/jp.sh"
+timeout = 10
+skill = "jp-skill"
+'''.strip() + '\n',
+            {
+                'scripts/jp.sh': (
+                    '#!/bin/sh\n'
+                    'printf \'%s\\n\' \'{"key":"k1","title":"日本語タイトル","body":"日本語本文"}\'\n'
+                ),
+            },
+        )
+        res_tick = self.cli(
+            'check', 'tick', '--config', str(self.config), '--no-wake',
+            env_extra={'CUE_CHECK_NOW': '1700000000'},
+        )
+        self.assertEqual(res_tick.returncode, 0, res_tick.stderr)
+        self.extract()
+
+        adapter = self.root / 'external_adapter.py'
+        self._write_deriving_adapter(adapter)
+        result = self.difftest(
+            'replay', '--golden', str(self.golden),
+            '--adapter-cmd', shlex.join([sys.executable, str(adapter)]),
+            '--out', str(self.report),
+            env_extra={'LC_ALL': 'C', 'LANG': 'C'},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(self.report.read_text(encoding='utf-8'))
+        self.assertEqual(report['mismatches'], [])
+        self.assertEqual(report['summary']['matched_cases'], 1)
+
+    def test_orphan_run_applies_targets_before_dispatch(self):
+        t_before = '2023-11-14T22:10:00.000000+00:00'
+        t_done = '2023-11-14T22:11:00.000000+00:00'
+        t_run = '2023-11-14T22:13:20.000000+00:00'
+        task_id = '00000000000000000000000000000099'
+        records = [
+            {
+                'type': 'header', 'schema': 1, 'source': {'db': 'fixture.sqlite3'},
+                'checks': [{'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'interval': 60, 'enabled': 1}],
+                'initial_tasks': [{
+                    'task_id': 'init1', 'kind': 'event', 'dedup_key': 'k1',
+                    'check_name': 'c1', 'task_kind': 'monitor', 'skill': 's1',
+                    'needs_wake': 0, 'lane': 'done', 'created_at': t_before, 'updated_at': t_done,
+                }],
+            },
+            {
+                'type': 'run', 'tick_id': 99, 'run_id': 1, 'check_name': 'c1',
+                'started_at': t_run, 'finished_at': t_run, 'exit_code': 0,
+                'outcome': 'fired', 'events_deferred': 0, 'clock_anomaly': 0,
+                'stdout_excerpt': json.dumps({'key': 'k1', 'title': 'k1', 'body': 'b'}),
+                'stderr_excerpt': '',
+                'events': [{'dedup_key': 'k1', 'outcome': 'fired', 'task_id': task_id, 'suppressed_by_task_id': None}],
+                'tasks_created': [{
+                    'task_id': task_id, 'kind': 'event', 'dedup_key': 'k1',
+                    'title': 'k1', 'request': 'b', 'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': 'skill:s1 の手順で対応し完了する',
+                    'skill': 's1', 'needs_wake': 1, 'created_at': t_run,
+                }],
+                'tasks_final': [{'task_id': task_id, 'lane': 'todo', 'updated_at': t_run}],
+                'fault_task_created': False,
+                'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+            },
+        ]
+        with open(self.golden, 'w', encoding='utf-8') as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+        seen_open_tasks = self.root / 'orphan-open-tasks.json'
+        base_adapter = self.root / 'external_adapter.py'
+        self._write_deriving_adapter(base_adapter)
+        wrapper = self.root / 'recording_adapter.py'
+        wrapper.write_text(
+            'import json, subprocess, sys\n'
+            'raw = sys.stdin.read()\n'
+            'case = json.loads(raw)\n'
+            f'open({str(seen_open_tasks)!r}, "w", encoding="utf-8").write(json.dumps(case["open_tasks"]))\n'
+            f'proc = subprocess.run([sys.executable, {str(base_adapter)!r}], input=raw, capture_output=True, text=True, encoding="utf-8", check=True)\n'
+            'sys.stdout.write(proc.stdout)\n',
+            encoding='utf-8',
+        )
+        res_ext = self.difftest(
+            'replay', '--golden', str(self.golden),
+            '--adapter-cmd', shlex.join([sys.executable, str(wrapper)]),
+            '--out', str(self.report),
+        )
+        rep_ext = json.loads(self.report.read_text(encoding='utf-8'))
+        self.assertEqual(res_ext.returncode, 0, res_ext.stderr + json.dumps(rep_ext, ensure_ascii=False))
+        self.assertEqual(json.loads(seen_open_tasks.read_text(encoding='utf-8')), [])
+        self.assertEqual(rep_ext['mismatches'], [])
+        self.assertEqual(rep_ext['summary']['matched_cases'], 1)
+
+        res_py, rep_py = self.replay(out=self.root / 'report-py.json')
+        self.assertEqual(res_py.returncode, 0, res_py.stderr)
+        self.assertEqual(rep_py['mismatches'], [])
+        self.assertEqual(rep_py['summary']['matched_cases'], 1)
+
 
 class ExtractCliSafetyTests(DiffTestFixture):
     def test_extract_rejects_same_path_as_db(self):
@@ -629,8 +733,112 @@ class ExtractCliSafetyTests(DiffTestFixture):
         self.assertNotIn('Traceback', res_alias.stderr)
         self.assertEqual(self.golden.read_bytes(), before)
 
+    def test_write_failure_leaves_no_partial_file_or_temp_on_extract_and_replay(self):
+        Store(self.db)
+        ensure_check_schema(self.db)
+        ts = '2023-11-14T22:13:20.000000+00:00'
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold,
+                                      enabled, toml_order, last_started, last_actual_started_at,
+                                      last_outcome, fault_count, prev_command, updated_at)
+                   VALUES('c1', 60, 'x', 10, 's', '{}', 3, 1, 0, NULL, NULL, NULL, 0, '', ?)''',
+                (ts,),
+            )
+            conn.execute(
+                '''INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed,
+                                           unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(1, ?, ?, 'ok', 0, 0, 0, 1)''',
+                (ts, ts),
+            )
+            conn.execute(
+                '''INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code,
+                                          outcome, stdout_excerpt, stderr_excerpt, events_deferred,
+                                          clock_anomaly)
+                   VALUES(1, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)''',
+                (ts, ts),
+            )
+
+        real_dumps = difftest_mod.json.dumps
+        calls = {'count': 0}
+
+        def fail_on_second_record(*args, **kwargs):
+            calls['count'] += 1
+            if calls['count'] == 2:
+                raise OSError('No space left on device')
+            return real_dumps(*args, **kwargs)
+
+        err_extract = io.StringIO()
+        with mock.patch.object(difftest_mod.json, 'dumps', side_effect=fail_on_second_record):
+            with contextlib.redirect_stderr(err_extract):
+                rc_ext = difftest_mod.main([
+                    'extract', '--db', str(self.db), '--out', str(self.golden),
+                ])
+        self.assertEqual(rc_ext, 2)
+        self.assertIn('difftest:', err_extract.getvalue())
+        self.assertFalse(os.path.lexists(self.golden))
+        self.assertEqual(list(self.root.glob('.difftest-*')), [])
+
+        # 失敗後も同じ出力先へ正常に再試行できる。
+        self.extract()
+        self.assertTrue(self.golden.exists())
+
+        err_replay = io.StringIO()
+        with mock.patch.object(difftest_mod.os, 'fsync', side_effect=OSError('No space left on device')):
+            with contextlib.redirect_stderr(err_replay):
+                rc_rep = difftest_mod.main([
+                    'replay', '--golden', str(self.golden), '--out', str(self.report),
+                ])
+        self.assertEqual(rc_rep, 2)
+        self.assertIn('difftest:', err_replay.getvalue())
+        self.assertFalse(os.path.lexists(self.report))
+        self.assertEqual(list(self.root.glob('.difftest-*')), [])
+
+        res_ok, rep_ok = self.replay()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(rep_ok['summary']['matched_cases'], 1)
+
+
+def _is_pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat_path = Path(f'/proc/{pid}/stat')
+    try:
+        stat_text = stat_path.read_text(encoding='utf-8')
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    after_comm = stat_text.rsplit(')', 1)[-1].split()
+    if after_comm and after_comm[0] in ('Z', 'X'):
+        return False
+    return True
+
 
 class ExternalAdapterErrorTests(DiffTestFixture):
+    def test_is_pid_alive_treats_zombie_as_not_alive(self):
+        proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+        try:
+            deadline = time.monotonic() + 5.0
+            state = None
+            while time.monotonic() < deadline:
+                try:
+                    stat_text = Path(f'/proc/{proc.pid}/stat').read_text(encoding='utf-8')
+                    state = stat_text.rsplit(')', 1)[-1].split()[0]
+                    if state == 'Z':
+                        break
+                except (FileNotFoundError, IndexError):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state, 'Z')
+            self.assertFalse(_is_pid_alive(proc.pid))
+        finally:
+            proc.wait(timeout=5.0)
+
     def test_external_adapter_timeout_returns_cli_error(self):
         FidelityExtractionTests._make_single_run_ledger(self, '', 'ok_silent')
         adapter = self.root / 'slow_adapter.py'
@@ -649,33 +857,51 @@ class ExternalAdapterErrorTests(DiffTestFixture):
     def test_external_adapter_timeout_kills_sleeping_helper_process(self):
         FidelityExtractionTests._make_single_run_ledger(self, '', 'ok_silent')
         pid_file = self.root / 'helper.pid'
+        pid_tmp = self.root / 'helper.pid.tmp'
         adapter = self.root / 'spawning_adapter.py'
         adapter.write_text(
-            'import subprocess, sys, time\n'
+            'import os, subprocess, sys, time\n'
             'helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
-            f'open({str(pid_file)!r}, "w").write(str(helper.pid))\n'
+            f'with open({str(pid_tmp)!r}, "w", encoding="utf-8") as fh:\n'
+            '    fh.write(str(helper.pid))\n'
+            f'os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n'
             'time.sleep(30)\n',
             encoding='utf-8',
         )
-        result = self.difftest(
-            'replay', '--golden', str(self.golden),
-            '--adapter-cmd', shlex.join([sys.executable, str(adapter)]),
-            '--out', str(self.report),
-            env_extra={'DIFFTEST_ADAPTER_TIMEOUT': '0.4'},
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('difftest:', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
+
+        real_popen = difftest_mod.subprocess.Popen
+
+        def synced_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            # タイムアウト計測に入る前に、helper の起動と pid ファイル出力を上限付きで待つ。
+            start_deadline = time.monotonic() + 10.0
+            while time.monotonic() < start_deadline:
+                if pid_file.exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+            return proc
+
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {'DIFFTEST_ADAPTER_TIMEOUT': '0.2'}):
+            with mock.patch.object(difftest_mod.subprocess, 'Popen', side_effect=synced_popen):
+                with contextlib.redirect_stderr(stderr_buf):
+                    returncode = difftest_mod.main([
+                        'replay', '--golden', str(self.golden),
+                        '--adapter-cmd', shlex.join([sys.executable, str(adapter)]),
+                        '--out', str(self.report),
+                    ])
+        stderr_text = stderr_buf.getvalue()
+        self.assertEqual(returncode, 2)
+        self.assertIn('difftest:', stderr_text)
+        self.assertNotIn('Traceback', stderr_text)
         self.assertTrue(pid_file.exists(), 'helper process did not start before timeout')
         helper_pid = int(pid_file.read_text(encoding='utf-8').strip())
 
-        # プロセスグループ kill 後の回収完了を最大 2 秒待つ。
+        # プロセスグループ kill 後の終了完了を最大 2 秒待つ (zombie は終了として扱う)。
         deadline = time.monotonic() + 2.0
         alive = True
         while time.monotonic() < deadline:
-            try:
-                os.kill(helper_pid, 0)
-            except ProcessLookupError:
+            if not _is_pid_alive(helper_pid):
                 alive = False
                 break
             time.sleep(0.02)
@@ -1276,28 +1502,63 @@ class LedgerReconstructionAndOrderTests(DiffTestFixture):
         self.assertEqual(by_field.get('fault_task_created'), 'state_reconstruction_gap')
         self.assertEqual(by_field.get('tasks_created[fault:]'), 'state_reconstruction_gap')
 
-        # 成功 run でリセットされた後の fault 不一致は unclassified に戻る。
-        records.extend([
-            {'type': 'tick', 'tick_id': 2, 'started_at': t2, 'finished_at': t2, 'status': 'ok'},
-            {
-                'type': 'run', 'tick_id': 2, 'run_id': 2, 'check_name': 'c1',
-                'started_at': t2, 'finished_at': t2, 'exit_code': 0, 'outcome': 'ok_silent',
-                'events_deferred': 0, 'clock_anomaly': 0, 'stdout_excerpt': '', 'stderr_excerpt': '',
-                'events': [], 'tasks_created': [], 'tasks_final': [], 'fault_task_created': False,
-                'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
-            },
-            {'type': 'tick', 'tick_id': 3, 'started_at': t3, 'finished_at': t3, 'status': 'ok'},
-            {
-                'type': 'run', 'tick_id': 3, 'run_id': 3, 'check_name': 'c1',
-                'started_at': t3, 'finished_at': t3, 'exit_code': 1, 'outcome': 'failed_exit',
+        # open な fault タスクが残る間は成功 run の後でも前史フラグを解除しない。
+        t4 = '2023-11-14T22:13:00.000000+00:00'
+        t5 = '2023-11-14T22:14:00.000000+00:00'
+        t6 = '2023-11-14T22:15:00.000000+00:00'
+
+        def make_fail_run(tick_id, run_id, ts, *, fault_created=False):
+            return {
+                'type': 'run', 'tick_id': tick_id, 'run_id': run_id, 'check_name': 'c1',
+                'started_at': ts, 'finished_at': ts, 'exit_code': 1, 'outcome': 'failed_exit',
                 'events_deferred': 0, 'clock_anomaly': 0, 'stdout_excerpt': '', 'stderr_excerpt': 'boom',
-                'events': [], 'tasks_created': [], 'tasks_final': [], 'fault_task_created': True,
+                'events': [], 'tasks_created': [], 'tasks_final': [],
+                'fault_task_created': fault_created,
                 'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
-            },
+            }
+
+        ok_run = {
+            'type': 'run', 'tick_id': 2, 'run_id': 2, 'check_name': 'c1',
+            'started_at': t2, 'finished_at': t2, 'exit_code': 0, 'outcome': 'ok_silent',
+            'events_deferred': 0, 'clock_anomaly': 0, 'stdout_excerpt': '', 'stderr_excerpt': '',
+            'events': [], 'tasks_created': [], 'tasks_final': [], 'fault_task_created': False,
+            'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+        }
+        open_fault_records = list(records) + [
+            {'type': 'tick', 'tick_id': 2, 'started_at': t2, 'finished_at': t2, 'status': 'ok'},
+            ok_run,
+            {'type': 'tick', 'tick_id': 3, 'started_at': t3, 'finished_at': t3, 'status': 'ok'},
+            make_fail_run(3, 3, t3, fault_created=False),
+            {'type': 'tick', 'tick_id': 4, 'started_at': t4, 'finished_at': t4, 'status': 'ok'},
+            make_fail_run(4, 4, t4, fault_created=False),
+            {'type': 'tick', 'tick_id': 5, 'started_at': t5, 'finished_at': t5, 'status': 'ok'},
+            # 台帳側は fault_tid が open のままなので新規起票せず、scratch 側だけが閾値 3 到達で起票する。
+            make_fail_run(5, 5, t5, fault_created=False),
+        ]
+        open_golden = self.root / 'golden-open-fault.jsonl'
+        with open(open_golden, 'w', encoding='utf-8') as handle:
+            for record in open_fault_records:
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        res_open, rep_open = self.replay(open_golden, out=self.root / 'report-open-fault.json')
+        self.assertEqual(res_open.returncode, 1)
+        run5_mismatches = [m for m in rep_open['mismatches'] if m.get('run_id') == 5]
+        self.assertGreater(len(run5_mismatches), 0)
+        by_field5 = {m['field']: m['classification'] for m in run5_mismatches}
+        self.assertEqual(by_field5.get('fault_task_created'), 'state_reconstruction_gap')
+        self.assertEqual(by_field5.get('tasks_created[fault:]'), 'state_reconstruction_gap')
+
+        # 台帳側の fault タスクが完了 (done) して open 状態が一致した後の成功 run ならフラグが解除される。
+        closed_records = [json.loads(json.dumps(r)) for r in records]
+        closed_records[2]['tasks_final'] = [{'task_id': fault_tid, 'lane': 'done', 'updated_at': t2}]
+        closed_records.extend([
+            {'type': 'tick', 'tick_id': 2, 'started_at': t2, 'finished_at': t2, 'status': 'ok'},
+            ok_run,
+            {'type': 'tick', 'tick_id': 3, 'started_at': t3, 'finished_at': t3, 'status': 'ok'},
+            make_fail_run(3, 3, t3, fault_created=True),
         ])
         mutated = self.root / 'golden-after-reset.jsonl'
         with open(mutated, 'w', encoding='utf-8') as handle:
-            for record in records:
+            for record in closed_records:
                 handle.write(json.dumps(record, ensure_ascii=False) + '\n')
         res2, rep2 = self.replay(mutated, out=self.root / 'report-after-reset.json')
         self.assertEqual(res2.returncode, 1)
@@ -1305,6 +1566,237 @@ class LedgerReconstructionAndOrderTests(DiffTestFixture):
         self.assertEqual(len(run3_mismatches), 1)
         self.assertEqual(run3_mismatches[0]['field'], 'fault_task_created')
         self.assertEqual(run3_mismatches[0]['classification'], 'unclassified')
+
+    def test_positioned_initial_task_does_not_suppress_earlier_retained_run(self):
+        t_late = '2023-11-14T22:20:00.000000+00:00'
+        t_early = '2023-11-14T22:10:00.000000+00:00'
+        t_later = '2023-11-14T22:25:00.000000+00:00'
+        t1_id = '00000000000000000000000000000101'
+        t2_id = '00000000000000000000000000000102'
+        stdout = json.dumps({'key': 'k1', 'title': 'k1', 'body': 'b'})
+
+        def make_records(with_after_run_id):
+            init_task = {
+                'task_id': t2_id, 'kind': 'event', 'dedup_key': 'k1',
+                'check_name': 'c1', 'task_kind': 'monitor', 'skill': 's1',
+                'needs_wake': 0, 'lane': 'todo', 'created_at': t_early, 'updated_at': t_early,
+            }
+            if with_after_run_id:
+                init_task['after_run_id'] = 1
+            return [
+                {
+                    'type': 'header', 'schema': 1, 'source': {'db': 'fixture.sqlite3'},
+                    'checks': [{'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'interval': 60, 'enabled': 1}],
+                    'initial_tasks': [init_task],
+                },
+                {'type': 'tick', 'tick_id': 1, 'started_at': t_late, 'finished_at': t_late, 'status': 'ok'},
+                {
+                    'type': 'run', 'tick_id': 1, 'run_id': 1, 'check_name': 'c1',
+                    'started_at': t_late, 'finished_at': t_late, 'exit_code': 0,
+                    'outcome': 'fired', 'events_deferred': 0, 'clock_anomaly': 0,
+                    'stdout_excerpt': stdout, 'stderr_excerpt': '',
+                    'events': [{'dedup_key': 'k1', 'outcome': 'fired', 'task_id': t1_id, 'suppressed_by_task_id': None}],
+                    'tasks_created': [{
+                        'task_id': t1_id, 'kind': 'event', 'dedup_key': 'k1',
+                        'title': 'k1', 'request': 'b', 'lane': 'todo', 'task_kind': 'monitor',
+                        'done_when': 'skill:s1 の手順で対応し完了する',
+                        'skill': 's1', 'needs_wake': 1, 'created_at': t_late,
+                    }],
+                    'tasks_final': [{'task_id': t1_id, 'lane': 'done', 'updated_at': t_later}],
+                    'fault_task_created': False,
+                    'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+                },
+                {'type': 'tick', 'tick_id': 3, 'started_at': t_later, 'finished_at': t_later, 'status': 'ok'},
+                {
+                    'type': 'run', 'tick_id': 3, 'run_id': 3, 'check_name': 'c1',
+                    'started_at': t_later, 'finished_at': t_later, 'exit_code': 0,
+                    'outcome': 'suppressed', 'events_deferred': 0, 'clock_anomaly': 0,
+                    'stdout_excerpt': stdout, 'stderr_excerpt': '',
+                    'events': [{'dedup_key': 'k1', 'outcome': 'suppressed', 'task_id': None, 'suppressed_by_task_id': t2_id}],
+                    'tasks_created': [], 'tasks_final': [], 'fault_task_created': False,
+                    'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+                },
+            ]
+
+        # 位置なしだと R1 の発火が抑止されて不一致になる。
+        without_pos = self.root / 'golden-without-pos.jsonl'
+        with open(without_pos, 'w', encoding='utf-8') as handle:
+            for record in make_records(False):
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        res_bad, rep_bad = self.replay(without_pos, out=self.root / 'report-without-pos.json')
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertTrue(any(m.get('run_id') == 1 and m.get('field') == 'outcome' for m in rep_bad['mismatches']))
+
+        # after_run_id があると R1 は抑止されず一致し、後続の R3 では抑止に効く。
+        with open(self.golden, 'w', encoding='utf-8') as handle:
+            for record in make_records(True):
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        res_ok, rep_ok = self.replay(out=self.root / 'report-with-pos.json')
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr + json.dumps(rep_ok, ensure_ascii=False))
+        self.assertEqual(rep_ok['mismatches'], [])
+        self.assertEqual(rep_ok['summary']['matched_cases'], 2)
+
+    def test_extract_records_after_run_id_for_clock_rewound_pruned_task(self):
+        Store(self.db)
+        ensure_check_schema(self.db)
+        t_late = '2023-11-14T22:20:00.000000+00:00'
+        t_done = '2023-11-14T22:21:00.000000+00:00'
+        t_early = '2023-11-14T22:10:00.000000+00:00'
+        t_later = '2023-11-14T22:25:00.000000+00:00'
+        t1_id = '00000000000000000000000000000201'
+        t2_id = '00000000000000000000000000000202'
+        stdout = json.dumps({'key': 'k1', 'title': 'k1', 'body': 'b'})
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold,
+                                      enabled, toml_order, last_started, last_actual_started_at,
+                                      last_outcome, fault_count, prev_command, updated_at)
+                   VALUES('c1', 60, 'x', 10, 's1', '{}', 3, 1, 0, ?, ?, 'suppressed', 0, '', ?)''',
+                (t_later, t_later, t_later),
+            )
+            conn.execute(
+                '''INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed,
+                                           unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(1, ?, ?, 'ok', 0, 0, 0, 1)''',
+                (t_late, t_late),
+            )
+            conn.execute(
+                '''INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed,
+                                           unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(3, ?, ?, 'ok', 0, 0, 0, 1)''',
+                (t_later, t_later),
+            )
+            # R1 が t1_id を作り (done 済み)、その後に時計巻き戻しで prune された R2 が t2_id を作った状態。
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                     created_at, updated_at, machine, kind, done_when)
+                   VALUES(?, 'k1', 'b', '', '', '', '', 'done', NULL, ?, ?, '', 'monitor',
+                          'skill:s1 の手順で対応し完了する')''',
+                (t1_id, t_late, t_done),
+            )
+            conn.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
+                                           notified_at, last_wake_attempt_at, created_at)
+                   VALUES(?, 'c1', 'event', 'k1', 's1', 1, NULL, NULL, ?)''',
+                (t1_id, t_late),
+            )
+            conn.execute(
+                '''INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code,
+                                          outcome, stdout_excerpt, stderr_excerpt, events_deferred,
+                                          clock_anomaly)
+                   VALUES(1, 1, 'c1', ?, ?, 0, 'fired', ?, '', 0, 0)''',
+                (t_late, t_late, stdout),
+            )
+            conn.execute(
+                '''INSERT INTO check_run_events(run_id, dedup_key, outcome, task_id, suppressed_by_task_id)
+                   VALUES(1, 'k1', 'fired', ?, NULL)''',
+                (t1_id,),
+            )
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                     created_at, updated_at, machine, kind, done_when)
+                   VALUES(?, 'k1', 'b', '', '', '', '', 'todo', NULL, ?, ?, '', 'monitor',
+                          'skill:s1 の手順で対応し完了する')''',
+                (t2_id, t_early, t_early),
+            )
+            conn.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
+                                           notified_at, last_wake_attempt_at, created_at)
+                   VALUES(?, 'c1', 'event', 'k1', 's1', 1, NULL, NULL, ?)''',
+                (t2_id, t_early),
+            )
+            conn.execute(
+                '''INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code,
+                                          outcome, stdout_excerpt, stderr_excerpt, events_deferred,
+                                          clock_anomaly)
+                   VALUES(3, 3, 'c1', ?, ?, 0, 'suppressed', ?, '', 0, 0)''',
+                (t_later, t_later, stdout),
+            )
+            conn.execute(
+                '''INSERT INTO check_run_events(run_id, dedup_key, outcome, task_id, suppressed_by_task_id)
+                   VALUES(3, 'k1', 'suppressed', NULL, ?)''',
+                (t2_id,),
+            )
+
+        self.extract()
+        records = [
+            json.loads(line)
+            for line in self.golden.read_text(encoding='utf-8').splitlines()
+            if line.strip()
+        ]
+        init_tasks = records[0]['initial_tasks']
+        self.assertEqual(len(init_tasks), 1)
+        self.assertEqual(init_tasks[0]['task_id'], t2_id)
+        self.assertEqual(init_tasks[0].get('after_run_id'), 1)
+
+        res, rep = self.replay()
+        self.assertEqual(res.returncode, 0, res.stderr + json.dumps(rep, ensure_ascii=False))
+        self.assertEqual(rep['mismatches'], [])
+        self.assertEqual(rep['summary']['matched_cases'], 2)
+
+    def test_content_maybe_updated_classifies_run_title_mismatch_as_state_reconstruction_gap(self):
+        self.commit_config(
+            '''
+[[checks]]
+name = "c1"
+interval = 60
+command = "scripts/fire.sh"
+timeout = 10
+skill = "s1"
+'''.strip() + '\n',
+            {
+                'scripts/fire.sh': (
+                    '#!/bin/sh\n'
+                    'printf \'%s\\n\' \'{"key":"k1","title":"original title","body":"original body"}\'\n'
+                ),
+            },
+        )
+        res_tick = self.cli(
+            'check', 'tick', '--config', str(self.config), '--no-wake',
+            env_extra={'CUE_CHECK_NOW': '1700000000'},
+        )
+        self.assertEqual(res_tick.returncode, 0, res_tick.stderr)
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            row = conn.execute('SELECT id, created_at FROM tasks').fetchone()
+            self.assertIsNotNone(row)
+            conn.execute(
+                "UPDATE tasks SET title='edited title', updated_at='2023-11-14T22:15:00.000000+00:00' WHERE id=?",
+                (row[0],),
+            )
+
+        self.extract()
+        records = [
+            json.loads(line)
+            for line in self.golden.read_text(encoding='utf-8').splitlines()
+            if line.strip()
+        ]
+        run_rec = next(r for r in records if r.get('type') == 'run')
+        self.assertTrue(run_rec['tasks_created'][0]['content_maybe_updated'])
+
+        result, report = self.replay()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(report['mismatches']), 1)
+        mismatch = report['mismatches'][0]
+        self.assertEqual(mismatch['field'], 'tasks_created[event:k1].title')
+        self.assertEqual(mismatch['golden'], 'edited title')
+        self.assertEqual(mismatch['replay'], 'original title')
+        self.assertEqual(mismatch['classification'], 'state_reconstruction_gap')
+        self.assertEqual(report['summary']['mismatches_by_class'], {'state_reconstruction_gap': 1})
+
+        # 非内容フィールド (skill) の不一致は content_maybe_updated でも unclassified のままにする。
+        run_rec['tasks_created'][0]['skill'] = 'wrong-skill'
+        mutated = self.root / 'golden-skill-mismatch.jsonl'
+        with open(mutated, 'w', encoding='utf-8') as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        res2, rep2 = self.replay(mutated, out=self.root / 'report-skill-mismatch.json')
+        self.assertEqual(res2.returncode, 1)
+        by_field = {m['field']: m['classification'] for m in rep2['mismatches']}
+        self.assertEqual(by_field, {
+            'tasks_created[event:k1].title': 'state_reconstruction_gap',
+            'tasks_created[event:k1].skill': 'unclassified',
+        })
 
 
 if __name__ == '__main__':

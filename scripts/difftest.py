@@ -11,6 +11,7 @@ replay は一時ファイルのスクラッチ DB だけを書き換える。
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import OrderedDict
 from datetime import datetime, timezone
 import json
@@ -87,22 +88,37 @@ def _same_file(path_a, path_b):
     return os.path.realpath(exp_a) == os.path.realpath(exp_b)
 
 
-def _open_exclusive(path):
-    """mode 0600 かつ排他作成 (O_CREAT | O_EXCL) で書き込み用ファイルを開く。"""
-    expanded = os.path.expanduser(os.fspath(path))
-    fd = os.open(expanded, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _write_exclusive_atomic(path, write_fn):
+    """mode 0600 の一時ファイルへ書き込み、close 後に既存を上書きせず公開する。"""
+    target = Path(path).expanduser()
+    if os.path.lexists(target):
+        raise FileExistsError(f'出力先が既に存在します: {path}')
+    fd, tmp_path = tempfile.mkstemp(prefix='.difftest-', dir=os.fspath(target.parent))
     try:
-        return os.fdopen(fd, 'w', encoding='utf-8')
-    except BaseException:
-        os.close(fd)
-        raise
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            write_fn(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp_path, target)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
 
 
 def _write_jsonl(path, records):
-    with _open_exclusive(path) as handle:
+    def _write(handle):
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
             handle.write('\n')
+
+    _write_exclusive_atomic(path, _write)
 
 
 def _read_jsonl(path):
@@ -293,31 +309,85 @@ def _map_fault_tasks(connection, ticks, runs):
     return fault_by_run, approx_run_ids
 
 
+class _GoldenFaultTracker:
+    """ゴールデン記録上の fault タスク作成と完了遷移から、check ごとの open 状態を追う。"""
+
+    def __init__(self, initial_tasks):
+        self._faults = {}
+        self._deferred = []
+        for item in initial_tasks:
+            if item.get('kind') != 'fault' or (item.get('dedup_key') or '') != '':
+                continue
+            if item.get('after_run_id') is None:
+                self._add_fault(item.get('check_name'), item.get('lane'), item.get('updated_at'))
+            else:
+                self._deferred.append(item)
+
+    def _add_fault(self, check_name, final_lane, updated_at):
+        if not check_name:
+            return
+        self._faults.setdefault(check_name, []).append({
+            'lane': 'todo',
+            'final_lane': final_lane,
+            'updated_at': updated_at,
+        })
+
+    def promote(self, run_id):
+        if run_id is None or not self._deferred:
+            return
+        remaining = []
+        for item in self._deferred:
+            if item['after_run_id'] < run_id:
+                self._add_fault(item.get('check_name'), item.get('lane'), item.get('updated_at'))
+            else:
+                remaining.append(item)
+        self._deferred = remaining
+
+    def apply_targets(self, tick_started_at):
+        tick_ts = _parse_ts(tick_started_at)
+        if tick_ts is None:
+            return
+        for faults in self._faults.values():
+            for ft in faults:
+                if ft['lane'] != 'done' and ft.get('final_lane') == 'done':
+                    at_ts = _parse_ts(ft.get('updated_at'))
+                    if at_ts is not None and at_ts <= tick_ts:
+                        ft['lane'] = 'done'
+
+    def record_run(self, run):
+        check_name = run.get('check_name')
+        finals = {
+            final.get('task_id'): final
+            for final in (run.get('tasks_final') or [])
+            if final.get('task_id')
+        }
+        fault_tasks = [
+            item for item in (run.get('tasks_created') or [])
+            if item.get('kind') == 'fault'
+        ]
+        if fault_tasks:
+            for item in fault_tasks:
+                final = finals.get(item.get('task_id')) or {}
+                self._add_fault(check_name, final.get('lane'), final.get('updated_at'))
+        elif run.get('fault_task_created'):
+            self._add_fault(check_name, None, None)
+
+    def has_open_fault(self, check_name):
+        return any(ft['lane'] != 'done' for ft in self._faults.get(check_name, ()))
+
+
 def _has_fault_history_gap(check_name, threshold, actual_fault_count, check_runs,
                            initial_fault_tasks, fault_by_run, tasks, tick_by_id):
     """保持 run を fault_count=0 から畳み込んだ推移が実態と整合しない場合に True を返す。"""
     threshold = max(1, int(threshold or 1))
     actual_fault_count = int(actual_fault_count or 0)
     fc = 0
-    tracked_faults = [
-        {
-            'lane': 'todo',
-            'final_lane': item.get('lane'),
-            'updated_at': item.get('updated_at'),
-        }
-        for item in initial_fault_tasks
-    ]
+    tracker = _GoldenFaultTracker(initial_fault_tasks)
 
     for run in check_runs:
+        tracker.promote(run['id'])
         tick = tick_by_id.get(run.get('tick_id'))
-        tick_started_at = tick.get('started_at') if tick else run.get('started_at')
-        tick_ts = _parse_ts(tick_started_at)
-        if tick_ts is not None:
-            for ft in tracked_faults:
-                if ft['lane'] != 'done' and ft.get('final_lane') == 'done':
-                    at_ts = _parse_ts(ft.get('updated_at'))
-                    if at_ts is not None and at_ts <= tick_ts:
-                        ft['lane'] = 'done'
+        tracker.apply_targets(tick.get('started_at') if tick else run.get('started_at'))
 
         outcome = run.get('outcome')
         created_fault_ids = fault_by_run.get(run['id'], [])
@@ -332,8 +402,7 @@ def _has_fault_history_gap(check_name, threshold, actual_fault_count, check_runs
             fc = 0
             continue
 
-        has_open = any(ft['lane'] != 'done' for ft in tracked_faults)
-        if has_open:
+        if tracker.has_open_fault(check_name):
             if actual_created:
                 return True
             fc = 0
@@ -347,11 +416,7 @@ def _has_fault_history_gap(check_name, threshold, actual_fault_count, check_runs
             fc = 0
             for tid in created_fault_ids:
                 task = tasks.get(tid) or {}
-                tracked_faults.append({
-                    'lane': 'todo',
-                    'final_lane': task.get('lane'),
-                    'updated_at': task.get('updated_at'),
-                })
+                tracker._add_fault(check_name, task.get('lane'), task.get('updated_at'))
         else:
             fc = next_fc
 
@@ -395,7 +460,7 @@ def extract_golden(db_path, config_path=None):
 
         check_tasks_by_task = {}
         if _table_exists(connection, 'check_tasks'):
-            for row in connection.execute('SELECT * FROM check_tasks ORDER BY created_at, task_id'):
+            for row in connection.execute('SELECT rowid AS _rowid, * FROM check_tasks ORDER BY created_at, task_id'):
                 check_tasks_by_task.setdefault(row['task_id'], dict(row))
 
         events_by_run = {}
@@ -448,15 +513,67 @@ def extract_golden(db_path, config_path=None):
 
         # 保持された run または保持 tick の滞留通知が作成したタスクを収集する。
         retained_created_ids = set()
+        retained_run_ids = {run['id'] for run in runs}
+        min_retained_run_id = min(retained_run_ids) if retained_run_ids else None
+        first_suppressed_run = {}
+        runs_by_tick_raw = {}
         for run in runs:
+            runs_by_tick_raw.setdefault(run.get('tick_id'), []).append(run)
             for row in events_by_run.get(run['id'], []):
                 if row.get('outcome') == 'fired' and row.get('task_id'):
                     retained_created_ids.add(row['task_id'])
+                elif row.get('outcome') == 'suppressed' and row.get('suppressed_by_task_id'):
+                    sup_id = row['suppressed_by_task_id']
+                    if sup_id not in first_suppressed_run or run['id'] < first_suppressed_run[sup_id]:
+                        first_suppressed_run[sup_id] = run['id']
             for task_id in fault_by_run.get(run['id'], []):
                 retained_created_ids.add(task_id)
         for notices in stagnation_by_tick.values():
             if notices:
                 retained_created_ids.add(notices[0][1]['id'])
+
+        # check_runs は prune 済みでも check_run_events や check_tasks.rowid から
+        # 保持 run より後ろで作られた初期タスクの先行基準位置 (after_run_id) を引ける場合がある。
+        orphan_event_run_id = {}
+        for run_id, ev_rows in events_by_run.items():
+            if run_id in retained_run_ids:
+                continue
+            for row in ev_rows:
+                if row.get('outcome') == 'fired' and row.get('task_id'):
+                    orphan_event_run_id[row['task_id']] = run_id
+
+        task_rowid_to_run_id = []
+        max_seen_run_id = None
+        for tick in ticks:
+            for run in runs_by_tick_raw.get(tick.get('id'), []):
+                run_id = run['id']
+                if max_seen_run_id is None or run_id > max_seen_run_id:
+                    max_seen_run_id = run_id
+                created_tids = [
+                    row['task_id'] for row in events_by_run.get(run_id, [])
+                    if row.get('outcome') == 'fired' and row.get('task_id')
+                ] + list(fault_by_run.get(run_id, []))
+                for tid in created_tids:
+                    ct = check_tasks_by_task.get(tid)
+                    if ct is not None and ct.get('_rowid') is not None:
+                        task_rowid_to_run_id.append((ct['_rowid'], run_id))
+            for check_task, _task in stagnation_by_tick.get(tick.get('id'), []):
+                if max_seen_run_id is not None and check_task.get('_rowid') is not None:
+                    task_rowid_to_run_id.append((check_task['_rowid'], max_seen_run_id))
+        for run in runs:
+            if run.get('tick_id') in tick_by_id:
+                continue
+            run_id = run['id']
+            created_tids = [
+                row['task_id'] for row in events_by_run.get(run_id, [])
+                if row.get('outcome') == 'fired' and row.get('task_id')
+            ] + list(fault_by_run.get(run_id, []))
+            for tid in created_tids:
+                ct = check_tasks_by_task.get(tid)
+                if ct is not None and ct.get('_rowid') is not None:
+                    task_rowid_to_run_id.append((ct['_rowid'], run_id))
+        task_rowid_to_run_id.sort()
+        anchor_rowids = [pair[0] for pair in task_rowid_to_run_id]
 
         first_tick_start = ticks[0]['started_at'] if ticks else None
         initial_tasks = []
@@ -472,7 +589,23 @@ def extract_golden(db_path, config_path=None):
                 kind = 'manual'
                 dedup_key = None
                 check_name = None
-            initial_tasks.append({
+
+            after_run_id = None
+            if task_id in orphan_event_run_id and min_retained_run_id is not None:
+                ev_run_id = orphan_event_run_id[task_id]
+                if ev_run_id > min_retained_run_id:
+                    after_run_id = ev_run_id - 1
+            elif check_task is not None and check_task.get('_rowid') is not None and anchor_rowids:
+                idx = bisect_left(anchor_rowids, check_task['_rowid'])
+                if idx > 0:
+                    candidate = task_rowid_to_run_id[idx - 1][1]
+                    limit_id = first_suppressed_run.get(task_id)
+                    if limit_id is not None and candidate >= limit_id:
+                        earlier = [rid for _rw, rid in task_rowid_to_run_id[:idx] if rid < limit_id]
+                        candidate = max(earlier) if earlier else None
+                    after_run_id = candidate
+
+            entry = {
                 'task_id': task_id,
                 'kind': kind,
                 'dedup_key': dedup_key,
@@ -484,7 +617,10 @@ def extract_golden(db_path, config_path=None):
                 'task_kind': task.get('kind'),
                 'skill': (check_task or {}).get('skill', ''),
                 'needs_wake': int((check_task or {}).get('needs_wake', 0) or 0),
-            })
+            }
+            if after_run_id is not None:
+                entry['after_run_id'] = after_run_id
+            initial_tasks.append(entry)
 
         runs_by_check = {}
         for run in runs:
@@ -680,7 +816,12 @@ class ScratchLedger:
         self.targets = []
         self._applied = set()
         self.golden_to_scratch = {}
-        self._insert_initial_tasks(header.get('initial_tasks', []))
+        initial_tasks = header.get('initial_tasks', [])
+        immediate = [item for item in initial_tasks if item.get('after_run_id') is None]
+        self.deferred_initial_tasks = [
+            item for item in initial_tasks if item.get('after_run_id') is not None
+        ]
+        self._insert_initial_tasks(immediate)
 
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=5.0)
@@ -747,6 +888,24 @@ class ScratchLedger:
                 )
                 self.golden_to_scratch[task_id] = task_id
                 self.add_target(task_id, item.get('lane'), item.get('updated_at'))
+
+    def promote_initial_tasks(self, run_id, tick_started_at=None):
+        """作成位置 (after_run_id) を過ぎる直前に遅延初期タスクを投入する。"""
+        if run_id is None or not self.deferred_initial_tasks:
+            return
+        due = []
+        remaining = []
+        for item in self.deferred_initial_tasks:
+            if item['after_run_id'] < run_id:
+                due.append(item)
+            else:
+                remaining.append(item)
+        if not due:
+            return
+        self.deferred_initial_tasks = remaining
+        self._insert_initial_tasks(due)
+        if tick_started_at:
+            self.apply_targets(tick_started_at)
 
     def add_target(self, task_id, lane, updated_at):
         if lane in ('done', 'doing') and updated_at and task_id:
@@ -825,6 +984,18 @@ class ScratchLedger:
                 )
         return created_ids
 
+    @staticmethod
+    def _has_open_fault_conn(connection, check_name):
+        return connection.execute(
+            '''SELECT 1 FROM check_tasks ct JOIN tasks t ON t.id = ct.task_id
+               WHERE ct.check_name=? AND ct.kind='fault' AND t.lane != 'done' LIMIT 1''',
+            (check_name,),
+        ).fetchone() is not None
+
+    def has_open_fault(self, check_name):
+        with self.connect() as connection:
+            return self._has_open_fault_conn(connection, check_name)
+
     def update_check_after_run(self, check_name, *, outcome, fault_task_created,
                                started_at, actual_started_at, finished_at):
         # aborted の run は check_runs だけを残し、checks の実行状態・fault_count を進めない。
@@ -835,16 +1006,12 @@ class ScratchLedger:
                 'SELECT fault_count FROM checks WHERE name=?', (check_name,)
             ).fetchone()
             current = row['fault_count'] if row else 0
-            open_fault = connection.execute(
-                '''SELECT ct.task_id FROM check_tasks ct JOIN tasks t ON t.id = ct.task_id
-                   WHERE ct.check_name=? AND ct.kind='fault' AND t.lane != 'done' LIMIT 1''',
-                (check_name,),
-            ).fetchone()
+            open_fault = self._has_open_fault_conn(connection, check_name)
             if outcome in SUCCESS_OUTCOMES:
                 new_fault_count = 0
             elif fault_task_created:
                 new_fault_count = 0
-            elif open_fault is not None:
+            elif open_fault:
                 new_fault_count = 0
             else:
                 new_fault_count = int(current or 0) + 1
@@ -1020,6 +1187,7 @@ def _replay_with_external(scratch, header, tick, run, adapter_cmd):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding='utf-8',
         start_new_session=True,
     )
     try:
@@ -1147,14 +1315,15 @@ def _pair_tasks(golden_tasks, replay_tasks):
     return pairs
 
 
-def _classify(run, field, golden_task=None, *, fault_gap=False):
+def _classify(run, field, golden_task=None, *, fault_gap=False, field_name=None):
     fidelity = (run or {}).get('fidelity') or {}
     if fidelity.get('state_approx'):
         return 'state_reconstruction_gap'
     if fault_gap:
         return 'state_reconstruction_gap'
+    target_field = field_name if field_name is not None else field
     if golden_task is not None and golden_task.get('content_maybe_updated'):
-        if field in CONTENT_UPDATE_FIELDS:
+        if target_field in CONTENT_UPDATE_FIELDS:
             return 'state_reconstruction_gap'
     return 'unclassified'
 
@@ -1166,7 +1335,8 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
     fault_mismatch = bool(run.get('fault_task_created')) != bool(decision.get('fault_task_created'))
     fault_gap = bool(fault_state_unknown and fault_mismatch)
 
-    def add(field, golden_value, replay_value, *, classification=None, golden_task=None, is_fault_gap=False):
+    def add(field, golden_value, replay_value, *, classification=None, golden_task=None,
+            is_fault_gap=False, field_name=None):
         mismatches.append({
             'kind': 'run',
             'tick_id': tick_id,
@@ -1177,7 +1347,7 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
             'golden': golden_value,
             'replay': replay_value,
             'classification': classification or _classify(
-                run, field, golden_task, fault_gap=is_fault_gap,
+                run, field, golden_task, fault_gap=is_fault_gap, field_name=field_name,
             ),
         })
 
@@ -1222,7 +1392,7 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
                       'done_when', 'skill', 'needs_wake'):
             if golden_item.get(field) != replay_task.get(field):
                 add(label + '.' + field, golden_item.get(field), replay_task.get(field),
-                    golden_task=golden_task)
+                    golden_task=golden_task, field_name=field)
 
     # tasks_final は比較対象ではないが、完了近似の材料として次 tick に効く。
     for final in run.get('tasks_final') or []:
@@ -1439,8 +1609,22 @@ def _bump(mapping, key, amount=1):
     mapping[key] = mapping.get(key, 0) + amount
 
 
+def _apply_tick_targets(scratch, golden_faults, tick_started_at):
+    scratch.apply_targets(tick_started_at)
+    if golden_faults is not None:
+        golden_faults.apply_targets(tick_started_at)
+
+
+def _prepare_run_step(scratch, golden_faults, run, tick_started_at):
+    run_id = run.get('run_id')
+    scratch.promote_initial_tasks(run_id, tick_started_at)
+    if golden_faults is not None:
+        golden_faults.promote(run_id)
+        golden_faults.apply_targets(tick_started_at)
+
+
 def _replay_run_case(scratch, header, tick, run, golden_info, report,
-                     *, adapter_cmd=None, fault_state_unknown=None):
+                     *, adapter_cmd=None, fault_state_unknown=None, golden_faults=None):
     fidelity = run.get('fidelity') or {}
     excluded_reasons = []
     if fidelity.get('stdout_maybe_truncated'):
@@ -1464,8 +1648,18 @@ def _replay_run_case(scratch, header, tick, run, golden_info, report,
         })
         # 判断は再計算せず、記録された効果だけを適用する (§2.1)。
         _apply_excluded_effects(scratch, run, tick.get('started_at'))
+        if golden_faults is not None:
+            golden_faults.record_run(run)
         if fault_state_unknown is not None and check_name in fault_state_unknown:
-            if run.get('outcome') in SUCCESS_OUTCOMES or bool(run.get('fault_task_created')):
+            fault_count_known = (
+                run.get('outcome') in SUCCESS_OUTCOMES
+                or bool(run.get('fault_task_created'))
+            )
+            open_matches = (
+                golden_faults is None
+                or golden_faults.has_open_fault(check_name) == scratch.has_open_fault(check_name)
+            )
+            if fault_count_known and open_matches:
                 fault_state_unknown[check_name] = False
         return
 
@@ -1510,6 +1704,9 @@ def _replay_run_case(scratch, header, tick, run, golden_info, report,
     else:
         decision = _replay_with_python(scratch, header, tick, run)
 
+    if golden_faults is not None:
+        golden_faults.record_run(run)
+
     unknown = bool(fault_state_unknown and fault_state_unknown.get(check_name))
     report['summary']['compared_cases'] += 1
     _compare_run(scratch, run, decision, golden_info, report, fault_state_unknown=unknown)
@@ -1525,7 +1722,11 @@ def _replay_run_case(scratch, header, tick, run, golden_info, report,
             bool(run.get('fault_task_created'))
             and bool(decision.get('fault_task_created'))
         )
-        if both_success or both_fault:
+        open_matches = (
+            golden_faults is None
+            or golden_faults.has_open_fault(check_name) == scratch.has_open_fault(check_name)
+        )
+        if (both_success or both_fault) and open_matches:
             fault_state_unknown[check_name] = False
 
 
@@ -1553,6 +1754,7 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
         item['name']: bool(item.get('fault_history_maybe_truncated'))
         for item in header.get('checks', [])
     }
+    golden_faults = _GoldenFaultTracker(header.get('initial_tasks', []))
 
     report = _new_report()
 
@@ -1567,11 +1769,13 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
         seen_tick_ids = set()
         for tick in ticks:
             seen_tick_ids.add(tick.get('tick_id'))
-            scratch.apply_targets(tick.get('started_at'))
+            _apply_tick_targets(scratch, golden_faults, tick.get('started_at'))
             for run in runs_by_tick.get(tick.get('tick_id'), []):
+                _prepare_run_step(scratch, golden_faults, run, tick.get('started_at'))
                 _replay_run_case(
                     scratch, header, tick, run, golden_info, report,
                     adapter_cmd=adapter_cmd, fault_state_unknown=fault_state_unknown,
+                    golden_faults=golden_faults,
                 )
 
             # 滞留の比較は header に設定がある場合だけ (外部アダプタ使用時は対象外)。
@@ -1604,16 +1808,18 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
         for tick_id, tick_runs in runs_by_tick.items():
             if tick_id in seen_tick_ids:
                 continue
+            pseudo_tick = {
+                'tick_id': tick_id,
+                'started_at': tick_runs[0].get('started_at'),
+                'finished_at': tick_runs[-1].get('finished_at'),
+            }
+            _apply_tick_targets(scratch, golden_faults, pseudo_tick.get('started_at'))
             for run in tick_runs:
-                # tick が無い場合は run 自身の開始時刻を tick 開始とみなす。
-                pseudo_tick = {
-                    'tick_id': tick_id,
-                    'started_at': run.get('started_at'),
-                    'finished_at': run.get('finished_at'),
-                }
+                _prepare_run_step(scratch, golden_faults, run, pseudo_tick.get('started_at'))
                 _replay_run_case(
                     scratch, header, pseudo_tick, run, golden_info, report,
                     adapter_cmd=adapter_cmd, fault_state_unknown=fault_state_unknown,
+                    golden_faults=golden_faults,
                 )
 
         # 不一致ケース数と曖昧ケース数を数える。
@@ -1669,8 +1875,7 @@ def _cmd_replay(args):
     report = replay_golden(golden_path, adapter_cmd=args.adapter_cmd)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if out_path is not None:
-        with _open_exclusive(out_path) as handle:
-            handle.write(text + '\n')
+        _write_exclusive_atomic(out_path, lambda handle: handle.write(text + '\n'))
     else:
         print(text)
     return 1 if report['summary']['mismatched_cases'] else 0
