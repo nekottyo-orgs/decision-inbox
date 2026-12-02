@@ -1993,6 +1993,12 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         os.symlink(missing_target, broken_link)
         with self.assertRaises(FileExistsError):
             difftest_mod.replay_golden(self.golden, scratch_dir=broken_dir)
+        self.assertTrue(os.path.islink(broken_link))
+        self.assertFalse(missing_target.exists())
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(broken_link, header)
+        self.assertTrue(os.path.islink(broken_link))
         self.assertFalse(missing_target.exists())
 
     def test_scratch_dir_allows_fresh_empty_directory(self):
@@ -2004,6 +2010,101 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         scratch_db = fresh_dir / 'scratch.sqlite3'
         self.assertTrue(scratch_db.exists())
         self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_creates_missing_nested_directory(self):
+        self._write_header_only_golden()
+        nested_dir = self.root / 'missing' / 'nested' / 'scratch'
+        self.assertFalse((self.root / 'missing').exists())
+        old_umask = os.umask(0o022)
+        try:
+            report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o700)
+        scratch_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_ledger_creates_0600_regardless_of_umask(self):
+        scratch_dir = self.root / 'scratch-umask'
+        scratch_dir.mkdir(mode=0o700)
+        scratch_db = scratch_dir / 'scratch.sqlite3'
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [],
+            'initial_tasks': [],
+        }
+        old_umask = os.umask(0o277)
+        try:
+            difftest_mod.ScratchLedger(scratch_db, header)
+        finally:
+            os.umask(old_umask)
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+    def test_scratch_ledger_cleans_up_after_schema_creation_failure(self):
+        scratch_dir = self.root / 'scratch-fail'
+        scratch_dir.mkdir()
+        scratch_db = scratch_dir / 'scratch.sqlite3'
+        bad_header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [{'name': 'c1', 'interval': 'not-a-number'}],
+            'initial_tasks': [],
+        }
+        with self.assertRaises(ValueError):
+            difftest_mod.ScratchLedger(scratch_db, bad_header)
+        self.assertFalse(os.path.lexists(scratch_db))
+        self.assertFalse(os.path.lexists(f'{scratch_db}-wal'))
+        self.assertFalse(os.path.lexists(f'{scratch_db}-shm'))
+
+    def test_scratch_ledger_cleanup_removes_wal_shm_and_skips_replaced_file(self):
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [{'name': 'c1', 'interval': 60}],
+            'initial_tasks': [],
+        }
+
+        # 同一ファイル (st_dev, st_ino 一致) のときは本体と -wal / -shm を削除する。
+        same_dir = self.root / 'scratch-same-inode'
+        same_dir.mkdir()
+        same_db = same_dir / 'scratch.sqlite3'
+
+        def fail_with_wal_shm(_self):
+            Path(f'{same_db}-wal').write_bytes(b'wal')
+            Path(f'{same_db}-shm').write_bytes(b'shm')
+            raise RuntimeError('init failed after open')
+
+        with mock.patch.object(difftest_mod.ScratchLedger, '_insert_checks', fail_with_wal_shm):
+            with self.assertRaises(RuntimeError):
+                difftest_mod.ScratchLedger(same_db, header)
+        self.assertFalse(os.path.lexists(same_db))
+        self.assertFalse(os.path.lexists(f'{same_db}-wal'))
+        self.assertFalse(os.path.lexists(f'{same_db}-shm'))
+
+        # 他者がファイルを差し替えた (st_ino 等が変わった) 場合は本体も -wal / -shm も削除しない。
+        replaced_dir = self.root / 'scratch-replaced'
+        replaced_dir.mkdir()
+        replaced_db = replaced_dir / 'scratch.sqlite3'
+        replacement_tmp = replaced_dir / 'replacement.tmp'
+
+        def replace_and_fail(_self):
+            replacement_tmp.write_bytes(b'other-owner')
+            os.replace(replacement_tmp, replaced_db)
+            Path(f'{replaced_db}-wal').write_bytes(b'other-wal')
+            Path(f'{replaced_db}-shm').write_bytes(b'other-shm')
+            raise RuntimeError('init failed after replacement')
+
+        with mock.patch.object(difftest_mod.ScratchLedger, '_insert_checks', replace_and_fail):
+            with self.assertRaises(RuntimeError):
+                difftest_mod.ScratchLedger(replaced_db, header)
+        self.assertTrue(replaced_db.exists())
+        self.assertEqual(replaced_db.read_bytes(), b'other-owner')
+        self.assertTrue(Path(f'{replaced_db}-wal').exists())
+        self.assertTrue(Path(f'{replaced_db}-shm').exists())
 
 
 if __name__ == '__main__':

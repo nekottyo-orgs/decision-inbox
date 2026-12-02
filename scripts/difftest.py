@@ -809,17 +809,40 @@ def extract_golden(db_path, config_path=None):
 # ---------------------------------------------------------------------------
 
 
+def _cleanup_scratch_files(target, expected_id):
+    if expected_id is None:
+        return
+    try:
+        current = os.lstat(target)
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) != expected_id:
+        return
+    for candidate in (f'{target}-wal', f'{target}-shm', target):
+        try:
+            os.unlink(candidate)
+        except OSError:
+            pass
+
+
 class ScratchLedger:
     def __init__(self, path, header):
         target = Path(path).expanduser()
         if os.path.lexists(target):
             raise FileExistsError(f'スクラッチ DB が既に存在します: {path}')
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
         if hasattr(os, 'O_NOFOLLOW'):
             flags |= os.O_NOFOLLOW
         fd = os.open(target, flags, 0o600)
-        os.close(fd)
+        created_id = None
         try:
+            try:
+                created_stat = os.fstat(fd)
+                created_id = (created_stat.st_dev, created_stat.st_ino)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
             self.path = str(target)
             app.ensure_check_schema(self.path)
             self.header = header
@@ -835,10 +858,7 @@ class ScratchLedger:
             ]
             self._insert_initial_tasks(immediate)
         except BaseException:
-            try:
-                os.unlink(target)
-            except OSError:
-                pass
+            _cleanup_scratch_files(target, created_id)
             raise
 
     def connect(self):
