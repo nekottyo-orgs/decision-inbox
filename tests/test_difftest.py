@@ -2026,6 +2026,32 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertTrue(scratch_db.exists())
         self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
 
+        # 制限的な umask (0o277) の下でも新規作成する scratch_dir は 0700、DB は 0600 になる。
+        restricted_dir = self.root / 'missing-restricted-umask'
+        self.assertFalse(restricted_dir.exists())
+        old_umask = os.umask(0o277)
+        try:
+            report_restricted = difftest_mod.replay_golden(self.golden, scratch_dir=restricted_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report_restricted['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(restricted_dir.stat().st_mode), 0o700)
+        restricted_db = restricted_dir / 'scratch.sqlite3'
+        self.assertTrue(restricted_db.exists())
+        self.assertEqual(stat.S_IMODE(restricted_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_preserves_existing_directory_mode(self):
+        self._write_header_only_golden()
+        existing_dir = self.root / 'scratch-existing-mode'
+        existing_dir.mkdir()
+        os.chmod(existing_dir, 0o750)
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=existing_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(existing_dir.stat().st_mode), 0o750)
+        scratch_db = existing_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
     def test_scratch_ledger_creates_0600_regardless_of_umask(self):
         scratch_dir = self.root / 'scratch-umask'
         scratch_dir.mkdir(mode=0o700)

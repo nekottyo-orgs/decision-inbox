@@ -830,7 +830,10 @@ class ScratchLedger:
         target = Path(path).expanduser()
         if os.path.lexists(target):
             raise FileExistsError(f'スクラッチ DB が既に存在します: {path}')
+        parent_existed = target.parent.exists()
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not parent_existed:
+            os.chmod(target.parent, 0o700)
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
         if hasattr(os, 'O_NOFOLLOW'):
             flags |= os.O_NOFOLLOW
