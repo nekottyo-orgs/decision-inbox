@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.0.9](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.8...v0.0.9) - 2026-12-02
+
+- docs: tick 意味論コアの棚卸しと境界を文書化する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/84
+- docs: 差分テスト基盤 (ゴールデン再生) の仕様 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/86
+- tick 意味論の Lean 仕様 (C5〜C9) を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/87
+- feat: 差分テスト基盤 (ゴールデン再生) を実装する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/88
+- fix(difftest): CodeRabbit round 5 指摘を取り込む (PR #88 follow-up) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/89
+
 ## [v0.0.8](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.7...v0.0.8) - 2026-12-01
 
 - feat: check tick にタスク滞留検出を内蔵する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/79
