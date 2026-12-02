@@ -811,20 +811,35 @@ def extract_golden(db_path, config_path=None):
 
 class ScratchLedger:
     def __init__(self, path, header):
-        self.path = str(path)
-        app.ensure_check_schema(self.path)
-        self.header = header
-        self.checks = {item['name']: item for item in header.get('checks', [])}
-        self._insert_checks()
-        self.targets = []
-        self._applied = set()
-        self.golden_to_scratch = {}
-        initial_tasks = header.get('initial_tasks', [])
-        immediate = [item for item in initial_tasks if item.get('after_run_id') is None]
-        self.deferred_initial_tasks = [
-            item for item in initial_tasks if item.get('after_run_id') is not None
-        ]
-        self._insert_initial_tasks(immediate)
+        target = Path(path).expanduser()
+        if os.path.lexists(target):
+            raise FileExistsError(f'スクラッチ DB が既に存在します: {path}')
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        if hasattr(os, 'O_NOFOLLOW'):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(target, flags, 0o600)
+        os.close(fd)
+        try:
+            self.path = str(target)
+            app.ensure_check_schema(self.path)
+            self.header = header
+            self.checks = {item['name']: item for item in header.get('checks', [])}
+            self._insert_checks()
+            self.targets = []
+            self._applied = set()
+            self.golden_to_scratch = {}
+            initial_tasks = header.get('initial_tasks', [])
+            immediate = [item for item in initial_tasks if item.get('after_run_id') is None]
+            self.deferred_initial_tasks = [
+                item for item in initial_tasks if item.get('after_run_id') is not None
+            ]
+            self._insert_initial_tasks(immediate)
+        except BaseException:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+            raise
 
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=5.0)
@@ -1581,6 +1596,7 @@ def _new_report():
         },
         'mismatches': [],
         'excluded': [],
+        'warnings': [],
     }
 
 
@@ -1766,7 +1782,7 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
         temp_context = tempfile.TemporaryDirectory(prefix='difftest-')
         scratch_dir = temp_context.name
     try:
-        scratch_path = Path(scratch_dir) / 'scratch.sqlite3'
+        scratch_path = Path(scratch_dir).expanduser() / 'scratch.sqlite3'
         scratch = ScratchLedger(scratch_path, header)
 
         seen_tick_ids = set()
@@ -1843,6 +1859,11 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                 continue
             _bump(report['summary']['mismatches_by_class'], item.get('classification') or 'unclassified')
 
+        if report['summary']['compared_cases'] == 0:
+            report['warnings'].append(
+                'no_compared_cases: 比較されたケースが 0 件のため、replay 成功はゴールデンの完全性・網羅性を保証しません'
+            )
+
         return report
     finally:
         if temp_context is not None:
@@ -1876,6 +1897,8 @@ def _cmd_replay(args):
         if os.path.lexists(out_path):
             raise FileExistsError(f'出力先が既に存在します: {args.out}')
     report = replay_golden(golden_path, adapter_cmd=args.adapter_cmd)
+    for warning in report.get('warnings', []):
+        print(f'difftest: warning: {warning}', file=sys.stderr)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if out_path is not None:
         _write_exclusive_atomic(out_path, lambda handle: handle.write(text + '\n'))

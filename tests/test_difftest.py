@@ -1874,5 +1874,137 @@ skill = "s1"
         })
 
 
+class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
+    def _write_header_only_golden(self, path=None):
+        target = path or self.golden
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'source': {'db': 'fixture.sqlite3'},
+            'checks': [{
+                'name': 'c1', 'skill': 's1', 'fault_threshold': 3,
+                'interval': 60, 'enabled': 1,
+            }],
+            'initial_tasks': [],
+        }
+        target.write_text(json.dumps(header, ensure_ascii=False) + '\n', encoding='utf-8')
+
+    def test_zero_compared_cases_header_only_golden_emits_warning(self):
+        self._write_header_only_golden()
+        result, report = self.replay()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report['summary']['total_cases'], 0)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertIn('no_compared_cases', report['warnings'][0])
+        self.assertIn('difftest: warning:', result.stderr)
+        self.assertIn('no_compared_cases', result.stderr)
+
+    def test_all_excluded_cases_emits_warning_and_nonempty_compared_has_no_warning(self):
+        FidelityExtractionTests._make_single_run_ledger(self, 'x' * 4000, 'ok_silent')
+        result_excl, report_excl = self.replay()
+        self.assertEqual(result_excl.returncode, 0, result_excl.stderr)
+        self.assertEqual(report_excl['summary']['total_cases'], 1)
+        self.assertEqual(report_excl['summary']['compared_cases'], 0)
+        self.assertEqual(len(report_excl['warnings']), 1)
+        self.assertIn('no_compared_cases', report_excl['warnings'][0])
+        self.assertIn('difftest: warning:', result_excl.stderr)
+
+        db_ok = self.root / 'ok.sqlite3'
+        golden_ok = self.root / 'ok.jsonl'
+        report_ok_path = self.root / 'ok-report.json'
+        Store(db_ok)
+        ensure_check_schema(db_ok)
+        ts = '2023-11-14T22:13:20.000000+00:00'
+        with contextlib.closing(sqlite3.connect(db_ok)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold,
+                                      enabled, toml_order, last_started, last_actual_started_at,
+                                      last_outcome, fault_count, prev_command, updated_at)
+                   VALUES('c1', 60, 'x', 10, 's', '{}', 3, 1, 0, NULL, NULL, NULL, 0, '', ?)''',
+                (ts,),
+            )
+            conn.execute(
+                '''INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed,
+                                           unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(1, ?, ?, 'ok', 0, 0, 0, 1)''',
+                (ts, ts),
+            )
+            conn.execute(
+                '''INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code,
+                                          outcome, stdout_excerpt, stderr_excerpt, events_deferred,
+                                          clock_anomaly)
+                   VALUES(1, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)''',
+                (ts, ts),
+            )
+        ext = self.difftest('extract', '--db', str(db_ok), '--out', str(golden_ok))
+        self.assertEqual(ext.returncode, 0, ext.stderr)
+        res_ok, rep_ok = self.replay(golden_ok, out=report_ok_path)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(rep_ok['summary']['compared_cases'], 1)
+        self.assertEqual(rep_ok['warnings'], [])
+        self.assertNotIn('difftest: warning:', res_ok.stderr)
+
+    def test_scratch_dir_rejects_existing_db_file(self):
+        self._write_header_only_golden()
+        scratch_dir = self.root / 'scratch-existing'
+        scratch_dir.mkdir()
+        existing_db = scratch_dir / 'scratch.sqlite3'
+        Store(existing_db)
+        ensure_check_schema(existing_db)
+        before = existing_db.read_bytes()
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=scratch_dir)
+        self.assertEqual(existing_db.read_bytes(), before)
+
+        header = json.loads(self.golden.read_text(encoding='utf-8').splitlines()[0])
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(existing_db, header)
+        self.assertEqual(existing_db.read_bytes(), before)
+
+    def test_scratch_dir_rejects_symlink_and_broken_symlink(self):
+        self._write_header_only_golden()
+        target_db = self.root / 'real-target.sqlite3'
+        Store(target_db)
+        ensure_check_schema(target_db)
+        before = target_db.read_bytes()
+
+        scratch_dir = self.root / 'scratch-symlink'
+        scratch_dir.mkdir()
+        symlink_db = scratch_dir / 'scratch.sqlite3'
+        os.symlink(target_db, symlink_db)
+
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=scratch_dir)
+        self.assertTrue(os.path.islink(symlink_db))
+        self.assertEqual(target_db.read_bytes(), before)
+
+        header = json.loads(self.golden.read_text(encoding='utf-8').splitlines()[0])
+        with self.assertRaises(FileExistsError):
+            difftest_mod.ScratchLedger(symlink_db, header)
+        self.assertEqual(target_db.read_bytes(), before)
+
+        # dangling symlink も拒否する。
+        broken_dir = self.root / 'scratch-broken'
+        broken_dir.mkdir()
+        broken_link = broken_dir / 'scratch.sqlite3'
+        missing_target = self.root / 'does-not-exist.sqlite3'
+        os.symlink(missing_target, broken_link)
+        with self.assertRaises(FileExistsError):
+            difftest_mod.replay_golden(self.golden, scratch_dir=broken_dir)
+        self.assertFalse(missing_target.exists())
+
+    def test_scratch_dir_allows_fresh_empty_directory(self):
+        self._write_header_only_golden()
+        fresh_dir = self.root / 'scratch-fresh'
+        fresh_dir.mkdir()
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=fresh_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        scratch_db = fresh_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+
 if __name__ == '__main__':
     unittest.main()
