@@ -115,7 +115,7 @@ stagnation:
 
 比較項目は run ごとに: `outcome`、`events` (dedup_key ごとの fired / suppressed と抑止先)、`events_deferred`、`tasks_created` (正規化内容)、`fault_task_created`。tick ごとに: 滞留の起票有無と、起票されたタスクの正規化内容 (条件付き)。滞留通知の内容比較にも §1.3 の `content_maybe_updated` の規則を適用する (フラグが立つ通知については内容の不一致を `state_reconstruction_gap` に分類する)。
 
-header の `checks` で `fault_history_maybe_truncated` が立っている check については、`fault_count` の状態が既知になり (保持 run の両側成功でリセットされるか、両側一致する fault タスク作成が起きる)、かつ fault タスクの open 状態 (`kind='fault'` かつ `lane != 'done'` の有無) が両側で一致するまでの `fault_task_created` (および対応する `tasks_created[fault:]`) の不一致を `state_reconstruction_gap` に分類する。
+header の `checks` で `fault_history_maybe_truncated` が立っている check については、`fault_count` の状態が既知になり (保持 run の両側成功でリセットされるか、両側一致する fault タスク作成が起きる)、かつ fault タスクの open 状態 (`kind='fault'` かつ `lane != 'done'` の有無) が両側で一致するまでの `fault_task_created` (および対応する `tasks_created[fault:]`) の不一致を `state_reconstruction_gap` に分類する。既知の限界として、前史フラグの解除判定は fault の open 状態が両側で同じ boolean (あり / なし) かどうかまでを見ており、open な fault タスク同士のタスク同一性 (どの run が起票し、いつ完了するか) の対応付けまでは行わない。そのため、ゴールデン側だけに存在する fault と再生側だけに存在する fault が同時に open になっている状態で成功 run 等を通過すると、open 状態の boolean が一致してフラグが解除され、その後片方の fault だけが先に完了した後の失敗 run で生じる fault 作成差分が `unclassified` になり得る。
 
 レポートは JSON で出力し、次を含む。
 
