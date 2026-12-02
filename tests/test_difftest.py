@@ -2052,6 +2052,21 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertTrue(scratch_db.exists())
         self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
 
+    def test_scratch_dir_symlink_does_not_change_target_mode(self):
+        self._write_header_only_golden()
+        real_dir = self.root / 'scratch-real-dir'
+        real_dir.mkdir()
+        os.chmod(real_dir, 0o750)
+        symlink_dir = self.root / 'scratch-dir-symlink'
+        os.symlink(real_dir, symlink_dir)
+        report = difftest_mod.replay_golden(self.golden, scratch_dir=symlink_dir)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertTrue(os.path.islink(symlink_dir))
+        self.assertEqual(stat.S_IMODE(real_dir.stat().st_mode), 0o750)
+        scratch_db = real_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
     def test_scratch_ledger_creates_0600_regardless_of_umask(self):
         scratch_dir = self.root / 'scratch-umask'
         scratch_dir.mkdir(mode=0o700)
