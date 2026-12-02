@@ -2052,6 +2052,67 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertTrue(scratch_db.exists())
         self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
 
+        # 多段の欠けた子を作成しても既存の最上位祖先の mode は変わらない。
+        top_dir = self.root / 'scratch-existing-top-mode'
+        top_dir.mkdir()
+        os.chmod(top_dir, 0o750)
+        nested_dir = top_dir / 'missing' / 'nested' / 'scratch'
+        nested_report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        self.assertEqual(nested_report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(top_dir.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o700)
+        nested_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(nested_db.exists())
+        self.assertEqual(stat.S_IMODE(nested_db.stat().st_mode), 0o600)
+
+    def test_scratch_dir_creates_missing_nested_directory_under_restricted_umask(self):
+        self._write_header_only_golden()
+        top_dir = self.root / 'existing-top-restricted'
+        top_dir.mkdir()
+        os.chmod(top_dir, 0o750)
+        nested_dir = top_dir / 'missing' / 'nested' / 'scratch'
+        self.assertFalse((top_dir / 'missing').exists())
+
+        old_umask = os.umask(0o277)
+        try:
+            report = difftest_mod.replay_golden(self.golden, scratch_dir=nested_dir)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(report['summary']['compared_cases'], 0)
+        self.assertEqual(stat.S_IMODE(top_dir.stat().st_mode), 0o750)
+        for created_dir in (
+            top_dir / 'missing',
+            top_dir / 'missing' / 'nested',
+            nested_dir,
+        ):
+            self.assertEqual(stat.S_IMODE(created_dir.stat().st_mode), 0o700)
+        scratch_db = nested_dir / 'scratch.sqlite3'
+        self.assertTrue(scratch_db.exists())
+        self.assertEqual(stat.S_IMODE(scratch_db.stat().st_mode), 0o600)
+
+        # owner read も削る umask (0o777) 下でも O_PATH 経路で各段 0700 を確定して降りられる。
+        if hasattr(os, 'O_PATH') and os.path.isdir('/proc/self/fd'):
+            top_opath = self.root / 'existing-top-opath'
+            top_opath.mkdir()
+            os.chmod(top_opath, 0o750)
+            nested_opath = top_opath / 'missing' / 'nested' / 'scratch'
+            old_umask = os.umask(0o777)
+            try:
+                report_opath = difftest_mod.replay_golden(self.golden, scratch_dir=nested_opath)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(report_opath['summary']['compared_cases'], 0)
+            self.assertEqual(stat.S_IMODE(top_opath.stat().st_mode), 0o750)
+            for created_dir in (
+                top_opath / 'missing',
+                top_opath / 'missing' / 'nested',
+                nested_opath,
+            ):
+                self.assertEqual(stat.S_IMODE(created_dir.stat().st_mode), 0o700)
+            opath_db = nested_opath / 'scratch.sqlite3'
+            self.assertTrue(opath_db.exists())
+            self.assertEqual(stat.S_IMODE(opath_db.stat().st_mode), 0o600)
+
     def test_scratch_dir_symlink_does_not_change_target_mode(self):
         self._write_header_only_golden()
         real_dir = self.root / 'scratch-real-dir'

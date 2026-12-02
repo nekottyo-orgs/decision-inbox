@@ -14,6 +14,7 @@ import argparse
 from bisect import bisect_left
 from collections import OrderedDict
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -825,27 +826,52 @@ def _cleanup_scratch_files(target, expected_id):
             pass
 
 
+def _chmod_created_dir_0700(path):
+    """新規作成したディレクトリの mode を fd 経由で 0700 に確定する。"""
+    base_flags = getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    opened_with_path = False
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | base_flags)
+    except PermissionError:
+        o_path = getattr(os, 'O_PATH', None)
+        if o_path is None:
+            raise
+        dir_fd = os.open(path, o_path | base_flags)
+        opened_with_path = True
+    try:
+        if not opened_with_path:
+            os.fchmod(dir_fd, 0o700)
+            return
+        try:
+            os.fchmod(dir_fd, 0o700)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            os.chmod(f'/proc/self/fd/{dir_fd}', 0o700)
+    finally:
+        os.close(dir_fd)
+
+
+def _ensure_private_dir(path):
+    """欠けた祖先ディレクトリを 1 段ずつ作成し、新規作成した段だけを 0700 にする。"""
+    for ancestor in [*reversed(path.parents), path]:
+        if ancestor == ancestor.parent:
+            continue
+        try:
+            os.mkdir(ancestor, 0o700)
+            created = True
+        except FileExistsError:
+            created = False
+        if created:
+            _chmod_created_dir_0700(ancestor)
+
+
 class ScratchLedger:
     def __init__(self, path, header):
         target = Path(path).expanduser()
         if os.path.lexists(target):
             raise FileExistsError(f'スクラッチ DB が既に存在します: {path}')
-        try:
-            target.parent.mkdir(parents=True, mode=0o700, exist_ok=False)
-            created_parent = True
-        except FileExistsError:
-            created_parent = False
-        if created_parent:
-            dir_flags = (
-                os.O_RDONLY
-                | getattr(os, 'O_DIRECTORY', 0)
-                | getattr(os, 'O_NOFOLLOW', 0)
-            )
-            dir_fd = os.open(target.parent, dir_flags)
-            try:
-                os.fchmod(dir_fd, 0o700)
-            finally:
-                os.close(dir_fd)
+        _ensure_private_dir(target.parent)
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
         if hasattr(os, 'O_NOFOLLOW'):
             flags |= os.O_NOFOLLOW
