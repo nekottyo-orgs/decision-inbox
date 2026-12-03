@@ -269,7 +269,9 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - JSON オブジェクト内のキー重複は後勝ちで Python と一致する。
   `1e400` のような f64 範囲外の未知数値も受理する。
 - 一方、`parse_check_jsonl` で未知フィールドに
-  `{"$serde_json::private::Number":"notnum"}` のように `serde_json`
-  (`arbitrary_precision`) の内部表現キーを含む行は、Rust では特殊キー解釈により
-  `invalid_json` として拒否される (Python は通常の未知オブジェクトとして受理する、
-  fail-closed 側の既知差分)。
+  `{"$serde_json::private::Number":"notnum"}` や
+  `{"$serde_json::private::Number":true}` のように `serde_json`
+  (`arbitrary_precision`) の内部表現キーを持つオブジェクトが現れた行は、値の型
+  (文字列・真偽値・数値など、有効な数値文字列以外) を問わず特殊キー解釈により
+  Rust では `invalid_json` として拒否される (Python は通常の未知オブジェクトとして
+  受理する、fail-closed 側の既知差分)。

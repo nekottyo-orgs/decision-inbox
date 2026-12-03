@@ -490,4 +490,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn c3_rejects_serde_json_private_number_key_in_unknown_field() {
+        // Known fail-closed difference with serde_json's arbitrary_precision:
+        // objects using the internal `$serde_json::private::Number` key in
+        // unknown fields trigger special-key deserialisation and are rejected as
+        // InvalidJson when the value is not a valid number string (e.g., bool
+        // or non-numeric string).
+        for bad in [
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":{\"$serde_json::private::Number\":true}}\n".as_slice(),
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":{\"$serde_json::private::Number\":\"notnum\"}}\n".as_slice(),
+        ] {
+            assert_eq!(
+                parse_check_jsonl(bad),
+                Err(ParseError::InvalidJson { line: 1 })
+            );
+        }
+    }
 }
