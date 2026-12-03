@@ -9,8 +9,8 @@ pub mod events;
 pub mod timestamp;
 
 pub use due::{
-    check_due_info, check_grace_seconds, select_due_checks, CheckRow, DueCheck, DueInfo,
-    CHECK_FAILURE_OUTCOMES, CHECK_SUCCESS_OUTCOMES,
+    check_due_info, check_grace_seconds, select_due_checks, CheckRow, DueCheck, DueError,
+    DueInfo, CHECK_FAILURE_OUTCOMES, CHECK_SUCCESS_OUTCOMES,
 };
 pub use events::{
     parse_check_jsonl, CheckEvent, ParseError, CHECK_KEY_MAX_CHARS, CHECK_STDOUT_LIMIT,

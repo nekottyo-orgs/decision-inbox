@@ -6,6 +6,11 @@
 
 use std::fmt;
 
+/// UTC microseconds for `0001-01-01T00:00:00Z` (`datetime.min` in UTC).
+const MIN_UTC_MICROS: i64 = -62_135_596_800_000_000;
+/// UTC microseconds for `9999-12-31T23:59:59.999999Z` (`datetime.max` in UTC).
+const MAX_UTC_MICROS: i64 = 253_402_300_799_999_999;
+
 /// Raised when a stored timestamp cannot be parsed. In Python this would be
 /// an exception escaping `_parse_iso_ts`; here it is an explicit error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +90,7 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
         // Optional timezone offset.
         if index < bytes.len() {
             match bytes[index] {
-                b'Z' | b'z' => {
+                b'Z' => {
                     index += 1;
                 }
                 sign @ (b'+' | b'-') => {
@@ -173,6 +178,9 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
     // equality stable for timestamps just before the Unix epoch.
     let total_micros =
         (days * 86_400 + seconds_of_day) * 1_000_000 + i64::from(time_micros) - offset_micros;
+    if !(MIN_UTC_MICROS..=MAX_UTC_MICROS).contains(&total_micros) {
+        return Err(err());
+    }
     Ok(total_micros as f64 / 1_000_000.0)
 }
 
@@ -316,5 +324,77 @@ mod tests {
         assert!(parse_iso_ts("2023-02-29T00:00:00+00:00").is_err());
         assert!(parse_iso_ts("2023-11-14T24:00:00+00:00").is_err());
         assert!(parse_iso_ts("2023-11-14T22:13:20+99:00").is_err());
+    }
+
+    #[test]
+    fn rejects_lowercase_z_but_accepts_lowercase_t_and_space() {
+        // CPython 3.12.3 fromisoformat accepts only uppercase 'Z', while both
+        // 't' and ' ' are valid date-time separators.
+        assert!(parse_iso_ts("2023-11-14T22:13:20z").is_err());
+        assert!(parse_iso_ts("2023-11-14t22:13:20z").is_err());
+        assert_eq!(parse_iso_ts("2023-11-14t22:13:20Z"), Ok(1_700_000_000.0));
+        assert_eq!(parse_iso_ts("2023-11-14 22:13:20Z"), Ok(1_700_000_000.0));
+    }
+
+    #[test]
+    fn enforces_utc_min_and_max_boundaries_after_offset_conversion() {
+        // Minimum UTC instant: 0001-01-01T00:00:00Z
+        assert_eq!(
+            parse_iso_ts("0001-01-01T00:00:00Z"),
+            Ok(-62_135_596_800.0)
+        );
+        assert_eq!(
+            parse_iso_ts("0001-01-01T01:00:00+01:00"),
+            Ok(-62_135_596_800.0)
+        );
+        assert!(parse_iso_ts("0001-01-01T00:00:00+01:00").is_err());
+        assert!(parse_iso_ts("0001-01-01T00:00:00+00:00:01").is_err());
+
+        // Maximum UTC instant: 9999-12-31T23:59:59.999999Z
+        assert_eq!(
+            parse_iso_ts("9999-12-31T23:59:59.999999Z"),
+            Ok(253_402_300_800.0)
+        );
+        assert_eq!(
+            parse_iso_ts("9999-12-31T22:59:59.999999-01:00"),
+            Ok(253_402_300_800.0)
+        );
+        assert!(parse_iso_ts("9999-12-31T23:59:59-01:00").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:00:00-01:00").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:59:59.999999-00:00:01").is_err());
+        // Zero HMS offset ignores its fraction per gh-152079, so this stays in range.
+        assert_eq!(
+            parse_iso_ts("9999-12-31T23:59:59.999999-00:00:00.000001"),
+            Ok(253_402_300_800.0)
+        );
+    }
+
+    #[test]
+    fn enforces_leap_year_rules() {
+        assert_eq!(parse_iso_ts("2020-02-29"), Ok(1_582_934_400.0));
+        assert_eq!(parse_iso_ts("2000-02-29"), Ok(951_782_400.0));
+        assert!(parse_iso_ts("1900-02-29").is_err());
+        assert!(parse_iso_ts("2100-02-29").is_err());
+    }
+
+    #[test]
+    fn parses_date_only_no_seconds_comma_fraction_truncation_and_naive_utc() {
+        // Date only
+        assert_eq!(parse_iso_ts("2023-11-14"), Ok(1_699_920_000.0));
+        // Without seconds
+        assert_eq!(parse_iso_ts("2023-11-14T22:13"), Ok(1_699_999_980.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13Z"), Ok(1_699_999_980.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13+09:00"), Ok(1_699_967_580.0));
+        // Comma decimal separator
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:00,500000+00:00"), Ok(0.5));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30,5+00:00:30,5"), Ok(0.0));
+        // 7+ digit fractions are truncated (not rounded) to microseconds
+        assert_eq!(
+            parse_iso_ts("1970-01-01T00:00:00.0000019+00:00"),
+            Ok(0.000001)
+        );
+        // Naive timestamps are treated as UTC
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:00"), Ok(0.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13:20"), Ok(1_700_000_000.0));
     }
 }

@@ -92,7 +92,16 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 成功時は `"ok": true`、要求自体が不正または未対応なら `"ok": false` と
 `error.code` / `error.message` を返す。要求の解釈に失敗した場合と未対応 op は
-終了コード 1、stdin が JSON でない場合は終了コード 2。
+終了コード 1、stdin が JSON でない場合や読込上限を超えた場合は終了コード 2。
+
+stdin 読込上限は `MAX_STDIN_BYTES = 1 MiB` (1,048,576 バイト)。`parse_events`
+の正当な最大入力は 64 KiB stdout の base64 (~88 KiB)、`due_info` は ~1 KiB であり、
+多数の check を含む `select_due` 入力に十分な余裕を残しつつ無制限なメモリ確保を
+防ぐ。`parse_events` は `stdout_b64` を `CHECK_STDOUT_LIMIT + 1` (65,537)
+バイトで上限付きデコードし、超過時は全量デコードせず `stdout_too_large` を返す。
+`due_info` / `select_due` の数値フィールドは有限な JSON 数値リテラルのみを受理し、
+`1e400` 等の非有限数や `$serde_json::private::Number` 形式のオブジェクトは
+`invalid_request` として拒否する。
 
 ### `parse_events`
 
@@ -259,3 +268,8 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   ため行全体が不正になる (`invalid_json`)。
 - JSON オブジェクト内のキー重複は後勝ちで Python と一致する。
   `1e400` のような f64 範囲外の未知数値も受理する。
+- 一方、`parse_check_jsonl` で未知フィールドに
+  `{"$serde_json::private::Number":"notnum"}` のように `serde_json`
+  (`arbitrary_precision`) の内部表現キーを含む行は、Rust では特殊キー解釈により
+  `invalid_json` として拒否される (Python は通常の未知オブジェクトとして受理する、
+  fail-closed 側の既知差分)。

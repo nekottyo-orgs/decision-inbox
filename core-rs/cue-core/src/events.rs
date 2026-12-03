@@ -451,5 +451,43 @@ mod tests {
                 limit: CHECK_STDOUT_LIMIT,
             })
         );
+
+        // Exactly CHECK_STDOUT_LIMIT (65536 bytes) must be accepted.
+        let prefix = b"{\"title\":\"t\",\"body\":\"";
+        let suffix = b"\"}\n";
+        let body_len = CHECK_STDOUT_LIMIT - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(CHECK_STDOUT_LIMIT);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + body_len, b'b');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), CHECK_STDOUT_LIMIT);
+        let events = parse_check_jsonl(&exact).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body.len(), body_len);
+    }
+
+    #[test]
+    fn c3_body_allows_empty_and_nul() {
+        let empty_body = b"{\"title\":\"t\",\"body\":\"\"}\n";
+        let events = parse_check_jsonl(empty_body).unwrap();
+        assert_eq!(events[0].body, "");
+
+        let nul_body = b"{\"title\":\"t\",\"body\":\"a\\u0000b\"}\n";
+        let events = parse_check_jsonl(nul_body).unwrap();
+        assert_eq!(events[0].body, "a\0b");
+    }
+
+    #[test]
+    fn c3_rejects_nan_and_infinity_constants() {
+        for bad in [
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":NaN}\n".as_slice(),
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":Infinity}\n".as_slice(),
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":-Infinity}\n".as_slice(),
+        ] {
+            assert_eq!(
+                parse_check_jsonl(bad),
+                Err(ParseError::InvalidJson { line: 1 })
+            );
+        }
     }
 }
