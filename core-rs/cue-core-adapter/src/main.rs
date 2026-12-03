@@ -397,6 +397,29 @@ mod tests {
     }
 
     #[test]
+    fn adapter_due_info_preserves_float_roundtrip_precision_for_clock_anomaly() {
+        // Without serde_json's `float_roundtrip` feature, 1700000000.0000039
+        // rounds to 1700000000.000004 (matching the parsed history timestamp)
+        // instead of the nearest IEEE-754 f64 below it, hiding the clock anomaly.
+        let info = run_str(
+            r#"{
+                "op": "due_info",
+                "tick_started_ts": 1700000000.0000039,
+                "row": {
+                    "interval": 60,
+                    "last_started": "2023-11-14T22:13:20.000004Z",
+                    "last_actual_started_at": "2023-11-14T22:13:20.000004Z",
+                    "last_outcome": "ok_silent"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(info["is_due"], true);
+        assert_eq!(info["priority_group"], 1);
+        assert_eq!(info["clock_anomaly"], true);
+    }
+
+    #[test]
     fn adapter_rejects_unsupported_ops() {
         let error = run_str(r#"{"op":"commit"}"#).unwrap_err();
         assert_eq!(error.code, "unsupported_op");

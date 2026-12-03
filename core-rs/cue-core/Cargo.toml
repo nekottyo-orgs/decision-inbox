@@ -6,4 +6,4 @@ license.workspace = true
 description = "Pure judgement core for decision-inbox check tick semantics (C2/C3)"
 
 [dependencies]
-serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision", "float_roundtrip"] }
