@@ -2065,10 +2065,6 @@ def _otel_warn(message):
         print(f'warning: {message}', file=sys.stderr)
 
 
-def _redact_url_userinfo(url):
-    return re.sub(r'^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]+@', r'\1***@', url)
-
-
 def _format_otel_export_error(error):
     if isinstance(error, urllib.error.HTTPError):
         return f'failed to export OTel metrics: HTTP {error.code}: {error.reason!r}'
@@ -2086,19 +2082,21 @@ def _otel_config_from_env():
             f'unsupported OTEL_EXPORTER_OTLP_PROTOCOL={protocol!r}; only http/json is supported, disabling OTel',
         )
         return None
-    metrics_url = endpoint.rstrip('/') + '/v1/metrics'
     try:
-        parsed = urlsplit(metrics_url)
+        parsed = urlsplit(endpoint)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             raise ValueError('invalid scheme or host')
         if parsed.username is not None or parsed.password is not None:
             raise ValueError('userinfo is not allowed')
+        if parsed.query or parsed.fragment or '?' in endpoint or '#' in endpoint:
+            raise ValueError('query and fragment are not allowed')
         parsed.port
     except ValueError:
-        _otel_warn(
-            f'invalid OTEL_EXPORTER_OTLP_ENDPOINT={_redact_url_userinfo(endpoint)!r}; disabling OTel',
-        )
+        # endpoint の値は warning に出さない。scheme 欠落のような malformed な値では
+        # userinfo のマスクが効かず秘密が平文で残るため、値そのものを不掲載にする
+        _otel_warn('invalid OTEL_EXPORTER_OTLP_ENDPOINT; disabling OTel')
         return None
+    metrics_url = endpoint.rstrip('/') + '/v1/metrics'
     service_name = os.environ.get('OTEL_SERVICE_NAME') or 'cue'
     return {'url': metrics_url, 'service_name': service_name}
 
@@ -2177,17 +2175,40 @@ def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
         raise
 
 
+_OTEL_EXPORT_LOCK = threading.Lock()
+_OTEL_EXPORT_IN_FLIGHT = False
+_OTEL_EXPORT_SKIPPED = 0
+
+
 def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC, deadline=OTEL_EXPORT_DEADLINE_SEC):
+    global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_SKIPPED
+    with _OTEL_EXPORT_LOCK:
+        if _OTEL_EXPORT_IN_FLIGHT:
+            # 前の export がまだ終わっていない間は新しい export を開始せず skip として数える。
+            # deadline 超過後も daemon thread が残りうるため、live な export thread は最大 1 に制限される
+            _OTEL_EXPORT_SKIPPED += 1
+            return None
+        _OTEL_EXPORT_IN_FLIGHT = True
+
     result = {}
 
     def _run():
+        global _OTEL_EXPORT_IN_FLIGHT
         try:
             result['partial_warning'] = _post_otlp_json(metrics_url, body_bytes, timeout=timeout)
         except Exception as exc:
             result['error'] = exc
+        finally:
+            with _OTEL_EXPORT_LOCK:
+                _OTEL_EXPORT_IN_FLIGHT = False
 
     thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        with _OTEL_EXPORT_LOCK:
+            _OTEL_EXPORT_IN_FLIGHT = False
+        raise
     thread.join(timeout=deadline)
     if thread.is_alive():
         raise TimeoutError(f'OTel export exceeded {deadline}s deadline')

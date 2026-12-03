@@ -804,6 +804,8 @@ class OTelMetricsTests(unittest.TestCase):
             ('t-userinfo-passonly', 'http://:s3cr3t@collector', ('s3cr3t',)),
             ('t-userinfo-useronly', 'http://alice@collector', ('alice',)),
             ('t-userinfo-port', server_with_userinfo, ('alice', 's3cr3t')),
+            # scheme 欠落の malformed な値でも秘密が warning に出ないこと
+            ('t-userinfo-noscheme', '//alice:s3cr3t@collector', ('alice', 's3cr3t')),
         )
         for task_id, endpoint, secrets in cases:
             err_buf = io.StringIO()
@@ -815,7 +817,8 @@ class OTelMetricsTests(unittest.TestCase):
             open_mock.assert_not_called()
             warn_text = err_buf.getvalue()
             self.assertIn('warning:', warn_text)
-            self.assertIn('***@', warn_text)
+            # warning には endpoint の値そのものを含めない
+            self.assertNotIn(endpoint, warn_text)
             for secret in secrets:
                 self.assertNotIn(secret, warn_text)
         self.assertEqual(server.requests, [])
@@ -900,6 +903,76 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertLess(elapsed, OTEL_EXPORT_DEADLINE_SEC + 1.0)
         self.assertIn('warning:', err_buf.getvalue())
 
+    def test_endpoint_with_query_or_fragment_is_rejected_without_sending(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+
+        cases = (
+            ('t-query', server.endpoint + '?token=abc'),
+            ('t-fragment', server.endpoint + '#frag'),
+            ('t-query-path', server.endpoint + '/otel?x=1'),
+            ('t-bare-query', server.endpoint + '?'),
+            ('t-bare-fragment', server.endpoint + '#'),
+        )
+        for task_id, endpoint in cases:
+            err_buf = io.StringIO()
+            with mock.patch('urllib.request.OpenerDirector.open') as open_mock, \
+                    mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}), \
+                    contextlib.redirect_stderr(err_buf):
+                task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': task_id, 'title': 'QF'})
+            self.assertEqual(task['id'], task_id)
+            open_mock.assert_not_called()
+            warn_text = err_buf.getvalue()
+            self.assertIn('warning:', warn_text)
+            self.assertNotIn(endpoint, warn_text)
+        self.assertEqual(server.requests, [])
+
+    def test_export_in_flight_guard_skips_while_previous_export_is_running(self):
+        import app as app_module
+
+        # 前のテストが残した export thread があれば終わるまで待つ (状態を clean にしてから始める)
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocking_post(url, body, *, timeout):
+            started.set()
+            release.wait(timeout=10.0)
+            return None
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(app_module, '_post_otlp_json', side_effect=blocking_post) as post_mock:
+            # 1 回目: deadline を超えても worker thread は受け口側でブロックされ続ける
+            with self.assertRaises(TimeoutError):
+                app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=0.3)
+            self.assertTrue(started.is_set())
+            self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+            # 2 回目: 前の export が live な間は開始せず skip として数える
+            skipped_before = app_module._OTEL_EXPORT_SKIPPED
+            t0 = time.monotonic()
+            second = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(second)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(app_module._OTEL_EXPORT_SKIPPED, skipped_before + 1)
+            self.assertEqual(post_mock.call_count, 1)
+
+            # worker が実際に終わればガードは解放され、次の export は通常どおり走る
+            release.set()
+            wait_until = time.monotonic() + 5.0
+            while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+                time.sleep(0.01)
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            third = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
+            self.assertIsNone(third)
+            self.assertEqual(post_mock.call_count, 2)
+
     def test_warning_suppresses_stderr_oserror_and_escapes_sensitive_and_server_strings(self):
         class _BrokenStderr:
             def write(self, _text):
@@ -940,7 +1013,7 @@ class OTelMetricsTests(unittest.TestCase):
             t_ascii = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-ascii-stderr', 'title': 'ASCII stderr'})
         self.assertEqual(t_ascii['id'], 't-ascii-stderr')
 
-        # Invalid endpoint masks userinfo and escapes via !r
+        # Invalid endpoint warning omits the endpoint value entirely (no secret, single line)
         err_ep = io.StringIO()
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://alice:secret-token@127.0.0.1:bad\nline'}), \
                 contextlib.redirect_stderr(err_ep):
