@@ -2197,7 +2197,7 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
     if skipped:
         # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す
         if skipped == 1 or skipped % 100 == 0:
-            _otel_warn(f'OTel export skipped: previous export still in flight (total skipped: {skipped})')
+            _otel_warn(f'OTel export skipped: previous export still in flight (skipped in current episode: {skipped})')
         return None
 
     result = {}
