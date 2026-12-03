@@ -66,7 +66,7 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 | `body` 必須、文字列 (サロゲート拒否) | `valid_body` | `c3_missing_or_wrong_typed_fields_are_invalid` / `c3_surrogate_escape_is_rejected` |
 | `key` 任意。`^[A-Za-z0-9._/-]{1,200}$`。省略時は空文字列 | `valid_key` | `c3_key_length_200_ok_201_invalid_and_charset` |
 | 同一 stdout 内の dedup_key 重複は run 全体が不正 (key 省略行の複数も重複) | `HashSet` | `c3_two_omitted_keys_are_a_duplicate` / `c3_duplicate_key_is_invalid_even_with_different_content` |
-| 未知フィールドは無視 | `Value` のオブジェクト参照 | `c3_accepts_well_formed_lines_and_ignores_unknown_fields` |
+| 未知フィールドは無視 | `Value` のオブジェクト参照 | `c3_accepts_well_formed_lines_and_ignores_unknown_fields` / `c3_ignored_out_of_range_number_is_accepted` |
 | 1 行でも不正ならイベントを一切返さない (fail-closed) | 全行検証後に `Ok` | `c3_fail_closed_after_a_valid_line` |
 
 補足:
@@ -137,7 +137,7 @@ stdout が不正 (この場合も `ok` は true、`valid` が false):
 ```json
 {
   "op": "due_info",
-  "tick_started_ts": 1700000000.0,
+  "tick_started_ts": 1700000270.0,
   "row": {
     "interval": 300,
     "last_started": "2023-11-14T22:13:20.000000+00:00",
@@ -235,7 +235,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 ```sh
 printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9Cg=="}' \
-  | cargo run -q -p cue-core-adapter
+  | cargo run -q --manifest-path core-rs/Cargo.toml -p cue-core-adapter
 ```
 
 ## 検証範囲と前提
@@ -243,7 +243,13 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - C2 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
   Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
 - ISO-8601 パーサは `datetime.isoformat()` が生成する形式
-  (`YYYY-MM-DD`、`T`/空白区切り、任意の秒・小数秒、`Z`/`±HH:MM`) を対象とする。
-  週日付・序数日付など Python の拡張形式は対象外。
+  (`YYYY-MM-DD`、`T`/空白区切り、任意の秒・小数秒、`Z`/`±HH[:MM[:SS[.ffffff]]]`)
+  を対象とする。週日付・序数日付など Python の拡張形式は対象外。
 - 保存値が不正な時刻文字列だった場合は Python と同じく判断不能として `Err` を返す。
   NULL とは区別する。
+- 未知フィールドの扱いだけは `serde_json` の制約で Python より厳しい:
+  無視されるフィールド内の lone surrogate や 128 段を超えるネストは
+  パース時に拒否され、stdout 全体が不正になる。`title` / `body` / `key` の
+  検証結果や、受理された行のイベント内容には影響しない (fail-closed 側)。
+- JSON オブジェクト内のキー重複は後勝ちで Python と一致する。
+  `1e400` のような f64 範囲外の未知数値も受理する。

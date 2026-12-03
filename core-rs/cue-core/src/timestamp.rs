@@ -26,9 +26,9 @@ impl std::error::Error for TimestampError {}
 /// Supports the forms produced by `datetime.isoformat()`:
 /// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`,
 /// optional fractional seconds (`.` or `,`), and an optional `Z` or
-/// `+HH:MM` / `+HHMM` / `+HH` offset. A missing offset is treated as UTC,
-/// matching a naive `datetime.fromisoformat()` value interpreted in UTC by
-/// the existing code.
+/// `±HH`, `±HHMM`, `±HH:MM` offset, optionally followed by offset seconds and
+/// a fraction. A missing offset is treated as UTC, matching a naive
+/// `datetime.fromisoformat()` value interpreted in UTC by the existing code.
 pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
     let err = || TimestampError {
         input: value.to_string(),
@@ -39,7 +39,8 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
     }
 
     let year = parse_digits(&bytes[0..4]).ok_or_else(err)? as i64;
-    if bytes[4] != b'-' || bytes[7] != b'-' {
+    // datetime.MINYEAR is 1, so Python rejects year zero.
+    if year < 1 || bytes[4] != b'-' || bytes[7] != b'-' {
         return Err(err());
     }
     let month = parse_digits(&bytes[5..7]).ok_or_else(err)?;
@@ -52,8 +53,8 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
     let mut hour = 0u32;
     let mut minute = 0u32;
     let mut second = 0u32;
-    let mut micros = 0u32;
-    let mut offset_seconds = 0i64;
+    let mut time_micros = 0u32;
+    let mut offset_micros = 0i64;
 
     if index < bytes.len() {
         if !matches!(bytes[index], b'T' | b't' | b' ') {
@@ -79,28 +80,7 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
         }
 
         // .ffffff or ,ffffff
-        if index < bytes.len() && (bytes[index] == b'.' || bytes[index] == b',') {
-            index += 1;
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            if index == start {
-                return Err(err());
-            }
-            let digits = &bytes[start..index];
-            let take = digits.len().min(6);
-            let mut value = 0u32;
-            for position in 0..6 {
-                let digit = if position < take {
-                    u32::from(digits[position] - b'0')
-                } else {
-                    0
-                };
-                value = value * 10 + digit;
-            }
-            micros = value;
-        }
+        time_micros = parse_fraction(bytes, &mut index).ok_or_else(err)?;
 
         // Optional timezone offset.
         if index < bytes.len() {
@@ -114,31 +94,56 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
                     if index + 2 > bytes.len() {
                         return Err(err());
                     }
-                    let offset_hour = parse_digits(&bytes[index..index + 2]).ok_or_else(err)? as i64;
+                    let offset_hour =
+                        parse_digits(&bytes[index..index + 2]).ok_or_else(err)? as i64;
                     index += 2;
 
-                    let mut offset_minute = 0i64;
+                    let mut offset_minute = 0u32;
+                    let mut offset_second = 0u32;
                     if index < bytes.len() && bytes[index] == b':' {
                         index += 1;
                         if index + 2 > bytes.len() {
                             return Err(err());
                         }
                         offset_minute =
-                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)? as i64;
+                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
                         index += 2;
-                    } else if index < bytes.len() {
+                        if index < bytes.len() && bytes[index] == b':' {
+                            index += 1;
+                            if index + 2 > bytes.len() {
+                                return Err(err());
+                            }
+                            offset_second =
+                                parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                            index += 2;
+                        }
+                    } else if index < bytes.len() && bytes[index].is_ascii_digit() {
                         if index + 2 > bytes.len() {
                             return Err(err());
                         }
                         offset_minute =
-                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)? as i64;
+                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
                         index += 2;
+                        if index < bytes.len() && bytes[index].is_ascii_digit() {
+                            if index + 2 > bytes.len() {
+                                return Err(err());
+                            }
+                            offset_second =
+                                parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                            index += 2;
+                        }
                     }
 
-                    if offset_hour > 23 || offset_minute > 59 {
+                    let offset_fraction = parse_fraction(bytes, &mut index).ok_or_else(err)?;
+                    if offset_hour > 23 || offset_minute > 59 || offset_second > 59 {
                         return Err(err());
                     }
-                    offset_seconds = (offset_hour * 3600 + offset_minute * 60) * if negative { -1 } else { 1 };
+                    let magnitude = (offset_hour * 3600
+                        + i64::from(offset_minute) * 60
+                        + i64::from(offset_second))
+                        * 1_000_000
+                        + i64::from(offset_fraction);
+                    offset_micros = if negative { -magnitude } else { magnitude };
                 }
                 _ => return Err(err()),
             }
@@ -155,8 +160,39 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
 
     let days = days_from_civil(year, month as i64, day as i64);
     let seconds_of_day = i64::from(hour * 3600 + minute * 60 + second);
-    Ok(days as f64 * 86_400.0 + seconds_of_day as f64 + micros as f64 / 1_000_000.0
-        - offset_seconds as f64)
+    // Compute signed epoch microseconds first, then divide once. This keeps
+    // equality stable for timestamps just before the Unix epoch.
+    let total_micros =
+        (days * 86_400 + seconds_of_day) * 1_000_000 + i64::from(time_micros) - offset_micros;
+    Ok(total_micros as f64 / 1_000_000.0)
+}
+
+/// Parse an optional `.[0-9]+` or `,[0-9]+` fraction at `index` into
+/// microseconds. Returns `Some(0)` when there is no fraction.
+fn parse_fraction(bytes: &[u8], index: &mut usize) -> Option<u32> {
+    if *index >= bytes.len() || !(bytes[*index] == b'.' || bytes[*index] == b',') {
+        return Some(0);
+    }
+    *index += 1;
+    let start = *index;
+    while *index < bytes.len() && bytes[*index].is_ascii_digit() {
+        *index += 1;
+    }
+    if *index == start {
+        return None;
+    }
+    let digits = &bytes[start..*index];
+    let take = digits.len().min(6);
+    let mut value = 0u32;
+    for position in 0..6 {
+        let digit = if position < take {
+            u32::from(digits[position] - b'0')
+        } else {
+            0
+        };
+        value = value * 10 + digit;
+    }
+    Some(value)
 }
 
 fn parse_digits(bytes: &[u8]) -> Option<u32> {
@@ -219,6 +255,26 @@ mod tests {
     fn applies_offsets() {
         assert_eq!(parse_iso_ts("1970-01-01T01:00:00+01:00"), Ok(0.0));
         assert_eq!(parse_iso_ts("1969-12-31T23:00:00-01:00"), Ok(0.0));
+        // datetime.isoformat() can emit offset seconds/fractions.
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+00:00:30"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30.5+00:00:30.5"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+0000"), Ok(30.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030.5"), Ok(-0.5));
+    }
+
+    #[test]
+    fn keeps_pre_epoch_microsecond_equality() {
+        assert_eq!(
+            parse_iso_ts("1969-12-31T23:59:59.999998+00:00"),
+            Ok(-0.000002)
+        );
+    }
+
+    #[test]
+    fn rejects_year_zero() {
+        assert!(parse_iso_ts("0000-01-01T00:00:00+00:00").is_err());
+        assert_eq!(parse_iso_ts("0001-01-01T00:00:00+00:00"), Ok(-62_135_596_800.0));
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
     for (index, raw_line) in text.split('\n').enumerate() {
         let line_no = index + 1;
         let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
+        if line.chars().all(is_python_whitespace) {
             continue;
         }
 
@@ -167,6 +167,12 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
     }
 
     Ok(events)
+}
+
+/// Python's `str.strip()` treats U+001C..U+001F as whitespace in addition to
+/// the Unicode `White_Space` characters recognised by Rust's `is_whitespace`.
+fn is_python_whitespace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
 /// Title: 1..=200 Unicode code points, no NUL.
@@ -330,6 +336,20 @@ mod tests {
     fn c3_empty_or_whitespace_only_stdout_is_valid_and_empty() {
         assert_eq!(parse_check_jsonl(b""), Ok(vec![]));
         assert_eq!(parse_check_jsonl(b"\n \n\t\r\n \t"), Ok(vec![]));
+        // Python's str.strip() also treats U+001C..U+001F as whitespace.
+        assert_eq!(
+            parse_check_jsonl(b"\x1c\x1d\x1e\x1f\n"),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn c3_ignored_out_of_range_number_is_accepted() {
+        // Python ignores unknown fields, so an out-of-f64-range number must
+        // not reject an otherwise valid line.
+        let stdout = b"{\"title\":\"t\",\"body\":\"b\",\"extra\":1e400}\n";
+        let events = parse_check_jsonl(stdout).unwrap();
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

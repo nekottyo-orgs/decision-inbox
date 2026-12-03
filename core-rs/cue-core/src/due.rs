@@ -411,6 +411,16 @@ mod tests {
     }
 
     #[test]
+    fn c2_pre_epoch_equal_timestamp_is_not_clock_anomaly() {
+        let tick = -0.000002;
+        let history = history_row("pre", 60.0, -0.000002, -0.000002, "ok_silent", 0);
+        let info = check_due_info(&history, tick).unwrap();
+        assert!(!info.clock_anomaly);
+        assert_eq!(info.priority_group, 2);
+        assert!(!info.is_due);
+    }
+
+    #[test]
     fn c2_invalid_timestamp_is_an_error() {
         let mut broken = row("broken", 60.0, 0);
         broken.last_started = Some("not-a-time".to_string());
