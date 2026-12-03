@@ -2187,8 +2187,15 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
             # 前の export がまだ終わっていない間は新しい export を開始せず skip として数える。
             # deadline 超過後も daemon thread が残りうるため、live な export thread は最大 1 に制限される
             _OTEL_EXPORT_SKIPPED += 1
-            return None
-        _OTEL_EXPORT_IN_FLIGHT = True
+            skipped = _OTEL_EXPORT_SKIPPED
+        else:
+            _OTEL_EXPORT_IN_FLIGHT = True
+            skipped = 0
+    if skipped:
+        # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す
+        if skipped == 1 or skipped % 100 == 0:
+            _otel_warn(f'OTel export skipped: previous export still in flight (total skipped: {skipped})')
+        return None
 
     result = {}
 
@@ -2202,8 +2209,8 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
             with _OTEL_EXPORT_LOCK:
                 _OTEL_EXPORT_IN_FLIGHT = False
 
-    thread = threading.Thread(target=_run, daemon=True)
     try:
+        thread = threading.Thread(target=_run, daemon=True)
         thread.start()
     except Exception:
         with _OTEL_EXPORT_LOCK:

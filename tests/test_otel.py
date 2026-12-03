@@ -973,6 +973,26 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertIsNone(third)
             self.assertEqual(post_mock.call_count, 2)
 
+    def test_export_thread_start_failure_resets_in_flight_guard(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError('start failed')):
+            with self.assertRaises(RuntimeError):
+                app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        # start 失敗でガードが残らず、次の export が通常どおり実行されること
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        with mock.patch.object(app_module, '_post_otlp_json', return_value=None) as post_mock:
+            result = app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        self.assertIsNone(result)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
     def test_warning_suppresses_stderr_oserror_and_escapes_sensitive_and_server_strings(self):
         class _BrokenStderr:
             def write(self, _text):
