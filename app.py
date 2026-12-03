@@ -21,7 +21,9 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 from urllib.parse import parse_qs, unquote, urlsplit
+import urllib.request
 import uuid
 
 APP_PATH = Path(__file__).resolve()
@@ -760,6 +762,7 @@ class Store:
         object_fields(payload, ('id', 'title', 'kind', 'done_when'), ('request', 'pane', 'run', 'result', 'remaining', 'decision_id'))
         item = validate_task(payload)
         item = {'request': '', 'pane': '', 'run': '', 'result': '', 'remaining': '', 'decision_id': None, **item}
+        created = None
         with self.db() as connection:
             connection.execute('BEGIN IMMEDIATE')
             self.check_decision(connection, item)
@@ -775,7 +778,9 @@ class Store:
             names = ','.join(('id', *TASK_FIELDS, 'lane', 'created_at', 'updated_at'))
             connection.execute(f'INSERT INTO tasks({names}) VALUES({",".join("?" * (len(TASK_FIELDS) + 4))})',
                                (item['id'], *(item[key] for key in TASK_FIELDS), 'todo', now, now))
-            return dict(connection.execute('SELECT * FROM tasks WHERE id=?', (item['id'],)).fetchone())
+            created = dict(connection.execute('SELECT * FROM tasks WHERE id=?', (item['id'],)).fetchone())
+        _emit_task_created(created['kind'], source='add_task')
+        return created
 
     @staticmethod
     def refuse_lane(payload):
@@ -2046,6 +2051,229 @@ def list_claims(store, directory, identifier=None):
         claims.append({'id': data.get('id'), 'token_file': str(path), 'worker': data.get('worker'), 'expires_at': data.get('expires_at'),
                        'active': isinstance(data.get('id'), str) and store.holder(data['id'], data['token'])})
     return {'claims': claims}
+
+
+OTEL_HTTP_TIMEOUT_SEC = 1.5
+OTEL_DURATION_BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
+OTEL_SCOPE_NAME = 'cue'
+
+
+def _otel_config_from_env():
+    """OTEL_EXPORTER_OTLP_* 環境変数から OTLP/HTTP JSON 設定を読む。未設定・不正時は無効化する。"""
+    endpoint = (os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT') or '').strip()
+    if not endpoint:
+        return None
+    protocol = os.environ.get('OTEL_EXPORTER_OTLP_PROTOCOL')
+    if protocol is not None and protocol != '' and protocol != 'http/json':
+        print(
+            f'warning: unsupported OTEL_EXPORTER_OTLP_PROTOCOL={protocol!r}; only http/json is supported, disabling OTel',
+            file=sys.stderr,
+        )
+        return None
+    metrics_url = endpoint.rstrip('/') + '/v1/metrics'
+    try:
+        parsed = urlsplit(metrics_url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            raise ValueError('invalid scheme or host')
+        parsed.port
+    except ValueError:
+        print(
+            f'warning: invalid OTEL_EXPORTER_OTLP_ENDPOINT={endpoint!r}; disabling OTel',
+            file=sys.stderr,
+        )
+        return None
+    service_name = os.environ.get('OTEL_SERVICE_NAME') or 'cue'
+    return {'url': metrics_url, 'service_name': service_name}
+
+
+def _otlp_attributes(attrs):
+    items = []
+    for key, value in attrs.items():
+        if isinstance(value, bool):
+            val_obj = {'boolValue': value}
+        elif isinstance(value, int):
+            val_obj = {'intValue': str(value)}
+        elif isinstance(value, float):
+            val_obj = {'doubleValue': value}
+        else:
+            val_obj = {'stringValue': str(value)}
+        items.append({'key': str(key), 'value': val_obj})
+    return items
+
+
+def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
+    req = urllib.request.Request(
+        metrics_url,
+        data=body_bytes,
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            # 応答ボディはメモリに溜めず、状態コードだけ確認して閉じる
+            if response.status >= 400:
+                raise urllib.error.HTTPError(metrics_url, response.status, response.reason, response.headers, None)
+    except urllib.error.HTTPError as error:
+        with suppress(Exception):
+            error.close()
+        raise
+
+
+class _OTelMetricsBatch:
+    """1 tick または単発操作分のデルタメトリクスを集約し、fail-open で OTLP/HTTP JSON 送出する。"""
+
+    def __init__(self, config, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
+        self.enabled = config is not None
+        self.url = config['url'] if config else None
+        self.service_name = config['service_name'] if config else 'cue'
+        self.timeout = timeout
+        self.start_time_ns = time.time_ns() if self.enabled else 0
+        self._counters = {}
+        self._histograms = {}
+
+    def record_counter(self, name, value=1, attributes=None, *, unit=''):
+        if not self.enabled:
+            return
+        try:
+            attr_key = tuple(sorted((str(k), str(v)) for k, v in (attributes or {}).items()))
+            key = (name, unit, attr_key)
+            self._counters[key] = self._counters.get(key, 0) + int(value)
+        except Exception as error:
+            print(f'warning: failed to record OTel counter {name}: {error}', file=sys.stderr)
+
+    def record_histogram(self, name, value, attributes=None, *, unit='s'):
+        if not self.enabled:
+            return
+        try:
+            val = float(value)
+            if not math.isfinite(val):
+                return
+            if val < 0.0:
+                val = 0.0
+            attr_key = tuple(sorted((str(k), str(v)) for k, v in (attributes or {}).items()))
+            key = (name, unit, attr_key)
+            entry = self._histograms.get(key)
+            if entry is None:
+                entry = {
+                    'count': 0,
+                    'sum': 0.0,
+                    'min': val,
+                    'max': val,
+                    'buckets': [0] * (len(OTEL_DURATION_BUCKETS) + 1),
+                }
+                self._histograms[key] = entry
+            idx = len(OTEL_DURATION_BUCKETS)
+            for bucket_i, bound in enumerate(OTEL_DURATION_BUCKETS):
+                if val <= bound:
+                    idx = bucket_i
+                    break
+            entry['buckets'][idx] += 1
+            entry['count'] += 1
+            entry['sum'] += val
+            entry['min'] = min(entry['min'], val)
+            entry['max'] = max(entry['max'], val)
+        except Exception as error:
+            print(f'warning: failed to record OTel histogram {name}: {error}', file=sys.stderr)
+
+    def build_payload(self, end_time_ns=None):
+        end_ns = max(self.start_time_ns, time.time_ns() if end_time_ns is None else int(end_time_ns))
+        start_str = str(self.start_time_ns)
+        end_str = str(end_ns)
+        metrics = []
+
+        counter_groups = {}
+        for (name, unit, attr_key), total in self._counters.items():
+            counter_groups.setdefault((name, unit), []).append((attr_key, total))
+        for (name, unit), points in counter_groups.items():
+            metric = {
+                'name': name,
+                'sum': {
+                    'dataPoints': [
+                        {
+                            'attributes': _otlp_attributes(dict(attr_key)),
+                            'startTimeUnixNano': start_str,
+                            'timeUnixNano': end_str,
+                            'asInt': str(total),
+                        }
+                        for attr_key, total in points
+                    ],
+                    'aggregationTemporality': 1,
+                    'isMonotonic': True,
+                },
+            }
+            if unit:
+                metric['unit'] = unit
+            metrics.append(metric)
+
+        hist_groups = {}
+        for (name, unit, attr_key), entry in self._histograms.items():
+            hist_groups.setdefault((name, unit), []).append((attr_key, entry))
+        for (name, unit), points in hist_groups.items():
+            metric = {
+                'name': name,
+                'histogram': {
+                    'dataPoints': [
+                        {
+                            'attributes': _otlp_attributes(dict(attr_key)),
+                            'startTimeUnixNano': start_str,
+                            'timeUnixNano': end_str,
+                            'count': str(entry['count']),
+                            'sum': entry['sum'],
+                            'min': entry['min'],
+                            'max': entry['max'],
+                            'bucketCounts': [str(c) for c in entry['buckets']],
+                            'explicitBounds': list(OTEL_DURATION_BUCKETS),
+                        }
+                        for attr_key, entry in points
+                    ],
+                    'aggregationTemporality': 1,
+                },
+            }
+            if unit:
+                metric['unit'] = unit
+            metrics.append(metric)
+
+        return {
+            'resourceMetrics': [
+                {
+                    'resource': {
+                        'attributes': _otlp_attributes({'service.name': self.service_name}),
+                    },
+                    'scopeMetrics': [
+                        {
+                            'scope': {'name': OTEL_SCOPE_NAME},
+                            'metrics': metrics,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def flush(self):
+        if not self.enabled or (not self._counters and not self._histograms):
+            return
+        try:
+            payload = self.build_payload()
+            body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+            _post_otlp_json(self.url, body, timeout=self.timeout)
+        except Exception as error:
+            print(f'warning: failed to export OTel metrics: {error}', file=sys.stderr)
+
+
+def _otel_metrics_from_env():
+    try:
+        return _OTelMetricsBatch(_otel_config_from_env())
+    except Exception as error:
+        print(f'warning: failed to initialize OTel metrics: {error}', file=sys.stderr)
+        return _OTelMetricsBatch(None)
+
+
+def _emit_task_created(kind, *, source='add_task'):
+    batch = _otel_metrics_from_env()
+    if not batch.enabled:
+        return
+    batch.record_counter('cue.tasks.created', 1, {'kind': kind, 'source': source})
+    batch.flush()
 
 
 CHECK_TICK_BUDGET_SEC = 240.0
@@ -3538,6 +3766,8 @@ def run_check_tick(
     if kill_grace is None:
         kill_grace = CHECK_KILL_GRACE_SEC
 
+    otel = _otel_metrics_from_env()
+
     mono_start = mono_fn()
     tick_deadline = mono_start + tick_budget
     env_now = _parse_check_now_env() if now_fn is None else None
@@ -3557,6 +3787,7 @@ def run_check_tick(
     lock_file = check_lock_path(db_path)
     lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    tick_result = None
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3565,11 +3796,15 @@ def run_check_tick(
                 raise
             # ロック不取得: WAL 切替・DDL を行わず最小の skip 記録だけ行う
             skip_id = _record_skipped_tick(db_path, tick_started_iso, wake_enabled=wake_enabled)
-            return {
+            if otel.enabled:
+                otel.record_counter('cue.tick.runs', 1, {'status': 'skipped'})
+                otel.record_histogram('cue.tick.duration', max(0.0, mono_fn() - mono_start), {'status': 'skipped'}, unit='s')
+            tick_result = ({
                 'tick_id': skip_id, 'status': 'skipped', 'started_at': tick_started_iso,
                 'finished_at': tick_started_iso, 'wake_failed': 0, 'unnotified_tasks': 0,
                 'checks_deferred': None,
-            }, 0
+            }, 0)
+            return tick_result
 
         # (1) と (2) の間: WAL 切替と additive テーブル作成はここでのみ行う
         ensure_check_schema(db_path)
@@ -3629,6 +3864,9 @@ def run_check_tick(
             }
             if result_error is not None:
                 result_body['error'] = result_error
+            if otel.enabled:
+                otel.record_counter('cue.tick.runs', 1, {'status': result_status})
+                otel.record_histogram('cue.tick.duration', max(0.0, mono_fn() - mono_start), {'status': result_status}, unit='s')
             return result_body, result_exit_code
 
         # (3) tick 開始時 wake (config 検査より前に行う)
@@ -3646,7 +3884,8 @@ def run_check_tick(
         except sqlite3.Error as db_error:
             any_wake_truncated = True
             print(f'error: failed during start wake pass for check tick {tick_id}: {db_error}', file=sys.stderr)
-            return _finalize_tick('failed', 1, None, error_msg=str(db_error))
+            tick_result = _finalize_tick('failed', 1, None, error_msg=str(db_error))
+            return tick_result
         all_failed |= start_failed
         any_wake_truncated = start_truncated
 
@@ -3658,7 +3897,8 @@ def run_check_tick(
         except CheckConfigError as error:
             # config_error: (5)〜(8) を飛ばし、(9) は必ず実行
             print(f'error: check tick config_error: {error}', file=sys.stderr)
-            return _finalize_tick('config_error', 1, None, error_msg=str(error))
+            tick_result = _finalize_tick('config_error', 1, None, error_msg=str(error))
+            return tick_result
 
         effective_reserve = (
             min(CHECK_FINALIZE_RESERVE_SEC, max(0.0, float(tick_budget) * 0.1))
@@ -3670,7 +3910,8 @@ def run_check_tick(
         # (5) checks テーブルの鏡同期 (DB 待ち時間は end_work_deadline までの残り作業時間で上限する)
         mirror_rem = end_work_deadline - mono_fn()
         if mirror_rem <= 0:
-            return _finalize_tick('aborted', 0, None)
+            tick_result = _finalize_tick('aborted', 0, None)
+            return tick_result
         mirror_busy_ms = min(max(0, int(commit_busy_timeout_ms)), max(0, int(mirror_rem * 1000)))
         try:
             sync_checks_mirror(
@@ -3679,7 +3920,8 @@ def run_check_tick(
             )
         except sqlite3.Error as db_error:
             print(f'error: failed to sync checks mirror for check tick {tick_id}: {db_error}', file=sys.stderr)
-            return _finalize_tick('failed', 1, None, error_msg=str(db_error))
+            tick_result = _finalize_tick('failed', 1, None, error_msg=str(db_error))
+            return tick_result
 
         # (6) due な check の実行
         due_checks = select_due_checks(db_path, checks_cfg, tick_started_ts)
@@ -3717,6 +3959,7 @@ def run_check_tick(
 
                 actual_started_iso = now_iso_fn()
                 launch_state = {'refused': False}
+                cmd_mono_start = mono_fn() if otel.enabled else None
                 exit_code, raw_stdout, raw_stderr, timed_out, aborted = run_check_command(
                     chk, config_dir, exec_deadline, db_path=db_path,
                     mono_fn=mono_fn, kill_grace=kill_grace,
@@ -3729,6 +3972,7 @@ def run_check_tick(
                     if idx == 0:
                         tick_status = 'aborted'
                     break
+                cmd_duration = max(0.0, mono_fn() - cmd_mono_start) if otel.enabled else None
                 finished_run_iso = now_iso_fn()
                 try:
                     run_result = _commit_check_run_with_retry(
@@ -3739,11 +3983,20 @@ def run_check_tick(
                         busy_timeout_ms=commit_busy_timeout_ms,
                     )
                 except sqlite3.Error as db_error:
+                    if otel.enabled:
+                        otel.record_histogram('cue.check.duration', cmd_duration, {'check': chk['name']}, unit='s')
                     print(f"error: failed to commit check run {chk['name']!r}: {db_error}", file=sys.stderr)
                     checks_deferred += len(due_checks) - idx - 1
                     tick_status = 'failed'
                     tick_exit_code = 1
                     break
+
+                if otel.enabled:
+                    otel.record_counter('cue.check.runs', 1, {'check': chk['name'], 'outcome': run_result['outcome']})
+                    otel.record_histogram('cue.check.duration', cmd_duration, {'check': chk['name']}, unit='s')
+                    created_count = len(run_result.get('created_task_ids', ()))
+                    if created_count > 0:
+                        otel.record_counter('cue.tasks.created', created_count, {'kind': 'monitor', 'source': 'check'})
 
                 if run_result['outcome'] == 'aborted':
                     checks_deferred += len(due_checks) - idx - 1
@@ -3763,10 +4016,12 @@ def run_check_tick(
                     max(0, int(commit_busy_timeout_ms)), max(0, int(stagnation_rem * 1000)),
                 )
                 try:
-                    detect_task_stagnation(
+                    stagnation_result = detect_task_stagnation(
                         db_path, tick_started_ts, stagnation_cfg,
                         busy_timeout_ms=stagnation_busy_ms,
                     )
+                    if otel.enabled and isinstance(stagnation_result, dict) and stagnation_result.get('action') == 'created':
+                        otel.record_counter('cue.tasks.created', 1, {'kind': 'monitor', 'source': 'stagnation'})
                 except sqlite3.Error as db_error:
                     # 任意の検出失敗で、確定済み check タスクの終了時 wake まで落とさない。
                     # 失敗は tick の最終 status に残す。
@@ -3808,14 +4063,17 @@ def run_check_tick(
             tick_exit_code = 1
 
         # (9) check_ticks を最終 status に UPDATE (DB 待ちも公称 tick_deadline 内に制限)
-        return _finalize_tick(
+        tick_result = _finalize_tick(
             tick_status, tick_exit_code, checks_deferred,
             end_wake_skipped=end_wake_skipped_by_budget,
             error_msg=stagnation_failed if stagnation_failed is not None and tick_status == 'failed' else None,
         )
+        return tick_result
     finally:
         with suppress(OSError):
             os.close(lock_fd)
+        if tick_result is not None:
+            otel.flush()
 
 
 @contextmanager
