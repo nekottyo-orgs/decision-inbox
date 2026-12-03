@@ -8,10 +8,13 @@ use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    check_due_info, parse_check_jsonl, select_due_checks, CheckRow, DueCheck, DueError,
-    CHECK_STDOUT_LIMIT,
+    check_due_info, commit_check_run, parse_check_jsonl, select_due_checks, CheckRow,
+    CommitCheckRunInput, CommitError, DueCheck, DueError, OpenTask, CHECK_STDOUT_LIMIT,
 };
-use serde::{de::IgnoredAny, Deserialize};
+use serde::{
+    de::{self, IgnoredAny, Visitor},
+    Deserialize,
+};
 use serde_json::{json, Value};
 
 /// Maximum request size accepted on stdin (1 MiB).
@@ -64,9 +67,160 @@ where
 }
 
 #[derive(Debug, Deserialize)]
-struct OpHeader {
+struct RequestHeader {
     #[serde(default)]
     op: Option<String>,
+    #[serde(default)]
+    schema: Option<IgnoredAny>,
+    #[serde(default)]
+    run: Option<IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DifftestRunCaseRequest {
+    schema: i64,
+    #[serde(default)]
+    tick: Option<DifftestTickInput>,
+    run: DifftestRunInput,
+    checks: Vec<DifftestCheckInput>,
+    open_tasks: Vec<DifftestOpenTaskInput>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DifftestTickInput {
+    #[serde(default)]
+    started_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DifftestRunInput {
+    check_name: String,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    finished_at: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    aborted: bool,
+    #[serde(default)]
+    stdout_excerpt: Option<String>,
+    #[serde(default)]
+    stderr_excerpt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_clock_anomaly")]
+    clock_anomaly: bool,
+    #[serde(default)]
+    fidelity: DifftestFidelityInput,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DifftestFidelityInput {
+    #[serde(default, deserialize_with = "deserialize_timed_out")]
+    timed_out: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DifftestCheckInput {
+    name: String,
+    #[serde(default)]
+    skill: String,
+    fault_threshold: i64,
+    fault_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DifftestOpenTaskInput {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    check_name: Option<String>,
+    kind: String,
+    #[serde(default)]
+    dedup_key: String,
+    #[serde(default = "default_todo")]
+    lane: String,
+}
+
+fn default_todo() -> String {
+    "todo".to_string()
+}
+
+fn deserialize_timed_out<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TimedOutVisitor;
+
+    impl<'de> Visitor<'de> for TimedOutVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a boolean, null, or \"inferred\"")
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            if value == "inferred" {
+                Ok(true)
+            } else {
+                Err(de::Error::invalid_value(
+                    de::Unexpected::Str(value),
+                    &self,
+                ))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(TimedOutVisitor)
+}
+
+fn deserialize_clock_anomaly<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ClockAnomalyVisitor;
+
+    impl<'de> Visitor<'de> for ClockAnomalyVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a boolean or 0/1 integer")
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            match value {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(de::Error::invalid_value(
+                    de::Unexpected::Unsigned(value),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            match value {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(de::Error::invalid_value(
+                    de::Unexpected::Signed(value),
+                    &self,
+                )),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(ClockAnomalyVisitor)
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,20 +329,29 @@ fn handle_json(input: &str) -> Result<Result<Value, AdapterError>, serde_json::E
 }
 
 fn handle_str(input: &str) -> Result<Value, AdapterError> {
-    let op = serde_json::from_str::<OpHeader>(input)
-        .ok()
-        .and_then(|header| header.op)
-        .ok_or_else(|| AdapterError::new("invalid_request", "missing string field \"op\""))?;
+    let header: RequestHeader =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
 
-    match op.as_str() {
-        "parse_events" => handle_parse_events(input),
-        "due_info" => handle_due_info(input),
-        "select_due" => handle_select_due(input),
-        other => Err(AdapterError::new(
-            "unsupported_op",
-            format!("unsupported op {other:?}; supported: parse_events, due_info, select_due"),
-        )),
+    if let Some(op) = header.op {
+        return match op.as_str() {
+            "parse_events" => handle_parse_events(input),
+            "due_info" => handle_due_info(input),
+            "select_due" => handle_select_due(input),
+            other => Err(AdapterError::new(
+                "unsupported_op",
+                format!("unsupported op {other:?}; supported: parse_events, due_info, select_due"),
+            )),
+        };
     }
+
+    if header.schema.is_some() || header.run.is_some() {
+        return handle_difftest_run(input);
+    }
+
+    Err(AdapterError::new(
+        "invalid_request",
+        "missing string field \"op\" or difftest run case fields",
+    ))
 }
 
 fn decode_stdout_b64_bounded(stdout_b64: &str) -> Result<Vec<u8>, AdapterError> {
@@ -293,6 +456,140 @@ fn due_check_json(row: &DueCheck) -> Value {
     })
 }
 
+fn map_commit_error(error: CommitError) -> AdapterError {
+    AdapterError::new(error.code(), error.to_string())
+}
+
+fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
+    let request: DifftestRunCaseRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    if request.schema != 1 {
+        return Err(AdapterError::new(
+            "unsupported_schema",
+            format!("unsupported schema {}; expected 1", request.schema),
+        ));
+    }
+
+    let mut matching_checks = request
+        .checks
+        .iter()
+        .filter(|check| check.name == request.run.check_name);
+    let check = matching_checks.next().ok_or_else(|| {
+        AdapterError::new(
+            "unknown_check",
+            format!(
+                "check {:?} not found in checks snapshot",
+                request.run.check_name
+            ),
+        )
+    })?;
+    if matching_checks.next().is_some() {
+        return Err(AdapterError::new(
+            "invalid_request",
+            format!(
+                "duplicate check {:?} in checks snapshot",
+                request.run.check_name
+            ),
+        ));
+    }
+
+    let fault_threshold = u64::try_from(check.fault_threshold)
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            AdapterError::new(
+                "invalid_request",
+                format!("fault_threshold must be >= 1, got {}", check.fault_threshold),
+            )
+        })?;
+    let current_fault_count = u64::try_from(check.fault_count).map_err(|_| {
+        AdapterError::new(
+            "invalid_request",
+            format!("fault_count must be >= 0, got {}", check.fault_count),
+        )
+    })?;
+
+    let open_tasks: Vec<OpenTask> = request
+        .open_tasks
+        .into_iter()
+        .map(|task| OpenTask {
+            task_id: task.task_id,
+            check_name: task.check_name.unwrap_or_default(),
+            kind: task.kind,
+            dedup_key: task.dedup_key,
+            lane: task.lane,
+        })
+        .collect();
+
+    let actual_started = request.run.started_at.as_deref().unwrap_or("");
+    let tick_started = request
+        .tick
+        .as_ref()
+        .and_then(|tick| tick.started_at.as_deref())
+        .unwrap_or(actual_started);
+    let finished = request.run.finished_at.as_deref().unwrap_or("");
+    let stdout = request.run.stdout_excerpt.as_deref().unwrap_or("");
+    let stderr = request.run.stderr_excerpt.as_deref().unwrap_or("");
+
+    let decision = commit_check_run(&CommitCheckRunInput {
+        check_name: &request.run.check_name,
+        skill: &check.skill,
+        fault_threshold,
+        current_fault_count,
+        clock_anomaly: request.run.clock_anomaly,
+        tick_started_iso: tick_started,
+        actual_started_iso: actual_started,
+        finished_iso: finished,
+        exit_code: request.run.exit_code,
+        raw_stdout: stdout.as_bytes(),
+        raw_stderr: stderr.as_bytes(),
+        timed_out: request.run.fidelity.timed_out,
+        aborted: request.run.aborted,
+        open_tasks: &open_tasks,
+    })
+    .map_err(map_commit_error)?;
+
+    let events: Vec<Value> = decision
+        .events
+        .iter()
+        .map(|event| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("dedup_key".to_string(), json!(event.dedup_key));
+            obj.insert("outcome".to_string(), json!(event.outcome.as_str()));
+            if let Some(suppressed_by) = &event.suppressed_by {
+                obj.insert("suppressed_by".to_string(), json!(suppressed_by));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    let tasks_created: Vec<Value> = decision
+        .tasks_created
+        .iter()
+        .map(|task| {
+            json!({
+                "kind": task.kind.as_str(),
+                "dedup_key": task.dedup_key,
+                "title": task.title,
+                "request": task.request,
+                "lane": task.lane,
+                "task_kind": task.task_kind,
+                "done_when": task.done_when,
+                "skill": task.skill,
+                "needs_wake": task.needs_wake,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "outcome": decision.outcome.as_str(),
+        "events": events,
+        "events_deferred": decision.events_deferred,
+        "tasks_created": tasks_created,
+        "fault_task_created": decision.fault_task_created,
+    }))
+}
+
 fn main() {
     let input = match read_bounded(std::io::stdin().lock(), MAX_STDIN_BYTES) {
         Ok(text) => text,
@@ -315,6 +612,7 @@ fn main() {
             println!("{}", serde_json::to_string(&response).expect("JSON is serialisable"));
         }
         Err(error) => {
+            eprintln!("cue-core-adapter: {}: {}", error.code, error.message);
             let response = json!({
                 "ok": false,
                 "error": {
@@ -478,5 +776,182 @@ mod tests {
         // Invalid base64 within the limit still reports invalid_base64.
         let bad_b64 = run_str(r#"{"op":"parse_events","stdout_b64":"!!!!"}"#).unwrap_err();
         assert_eq!(bad_b64.code, "invalid_base64");
+    }
+
+    fn base_difftest_case() -> Value {
+        json!({
+            "schema": 1,
+            "tick": {
+                "tick_id": 1,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": "2023-11-14T22:13:25.000000+00:00",
+                "status": "ok"
+            },
+            "run": {
+                "tick_id": 1,
+                "run_id": 10,
+                "check_name": "c1",
+                "started_at": "2023-11-14T22:13:21.000000+00:00",
+                "finished_at": "2023-11-14T22:13:22.000000+00:00",
+                "exit_code": 0,
+                "aborted": false,
+                "stdout_excerpt": "",
+                "stderr_excerpt": "",
+                "clock_anomaly": 0,
+                "fidelity": {
+                    "stdout_maybe_truncated": false,
+                    "stdout_maybe_lossy": false,
+                    "timed_out": false
+                }
+            },
+            "checks": [
+                {
+                    "name": "c1",
+                    "skill": "ev-skill",
+                    "fault_threshold": 3,
+                    "fault_count": 0
+                }
+            ],
+            "open_tasks": [],
+            "stagnation": null
+        })
+    }
+
+    #[test]
+    fn adapter_difftest_run_case_handles_mixed_events_and_faults() {
+        let mut case = base_difftest_case();
+        case["run"]["stdout_excerpt"] = json!(concat!(
+            "{\"key\":\"k1\",\"title\":\"suppressed\",\"body\":\"b1\"}\n",
+            "{\"key\":\"k2\",\"title\":\"new\",\"body\":\"b2\"}\n"
+        ));
+        case["open_tasks"] = json!([
+            {
+                "task_id": "t1",
+                "check_name": "c1",
+                "kind": "event",
+                "dedup_key": "k1",
+                "skill": "ev-skill",
+                "lane": "todo"
+            }
+        ]);
+
+        let resp = run_str(&case.to_string()).unwrap();
+        assert_eq!(resp["outcome"], "mixed");
+        assert_eq!(resp["events_deferred"], 0);
+        assert_eq!(resp["fault_task_created"], false);
+        assert_eq!(
+            resp["events"],
+            json!([
+                {"dedup_key": "k1", "outcome": "suppressed", "suppressed_by": "k1"},
+                {"dedup_key": "k2", "outcome": "fired"}
+            ])
+        );
+        assert_eq!(
+            resp["tasks_created"],
+            json!([
+                {
+                    "kind": "event",
+                    "dedup_key": "k2",
+                    "title": "new",
+                    "request": "b2",
+                    "lane": "todo",
+                    "task_kind": "monitor",
+                    "done_when": "skill:ev-skill の手順で対応し完了する",
+                    "skill": "ev-skill",
+                    "needs_wake": 1
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn adapter_difftest_run_case_handles_inferred_timeout_aborted_and_null_exit() {
+        let mut timeout_case = base_difftest_case();
+        timeout_case["run"]["fidelity"]["timed_out"] = json!("inferred");
+        timeout_case["run"]["aborted"] = json!(true);
+        timeout_case["run"]["exit_code"] = Value::Null;
+        timeout_case["checks"][0]["fault_count"] = json!(2);
+        let resp_to = run_str(&timeout_case.to_string()).unwrap();
+        assert_eq!(resp_to["outcome"], "failed_timeout");
+        assert_eq!(resp_to["fault_task_created"], true);
+        assert_eq!(resp_to["tasks_created"][0]["kind"], "fault");
+        assert!(resp_to["tasks_created"][0]["request"]
+            .as_str()
+            .unwrap()
+            .contains("exit_code=None"));
+
+        let mut aborted_case = base_difftest_case();
+        aborted_case["run"]["aborted"] = json!(true);
+        aborted_case["run"]["exit_code"] = Value::Null;
+        aborted_case["checks"][0]["fault_threshold"] = json!(1);
+        let resp_ab = run_str(&aborted_case.to_string()).unwrap();
+        assert_eq!(resp_ab["outcome"], "aborted");
+        assert_eq!(resp_ab["fault_task_created"], false);
+        assert_eq!(resp_ab["tasks_created"], json!([]));
+
+        let mut null_exit_case = base_difftest_case();
+        null_exit_case["run"]["exit_code"] = Value::Null;
+        null_exit_case["run"]["stderr_excerpt"] = json!("spawn failed");
+        null_exit_case["checks"][0]["fault_threshold"] = json!(1);
+        let resp_ex = run_str(&null_exit_case.to_string()).unwrap();
+        assert_eq!(resp_ex["outcome"], "failed_exit");
+        assert_eq!(resp_ex["fault_task_created"], true);
+        assert_eq!(
+            resp_ex["tasks_created"][0]["request"],
+            "check=c1 outcome=failed_exit exit_code=None\nspawn failed"
+        );
+    }
+
+    #[test]
+    fn adapter_difftest_run_case_rejects_malformed_inputs_fail_closed() {
+        let base = base_difftest_case();
+
+        let mut bad_schema = base.clone();
+        bad_schema["schema"] = json!(2);
+        assert_eq!(run_str(&bad_schema.to_string()).unwrap_err().code, "unsupported_schema");
+
+        let mut missing_check = base.clone();
+        missing_check["checks"] = json!([]);
+        assert_eq!(run_str(&missing_check.to_string()).unwrap_err().code, "unknown_check");
+
+        let mut dup_check = base.clone();
+        dup_check["checks"] = json!([base["checks"][0], base["checks"][0]]);
+        assert_eq!(run_str(&dup_check.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut zero_thresh = base.clone();
+        zero_thresh["checks"][0]["fault_threshold"] = json!(0);
+        assert_eq!(run_str(&zero_thresh.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut neg_fc = base.clone();
+        neg_fc["checks"][0]["fault_count"] = json!(-1);
+        assert_eq!(run_str(&neg_fc.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut bad_timed_out = base.clone();
+        bad_timed_out["run"]["fidelity"]["timed_out"] = json!("maybe");
+        assert_eq!(run_str(&bad_timed_out.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut bad_clock = base.clone();
+        bad_clock["run"]["clock_anomaly"] = json!(2);
+        assert_eq!(run_str(&bad_clock.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut missing_aborted = base.clone();
+        missing_aborted["run"].as_object_mut().unwrap().remove("aborted");
+        assert_eq!(run_str(&missing_aborted.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut missing_open_tasks = base.clone();
+        missing_open_tasks.as_object_mut().unwrap().remove("open_tasks");
+        assert_eq!(run_str(&missing_open_tasks.to_string()).unwrap_err().code, "invalid_request");
+
+        let raw_cases = [
+            r#"{}"#,
+            r#"{"op":123}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":{"$serde_json::private::Number":"0"}},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":1.5},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":0},"checks":[{"name":"c1","skill":"s","fault_threshold":{"$serde_json::private::Number":"1"},"fault_count":0}],"open_tasks":[]}"#,
+        ];
+        for raw in raw_cases {
+            let err = run_str(raw).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "expected invalid_request for {raw}");
+        }
     }
 }

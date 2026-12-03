@@ -1,7 +1,9 @@
 # cue-core
 
-decision-inbox の tick 意味論コア (C1–C12) のうち、C2 (due 判定) と C3
-(check stdout の検証) を Rust で実装した純粋コア。
+decision-inbox の tick 意味論コア (C1–C12) のうち、C2 (due 判定)、C3
+(check stdout の検証)、および C4–C8 (commit 判断束: outcome 優先順位、イベント
+起票と 20 件上限、重複抑止、fault 蓄積、task key / id 規則) を Rust で実装
+した純粋コア。
 
 ## 境界
 
@@ -20,10 +22,11 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 | パス | 内容 |
 | --- | --- |
+| `cue-core/src/commit.rs` | C4–C8: `commit_check_run` / `classify_outcome` / `process_events` / `excerpt_4k` |
 | `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
 | `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
 | `cue-core/src/timestamp.rs` | `_parse_iso_ts` 相当。ISO-8601 → epoch 秒 (`f64`) |
-| `cue-core-adapter/src/main.rs` | stdin の JSON 1 件を処理して stdout に JSON 1 件を返す |
+| `cue-core-adapter/src/main.rs` | stdin の JSON 1 件 (`op` 形式および `difftest` run ケース) を処理して stdout に JSON 1 件を返す |
 
 ## 仕様との対応
 
@@ -217,9 +220,73 @@ false の行は選択されない。`checks` は省略時空配列。
 }
 ```
 
+### `difftest` run ケース (`docs/difftest.md` §2.2 / shadow run 契約)
+
+`op` を持たず `schema` / `run` を持つ JSON オブジェクトは `docs/difftest.md` §2.2 の
+run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` から直接起動できる)。
+同じ入力スナップショットを `cue-core-adapter` バイナリに与えて判断 JSON だけを返す
+形が shadow run の駆動方法になる (グルー側は DB 更新や UUID 採番を行わずに、
+現行 Python 判断との一致比較や後続の書き込み計画入力として利用できる)。
+
+入力:
+
+```json
+{
+  "schema": 1,
+  "tick": {"started_at": "2023-11-14T22:13:20.000000+00:00"},
+  "run": {
+    "check_name": "c1",
+    "started_at": "2023-11-14T22:13:21.000000+00:00",
+    "finished_at": "2023-11-14T22:13:22.000000+00:00",
+    "exit_code": 0,
+    "aborted": false,
+    "stdout_excerpt": "{\"key\":\"k1\",\"title\":\"t\",\"body\":\"b\"}\n",
+    "stderr_excerpt": "",
+    "clock_anomaly": 0,
+    "fidelity": {"timed_out": false}
+  },
+  "checks": [
+    {"name": "c1", "skill": "ev-skill", "fault_threshold": 3, "fault_count": 0}
+  ],
+  "open_tasks": []
+}
+```
+
+- `schema` は `1` のみ受理 (`unsupported_schema`)。`run.check_name` が `checks`
+  スナップショットに存在しない (`unknown_check`)、重複している、または
+  `fault_threshold < 1` / `fault_count < 0` / 不正な `timed_out` / 不正な
+  `clock_anomaly` / 必須項目欠落は fail-closed (`invalid_request`) として拒否する。
+- `fidelity.timed_out` は `false` / `null` / 省略を `false`、`true` / `"inferred"`
+  を `true` と解釈し、それ以外は拒否する。
+
+出力 (`docs/difftest.md` §2.2 の正規化判断 JSON):
+
+```json
+{
+  "outcome": "fired",
+  "events": [{"dedup_key": "k1", "outcome": "fired"}],
+  "events_deferred": 0,
+  "tasks_created": [
+    {
+      "kind": "event",
+      "dedup_key": "k1",
+      "title": "t",
+      "request": "b",
+      "lane": "todo",
+      "task_kind": "monitor",
+      "done_when": "skill:ev-skill の手順で対応し完了する",
+      "skill": "ev-skill",
+      "needs_wake": 1
+    }
+  ],
+  "fault_task_created": false
+}
+```
+
 ### 未対応 op
 
-commit 判断 (run ケース) は本コアの対象外。`{"op": "commit", ...}` などは
+未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due`
+以外の文字列 `op`) は
 
 ```json
 {
@@ -231,7 +298,9 @@ commit 判断 (run ケース) は本コアの対象外。`{"op": "commit", ...}`
 }
 ```
 
-を返し、終了コード 1 になる。
+を返し、終了コード 1 になる (commit 判断は `op` ではなく上記の `difftest` run
+ケース形式を使用する)。エラー時は `difftest.py` の失敗診断用に stderr にも
+`error.code` と `error.message` を出力する。
 
 ## 実行
 
@@ -249,8 +318,19 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 
 ## 検証範囲と前提
 
-- C2 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
+- C2 / C4–C8 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
   Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
+- C4–C8 のタスク本文 (`title` / `request` / `done_when`) と `dedup_key` 規則、および
+  `exit_code=None` の `"None"` 表記は `proofs/CheckRunner.lean` の対象外のため、
+  `docs/core-boundary.md` §5.3 と `app.py::commit_check_run` を正としている。
+- コアは UUID 生成・DB 書き込み・時計取得を行わない。`tasks.id` の採番および
+  `check_runs` / `check_run_events` / `checks` への永続化はグルー側が担い、
+  同一性は `dedup_key` で表す。
+- `cue-core-adapter` 経由の `difftest` run ケースでは、`checks` / `open_tasks`
+  スナップショットが最新かつ `open_tasks` が `created_at ASC, task_id ASC`
+  順で渡される前提で `suppressed_by` を決定する。また `run.stdout_excerpt` が
+  入力として渡されるため、`stdout_maybe_truncated` / `stdout_maybe_lossy` の
+  ケース除外は `scripts/difftest.py` 側が担う (`docs/difftest.md` §1.3)。
 - ISO-8601 パーサは `datetime.isoformat()` が生成する形式
   (`YYYY-MM-DD`、`T`/空白区切り、任意の秒・小数秒、`Z`/`±HH[:MM[:SS[.ffffff]]]`)
   を対象とする。週日付・序数日付など Python の拡張形式は対象外。
@@ -275,3 +355,21 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   (文字列・真偽値・数値など、有効な数値文字列以外) を問わず特殊キー解釈により
   Rust では `invalid_json` として拒否される (Python は通常の未知オブジェクトとして
   受理する、fail-closed 側の既知差分)。
+
+### C4–C8 (commit 判断束)
+
+現行実装: `app.py::commit_check_run`、`app.py::_excerpt_4k`。形式モデル:
+`proofs/CheckRunner.lean` (`Outcome` / `classifyOutcome` / `hasIncomplete` /
+`applyOutcome` / `processEvents`)。モデルがない部分 (task の `title` /
+`request` / `done_when` 生成および `dedup_key` / `task_id` 規則) は
+`docs/core-boundary.md` §5.3 と `app.py` を正とする。
+
+| 対象 | 規則 | 実装 | Rust テスト |
+| --- | --- | --- | --- |
+| C4 outcome | 優先順位 `failed_timeout` > `aborted` > `failed_exit` (`exit_code != 0` / `None`) > `failed_output` > 正常系 (`mixed` / `fired` / `suppressed` / `ok_silent`) | `classify_outcome` / `commit_check_run` | `c4_outcome_priority_is_timeout_over_aborted_over_exit_over_output` / `c4_commit_priority_timeout_beats_aborted_even_with_bad_stdout_and_nonzero_exit` / `c4_commit_exit_none_without_aborted_is_failed_exit_and_formats_none_in_fault_body` / `c4_commit_bad_stdout_with_exit_zero_is_failed_output_and_increments_fault` |
+| C4 aborted | `aborted` は `checks` 状態 (`check_update`) を更新せず (`None`)、task も作らない | `commit_check_run` | `c4_commit_aborted_preserves_check_state_and_ignores_nonzero_exit_and_bad_stdout` |
+| C5 イベント起票 | 1 run あたり新規起票は上限 20 件 (`CHECK_EVENT_CAP`)。超過分は `events_deferred` に計上 | `process_events` | `c5_empty_stdout_first_run_is_ok_silent` / `c5_c6_exactly_20_new_events_has_zero_deferred` / `c5_c6_20_cap_and_suppressed_does_not_consume_cap_even_after_cap` |
+| C6 重複抑止 | `(check_name, kind='event', dedup_key)` かつ `lane != 'done'` で抑止。`suppressed` は 20 件枠を消費せず、上限到達後の行も `events` に記録 | `find_open_task` / `process_events` | `c5_c6_20_cap_and_suppressed_does_not_consume_cap_even_after_cap` / `c6_all_suppressed_outcome_is_suppressed_and_done_task_re_fires` |
+| C7 fault 蓄積 | 成功で `fault_count=0`。失敗時に未完了の `fault` (`dedup_key=""`, `lane != 'done'`) があれば `fault_count=0` で起票なし。無ければ `fault_count + 1` し `fault_threshold` 以上で故障タスクを 1 件起票して `fault_count=0` | `has_open_fault` / `commit_check_run` | `c7_fault_threshold_exact_boundaries_and_lowered_threshold` / `c7_open_fault_blocks_counter_and_duplicate_while_event_empty_key_does_not` |
+| C8 key / id・本文 | `event`: `dedup_key` を写し、`request` は NUL 除去・1000 文字上限、`done_when` は `skill:<skill> ...` 1000 文字上限。`fault`: `dedup_key=""`、`skill="check-fault"`、`title` 200 文字、`request` (`exit_code=None` を含む) は Python 空白 `strip` 後 1000 文字。UUID は採番せずグルーへ委譲 (`lane="todo"`, `task_kind="monitor"`, `needs_wake=1`) | `build_event_task_spec` / `build_fault_task_spec` | `c8_event_task_spec_strips_nul_and_truncates_by_code_points` / `c8_fault_task_spec_strips_trailing_whitespace_and_truncates_title_and_body` |
+| 抜粋・fail-closed | `raw_stdout` / `raw_stderr` は 4 KiB UTF-8 抜粋 (`excerpt_4k`)。空 `check_name`・`fault_threshold < 1`・`fault_count` オーバーフローは `Err` | `excerpt_4k` / `commit_check_run` | `excerpt_4k_handles_utf8_boundary_and_replacement_overflow` / `commit_check_run_rejects_invalid_inputs_fail_closed` |
