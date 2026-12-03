@@ -2054,8 +2054,25 @@ def list_claims(store, directory, identifier=None):
 
 
 OTEL_HTTP_TIMEOUT_SEC = 1.5
+OTEL_EXPORT_DEADLINE_SEC = 2.0
+OTEL_RESPONSE_MAX_BYTES = 65536
 OTEL_DURATION_BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 OTEL_SCOPE_NAME = 'cue'
+
+
+def _otel_warn(message):
+    with suppress(OSError):
+        print(f'warning: {message}', file=sys.stderr)
+
+
+def _redact_url_userinfo(url):
+    return re.sub(r'^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]+@', r'\1***@', url)
+
+
+def _format_otel_export_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f'failed to export OTel metrics: HTTP {error.code}: {error.reason!r}'
+    return f'failed to export OTel metrics: {error!r}'
 
 
 def _otel_config_from_env():
@@ -2065,9 +2082,8 @@ def _otel_config_from_env():
         return None
     protocol = os.environ.get('OTEL_EXPORTER_OTLP_PROTOCOL')
     if protocol is not None and protocol != '' and protocol != 'http/json':
-        print(
-            f'warning: unsupported OTEL_EXPORTER_OTLP_PROTOCOL={protocol!r}; only http/json is supported, disabling OTel',
-            file=sys.stderr,
+        _otel_warn(
+            f'unsupported OTEL_EXPORTER_OTLP_PROTOCOL={protocol!r}; only http/json is supported, disabling OTel',
         )
         return None
     metrics_url = endpoint.rstrip('/') + '/v1/metrics'
@@ -2077,9 +2093,8 @@ def _otel_config_from_env():
             raise ValueError('invalid scheme or host')
         parsed.port
     except ValueError:
-        print(
-            f'warning: invalid OTEL_EXPORTER_OTLP_ENDPOINT={endpoint!r}; disabling OTel',
-            file=sys.stderr,
+        _otel_warn(
+            f'invalid OTEL_EXPORTER_OTLP_ENDPOINT={_redact_url_userinfo(endpoint)!r}; disabling OTel',
         )
         return None
     service_name = os.environ.get('OTEL_SERVICE_NAME') or 'cue'
@@ -2101,6 +2116,42 @@ def _otlp_attributes(attrs):
     return items
 
 
+class _OTelNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """OTLP 送出で 3xx リダイレクトを追従せず HTTPError として拒否する。"""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_300 = http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _parse_otlp_partial_success_warning(raw_body):
+    if not raw_body:
+        return None
+    try:
+        data = json.loads(raw_body.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    partial = data.get('partialSuccess')
+    if not isinstance(partial, dict):
+        return None
+    rejected_raw = partial.get('rejectedDataPoints')
+    if isinstance(rejected_raw, bool) or rejected_raw is None:
+        return None
+    try:
+        rejected = int(rejected_raw)
+    except (TypeError, ValueError):
+        return None
+    if rejected <= 0:
+        return None
+    err_msg = partial.get('errorMessage')
+    if err_msg is not None and err_msg != '':
+        return f'OTel partial success: rejectedDataPoints={rejected}, errorMessage={err_msg!r}'
+    return f'OTel partial success: rejectedDataPoints={rejected}'
+
+
 def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
     req = urllib.request.Request(
         metrics_url,
@@ -2108,25 +2159,50 @@ def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
         headers={'Content-Type': 'application/json'},
         method='POST',
     )
+    opener = urllib.request.build_opener(_OTelNoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            # 応答ボディはメモリに溜めず、状態コードだけ確認して閉じる
+        with opener.open(req, timeout=timeout) as response:
             if response.status >= 400:
                 raise urllib.error.HTTPError(metrics_url, response.status, response.reason, response.headers, None)
+            if response.status == 200:
+                # 200 の場合のみ partialSuccess 検出のため上限付きで読み取る
+                raw_body = response.read(OTEL_RESPONSE_MAX_BYTES)
+                return _parse_otlp_partial_success_warning(raw_body)
+            return None
     except urllib.error.HTTPError as error:
         with suppress(Exception):
             error.close()
         raise
 
 
+def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC, deadline=OTEL_EXPORT_DEADLINE_SEC):
+    result = {}
+
+    def _run():
+        try:
+            result['partial_warning'] = _post_otlp_json(metrics_url, body_bytes, timeout=timeout)
+        except Exception as exc:
+            result['error'] = exc
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=deadline)
+    if thread.is_alive():
+        raise TimeoutError(f'OTel export exceeded {deadline}s deadline')
+    if 'error' in result:
+        raise result['error']
+    return result.get('partial_warning')
+
+
 class _OTelMetricsBatch:
     """1 tick または単発操作分のデルタメトリクスを集約し、fail-open で OTLP/HTTP JSON 送出する。"""
 
-    def __init__(self, config, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
+    def __init__(self, config, *, timeout=OTEL_HTTP_TIMEOUT_SEC, deadline=OTEL_EXPORT_DEADLINE_SEC):
         self.enabled = config is not None
         self.url = config['url'] if config else None
         self.service_name = config['service_name'] if config else 'cue'
         self.timeout = timeout
+        self.deadline = deadline
         self.start_time_ns = time.time_ns() if self.enabled else 0
         self._counters = {}
         self._histograms = {}
@@ -2139,7 +2215,7 @@ class _OTelMetricsBatch:
             key = (name, unit, attr_key)
             self._counters[key] = self._counters.get(key, 0) + int(value)
         except Exception as error:
-            print(f'warning: failed to record OTel counter {name}: {error}', file=sys.stderr)
+            _otel_warn(f'failed to record OTel counter {name!r}: {error!r}')
 
     def record_histogram(self, name, value, attributes=None, *, unit='s'):
         if not self.enabled:
@@ -2173,7 +2249,7 @@ class _OTelMetricsBatch:
             entry['min'] = min(entry['min'], val)
             entry['max'] = max(entry['max'], val)
         except Exception as error:
-            print(f'warning: failed to record OTel histogram {name}: {error}', file=sys.stderr)
+            _otel_warn(f'failed to record OTel histogram {name!r}: {error!r}')
 
     def build_payload(self, end_time_ns=None):
         end_ns = max(self.start_time_ns, time.time_ns() if end_time_ns is None else int(end_time_ns))
@@ -2255,16 +2331,23 @@ class _OTelMetricsBatch:
         try:
             payload = self.build_payload()
             body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-            _post_otlp_json(self.url, body, timeout=self.timeout)
+            partial_warning = _export_otlp_json(
+                self.url,
+                body,
+                timeout=self.timeout,
+                deadline=self.deadline,
+            )
+            if partial_warning:
+                _otel_warn(partial_warning)
         except Exception as error:
-            print(f'warning: failed to export OTel metrics: {error}', file=sys.stderr)
+            _otel_warn(_format_otel_export_error(error))
 
 
 def _otel_metrics_from_env():
     try:
         return _OTelMetricsBatch(_otel_config_from_env())
     except Exception as error:
-        print(f'warning: failed to initialize OTel metrics: {error}', file=sys.stderr)
+        _otel_warn(f'failed to initialize OTel metrics: {error!r}')
         return _OTelMetricsBatch(None)
 
 

@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -15,17 +16,21 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import (
-    OTEL_DURATION_BUCKETS,
+    OTEL_EXPORT_DEADLINE_SEC,
     OTEL_HTTP_TIMEOUT_SEC,
+    OTEL_RESPONSE_MAX_BYTES,
     Store,
     _OTelMetricsBatch,
     check_lock_path,
+    ensure_check_schema,
+    run_check_command,
     run_check_tick,
 )
 from test_app import TASK_DEFAULTS, isolated_env
@@ -51,33 +56,44 @@ def _write_exec(path, content):
 
 
 class _RecordingOTLPServer:
-    def __init__(self, *, status=200, response_body=b'{}', delay_sec=0.0):
+    def __init__(self, *, status=200, reason=None, headers=None, response_body=b'{}', delay_sec=0.0):
         self.requests = []
         self.lock = threading.Lock()
         self.status = status
+        self.reason = reason
+        self.headers = dict(headers or {})
         self.response_body = response_body
         self.delay_sec = delay_sec
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
+            def _handle(self, method):
                 length = int(self.headers.get('Content-Length') or 0)
                 raw = self.rfile.read(length) if length > 0 else b''
                 if parent.delay_sec > 0:
                     time.sleep(parent.delay_sec)
                 with parent.lock:
                     parent.requests.append({
+                        'method': method,
                         'path': self.path,
                         'content_type': self.headers.get('Content-Type'),
-                        'body': json.loads(raw.decode('utf-8')) if raw else None,
+                        'body': json.loads(raw.decode('utf-8')) if raw and method == 'POST' else None,
                     })
-                self.send_response(parent.status)
+                self.send_response(parent.status, parent.reason)
+                for hk, hv in parent.headers.items():
+                    self.send_header(hk, hv)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(parent.response_body)))
                 self.end_headers()
                 if parent.response_body:
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                         self.wfile.write(parent.response_body)
+
+            def do_POST(self):
+                self._handle('POST')
+
+            def do_GET(self):
+                self._handle('GET')
 
             def log_message(self, format, *args):
                 pass
@@ -170,6 +186,8 @@ class OTelMetricsTests(unittest.TestCase):
     def test_timeout_constant_is_bounded_within_two_seconds(self):
         self.assertGreater(OTEL_HTTP_TIMEOUT_SEC, 0.0)
         self.assertLessEqual(OTEL_HTTP_TIMEOUT_SEC, 2.0)
+        self.assertGreater(OTEL_EXPORT_DEADLINE_SEC, 0.0)
+        self.assertLessEqual(OTEL_EXPORT_DEADLINE_SEC, 2.0)
 
     def test_payload_shape_and_single_post_for_tick_metrics(self):
         server = _RecordingOTLPServer()
@@ -237,9 +255,10 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(check_dur['histogram']['aggregationTemporality'], 1)
         dur_checks = {_attrs_dict(dp['attributes'])['check']: dp for dp in check_dur['histogram']['dataPoints']}
         self.assertEqual(set(dur_checks), {'c_fired', 'c_silent', 'c_fail'})
+        expected_bounds = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
         for dp in dur_checks.values():
-            self.assertEqual(dp['explicitBounds'], list(OTEL_DURATION_BUCKETS))
-            self.assertEqual(len(dp['bucketCounts']), len(OTEL_DURATION_BUCKETS) + 1)
+            self.assertEqual(dp['explicitBounds'], expected_bounds)
+            self.assertEqual(len(dp['bucketCounts']), len(expected_bounds) + 1)
             self.assertEqual(sum(int(c) for c in dp['bucketCounts']), int(dp['count']))
             self.assertEqual(int(dp['count']), 1)
 
@@ -351,8 +370,192 @@ class OTelMetricsTests(unittest.TestCase):
             metrics = _metrics_by_name(req['body'])
             self.assertIn('cue.tick.runs', metrics)
             self.assertIn('cue.tick.duration', metrics)
-            statuses.append(_attrs_dict(metrics['cue.tick.runs']['sum']['dataPoints'][0]['attributes'])['status'])
+            run_dps = metrics['cue.tick.runs']['sum']['dataPoints']
+            self.assertEqual(len(run_dps), 1)
+            self.assertEqual(int(run_dps[0]['asInt']), 1)
+            dur_dps = metrics['cue.tick.duration']['histogram']['dataPoints']
+            self.assertEqual(len(dur_dps), 1)
+            self.assertEqual(int(dur_dps[0]['count']), 1)
+            statuses.append(_attrs_dict(run_dps[0]['attributes'])['status'])
         self.assertEqual(statuses, ['config_error', 'aborted', 'failed', 'skipped'])
+
+    def test_histogram_bucket_assignment_with_nonzero_durations(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        self._commit_config(
+            '[[checks]]\nname = "c_03"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n'
+            '[[checks]]\nname = "c_7"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        clock = _FakeClock()
+
+        def timed_run_check(chk, *args, **kwargs):
+            clock.advance(0.3 if chk['name'] == 'c_03' else 7.0)
+            return (0, b'', b'', False, False)
+
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}), \
+                mock.patch('app.run_check_command', side_effect=timed_run_check):
+            body, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=clock.now, mono_fn=clock.monotonic,
+                tick_budget=60.0,
+                deliver_fn=lambda c, t: True,
+            )
+
+        self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(len(server.requests), 1)
+        metrics = _metrics_by_name(server.requests[0]['body'])
+        expected_bounds = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
+
+        dur_dps = {_attrs_dict(dp['attributes'])['check']: dp
+                   for dp in metrics['cue.check.duration']['histogram']['dataPoints']}
+        self.assertEqual(dur_dps['c_03']['explicitBounds'], expected_bounds)
+        self.assertAlmostEqual(dur_dps['c_03']['sum'], 0.3, places=6)
+        self.assertAlmostEqual(dur_dps['c_03']['min'], 0.3, places=6)
+        self.assertAlmostEqual(dur_dps['c_03']['max'], 0.3, places=6)
+        self.assertEqual(dur_dps['c_03']['bucketCounts'], ['0', '1', '0', '0', '0', '0', '0', '0', '0', '0', '0'])
+
+        self.assertEqual(dur_dps['c_7']['explicitBounds'], expected_bounds)
+        self.assertAlmostEqual(dur_dps['c_7']['sum'], 7.0, places=6)
+        self.assertEqual(dur_dps['c_7']['bucketCounts'], ['0', '0', '0', '0', '0', '1', '0', '0', '0', '0', '0'])
+
+        tick_dp = metrics['cue.tick.duration']['histogram']['dataPoints'][0]
+        self.assertEqual(tick_dp['explicitBounds'], expected_bounds)
+        self.assertAlmostEqual(tick_dp['sum'], 7.3, places=6)
+        self.assertEqual(tick_dp['bucketCounts'], ['0', '0', '0', '0', '0', '1', '0', '0', '0', '0', '0'])
+
+        # Boundary inclusivity (<= bound) and overflow (> 300.0) across multiple samples
+        batch = _OTelMetricsBatch({'url': server.endpoint + '/v1/metrics', 'service_name': 'cue'})
+        for sample in (0.1, 0.5, 300.0, 301.0):
+            batch.record_histogram('cue.check.duration', sample, {'check': 'c_bounds'}, unit='s')
+        b_metrics = _metrics_by_name(batch.build_payload())
+        b_dp = b_metrics['cue.check.duration']['histogram']['dataPoints'][0]
+        self.assertEqual(b_dp['explicitBounds'], expected_bounds)
+        self.assertEqual(b_dp['bucketCounts'], ['1', '1', '0', '0', '0', '0', '0', '0', '0', '1', '1'])
+
+    def test_stagnation_tick_emits_tasks_created_with_source_stagnation(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        Store(self.db)
+        ensure_check_schema(self.db)
+        self._commit_config(
+            'checks = []\n[task_stagnation]\nenabled = true\nthreshold_seconds = 7200\n',
+        )
+
+        old_iso = '2023-11-14T20:00:00.000000+00:00'
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                    created_at, updated_at, machine, kind, done_when)
+                   VALUES('old-ev', 'old event', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'monitor', 'done')''',
+                (old_iso, old_iso),
+            )
+            conn.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
+                                           notified_at, last_wake_attempt_at, created_at)
+                   VALUES('old-ev', 'c1', 'event', '', 's1', 0, ?, ?, ?)''',
+                (old_iso, old_iso, old_iso),
+            )
+
+        clock = _FakeClock(wall=1_700_000_000.0, mono=100.0)
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}):
+            body, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=clock.now, mono_fn=clock.monotonic,
+                deliver_fn=lambda c, t: True,
+            )
+
+        self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(len(server.requests), 1)
+        metrics = _metrics_by_name(server.requests[0]['body'])
+        self.assertIn('cue.tasks.created', metrics)
+        dps = metrics['cue.tasks.created']['sum']['dataPoints']
+        stag_dps = [dp for dp in dps if _attrs_dict(dp['attributes']) == {'kind': 'monitor', 'source': 'stagnation'}]
+        self.assertEqual(len(stag_dps), 1)
+        self.assertEqual(int(stag_dps[0]['asInt']), 1)
+
+    def test_post_launch_aborted_check_emits_check_runs_aborted(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        self._commit_config(
+            '[[checks]]\nname = "c_slow"\ninterval = 60\ncommand = "scripts/slow.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/slow.sh': '#!/bin/sh\nsleep 5\n'},
+        )
+
+        # tick_budget=4.5, finalize_reserve=0.2, commit_reserve=0.5, kill_grace=0.1
+        # -> end_work_deadline=4.3, commit_start_deadline=3.8, cleanup_reserve=1.6, exec_deadline=2.2
+        real_origin = [None]
+
+        def mono_fn():
+            if real_origin[0] is None:
+                return 0.0
+            return 1.9 + (time.monotonic() - real_origin[0])
+
+        def wrapped_run_check(chk, *args, **kwargs):
+            real_origin[0] = time.monotonic()
+            return run_check_command(chk, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}), \
+                mock.patch('app.run_check_command', side_effect=wrapped_run_check):
+            body, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=lambda: 1_700_000_000.0,
+                mono_fn=mono_fn,
+                tick_budget=4.5,
+                finalize_reserve=0.2,
+                commit_reserve=0.5,
+                kill_grace=0.1,
+                deliver_fn=lambda c, t: True,
+            )
+
+        self.assertEqual((rc, body['status']), (0, 'aborted'))
+        self.assertEqual(len(server.requests), 1)
+        metrics = _metrics_by_name(server.requests[0]['body'])
+        run_dps = metrics['cue.check.runs']['sum']['dataPoints']
+        self.assertEqual(len(run_dps), 1)
+        self.assertEqual(_attrs_dict(run_dps[0]['attributes']), {'check': 'c_slow', 'outcome': 'aborted'})
+        self.assertEqual(int(run_dps[0]['asInt']), 1)
+        dur_dps = metrics['cue.check.duration']['histogram']['dataPoints']
+        self.assertEqual(len(dur_dps), 1)
+        self.assertEqual(_attrs_dict(dur_dps[0]['attributes']), {'check': 'c_slow'})
+        self.assertEqual(int(dur_dps[0]['count']), 1)
+
+    def test_commit_failure_records_check_duration_and_failed_tick(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        self._commit_config(
+            '[[checks]]\nname = "c_ok"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        clock = _FakeClock()
+
+        def advance_check(*args, **kwargs):
+            clock.advance(0.4)
+            return (0, b'', b'', False, False)
+
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}), \
+                mock.patch('app.run_check_command', side_effect=advance_check), \
+                mock.patch('app._commit_check_run_with_retry', side_effect=sqlite3.OperationalError('database is locked')), \
+                contextlib.redirect_stderr(err_buf):
+            body, rc = run_check_tick(
+                self.db, self.config,
+                now_fn=clock.now, mono_fn=clock.monotonic,
+                deliver_fn=lambda c, t: True,
+            )
+
+        self.assertEqual((rc, body['status']), (1, 'failed'))
+        self.assertEqual(len(server.requests), 1)
+        metrics = _metrics_by_name(server.requests[0]['body'])
+        self.assertNotIn('cue.check.runs', metrics)
+        self.assertIn('cue.check.duration', metrics)
+        dur_dp = metrics['cue.check.duration']['histogram']['dataPoints'][0]
+        self.assertEqual(_attrs_dict(dur_dp['attributes']), {'check': 'c_ok'})
+        self.assertEqual(int(dur_dp['count']), 1)
+        self.assertAlmostEqual(dur_dp['sum'], 0.4, places=6)
+        tick_dp = metrics['cue.tick.runs']['sum']['dataPoints'][0]
+        self.assertEqual(_attrs_dict(tick_dp['attributes']), {'status': 'failed'})
+        self.assertEqual(int(tick_dp['asInt']), 1)
 
     def test_disabled_invariance_makes_zero_http_requests_and_matches_output(self):
         self._commit_config(
@@ -360,7 +563,8 @@ class OTelMetricsTests(unittest.TestCase):
             {'scripts/ok.sh': '#!/bin/sh\nprintf \'{"key":"k1","title":"Ev","body":"b"}\\n\'\n'},
         )
 
-        with mock.patch('urllib.request.urlopen') as mock_urlopen:
+        with mock.patch('urllib.request.urlopen') as mock_urlopen, \
+                mock.patch('urllib.request.OpenerDirector.open') as mock_opener_open:
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
                 body, rc = run_check_tick(
@@ -372,10 +576,12 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertEqual((rc, body['status']), (0, 'ok'))
             self.assertEqual(err_buf.getvalue(), '')
             mock_urlopen.assert_not_called()
+            mock_opener_open.assert_not_called()
 
             task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-disabled', 'title': 'Task'})
             self.assertEqual(task['id'], 't-disabled')
             mock_urlopen.assert_not_called()
+            mock_opener_open.assert_not_called()
 
         # Also verify CLI output invariance with and without empty endpoint
         res_unset = subprocess.run(
@@ -588,17 +794,186 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(task['id'], 't-bad-url')
         self.assertIn('warning:', err_buf.getvalue())
 
-    def test_response_body_is_not_buffered_into_memory(self):
-        import http.client
-        server = _RecordingOTLPServer(status=200, response_body=b'{"partialSuccess":{}}')
+    def test_response_body_read_is_always_bounded(self):
+        large_body = b'{' + (b' ' * (OTEL_RESPONSE_MAX_BYTES + 4096)) + b'}'
+        server = _RecordingOTLPServer(status=200, response_body=large_body)
         self.addCleanup(server.close)
 
-        with mock.patch.object(http.client.HTTPResponse, 'read', side_effect=AssertionError('response.read must not be called')), \
-                mock.patch('urllib.request.urlopen', wraps=urllib.request.urlopen) as spy_open:
-            with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}):
-                Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-resp', 'title': 'Resp'})
-        self.assertEqual(spy_open.call_count, 1)
+        read_sizes = []
+        read_lengths = []
+        orig_read = http.client.HTTPResponse.read
+
+        def spy_read(resp_self, amt=None):
+            read_sizes.append(amt)
+            data = orig_read(resp_self, amt)
+            read_lengths.append(len(data))
+            return data
+
+        with mock.patch.object(http.client.HTTPResponse, 'read', autospec=True, side_effect=spy_read), \
+                mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}):
+            task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-resp', 'title': 'Resp'})
+
+        self.assertEqual(task['id'], 't-resp')
         self.assertEqual(len(server.requests), 1)
+        self.assertTrue(read_sizes)
+        for amt in read_sizes:
+            self.assertIsNotNone(amt)
+            self.assertGreater(amt, 0)
+            self.assertLessEqual(amt, OTEL_RESPONSE_MAX_BYTES)
+        self.assertLessEqual(sum(read_lengths), OTEL_RESPONSE_MAX_BYTES)
+
+    def test_redirect_is_rejected_without_following_or_reading_body(self):
+        target_server = _RecordingOTLPServer(status=200, response_body=b'{}')
+        self.addCleanup(target_server.close)
+        redirect_server = _RecordingOTLPServer(
+            status=302,
+            reason='Found',
+            headers={'Location': target_server.endpoint + '/stolen'},
+            response_body=b'R' * 131072,
+        )
+        self.addCleanup(redirect_server.close)
+
+        read_calls = []
+        orig_read = http.client.HTTPResponse.read
+
+        def spy_read(resp_self, amt=None):
+            read_calls.append(amt)
+            return orig_read(resp_self, amt)
+
+        err_buf = io.StringIO()
+        with mock.patch.object(http.client.HTTPResponse, 'read', autospec=True, side_effect=spy_read), \
+                mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': redirect_server.endpoint}), \
+                contextlib.redirect_stderr(err_buf):
+            task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-redir', 'title': 'Redirect'})
+
+        self.assertEqual(task['id'], 't-redir')
+        self.assertEqual(target_server.requests, [])
+        self.assertEqual(len(redirect_server.requests), 1)
+        self.assertEqual(redirect_server.requests[0]['method'], 'POST')
+        self.assertEqual(read_calls, [])
+        self.assertIn('warning:', err_buf.getvalue())
+        self.assertIn('302', err_buf.getvalue())
+
+    def test_export_hard_deadline_bounds_slow_open_and_warns(self):
+        stop_event = threading.Event()
+        self.addCleanup(stop_event.set)
+
+        def slow_open(*args, **kwargs):
+            stop_event.wait(OTEL_EXPORT_DEADLINE_SEC + 2.0)
+            return io.BytesIO(b'{}')
+
+        err_buf = io.StringIO()
+        t0 = time.monotonic()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=slow_open), \
+                mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}), \
+                contextlib.redirect_stderr(err_buf):
+            task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-deadline', 'title': 'Deadline'})
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(task['id'], 't-deadline')
+        self.assertLess(elapsed, OTEL_EXPORT_DEADLINE_SEC + 1.0)
+        self.assertIn('warning:', err_buf.getvalue())
+
+    def test_warning_suppresses_stderr_oserror_and_escapes_sensitive_and_server_strings(self):
+        class _BrokenStderr:
+            def write(self, _text):
+                raise BrokenPipeError('EPIPE')
+
+            def flush(self):
+                raise BrokenPipeError('EPIPE')
+
+        # Broken stderr must never fail committed task add or tick
+        bad_server = _RecordingOTLPServer(status=500, reason='Server\x1b[31mError')
+        self.addCleanup(bad_server.close)
+        with mock.patch('sys.stderr', _BrokenStderr()):
+            with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://user:secret@badhost:badport'}):
+                t1 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-epipe-1', 'title': 'Epipe 1'})
+            with mock.patch.dict(os.environ, {
+                'OTEL_EXPORTER_OTLP_ENDPOINT': bad_server.endpoint,
+                'OTEL_EXPORTER_OTLP_PROTOCOL': 'grpc',
+            }):
+                t2 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-epipe-2', 'title': 'Epipe 2'})
+            with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': bad_server.endpoint}):
+                t3 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-epipe-3', 'title': 'Epipe 3'})
+        self.assertEqual((t1['id'], t2['id'], t3['id']), ('t-epipe-1', 't-epipe-2', 't-epipe-3'))
+
+        # Invalid endpoint masks userinfo and escapes via !r
+        err_ep = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://alice:secret-token@127.0.0.1:bad\nline'}), \
+                contextlib.redirect_stderr(err_ep):
+            Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-mask', 'title': 'Mask'})
+        ep_warn = err_ep.getvalue()
+        self.assertIn('warning:', ep_warn)
+        self.assertNotIn('secret-token', ep_warn)
+        self.assertEqual(len(ep_warn.strip().splitlines()), 1)
+
+        # HTTPError reason from server is escaped via !r (both real HTTP control char & synthetic newline)
+        err_http = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': bad_server.endpoint}), \
+                contextlib.redirect_stderr(err_http):
+            Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-reason', 'title': 'Reason'})
+        http_warn = err_http.getvalue()
+        self.assertIn('warning:', http_warn)
+        self.assertEqual(len(http_warn.strip().splitlines()), 1)
+        self.assertIn("'Server\\x1b[31mError'", http_warn)
+
+        err_http_nl = io.StringIO()
+        nl_error = urllib.error.HTTPError(
+            'http://127.0.0.1:4318/v1/metrics', 500, 'Server\nwarning: forged', {}, None,
+        )
+        with mock.patch('app._post_otlp_json', side_effect=nl_error), \
+                mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}), \
+                contextlib.redirect_stderr(err_http_nl):
+            Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-reason-nl', 'title': 'Reason NL'})
+        http_nl_warn = err_http_nl.getvalue()
+        self.assertIn('warning:', http_nl_warn)
+        self.assertEqual(len(http_nl_warn.strip().splitlines()), 1)
+        self.assertIn("'Server\\nwarning: forged'", http_nl_warn)
+
+    def test_partial_success_warning_and_empty_200_no_warning(self):
+        partial_server = _RecordingOTLPServer(
+            status=200,
+            response_body=json.dumps({
+                'partialSuccess': {'rejectedDataPoints': '1', 'errorMessage': 'bad\npoint'},
+            }).encode('utf-8'),
+        )
+        self.addCleanup(partial_server.close)
+
+        err_partial = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': partial_server.endpoint}), \
+                contextlib.redirect_stderr(err_partial):
+            t1 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-partial', 'title': 'Partial'})
+        self.assertEqual(t1['id'], 't-partial')
+        self.assertEqual(len(partial_server.requests), 1)
+        warn_text = err_partial.getvalue()
+        self.assertIn('warning:', warn_text)
+        self.assertIn('rejectedDataPoints=1', warn_text)
+        self.assertIn("'bad\\npoint'", warn_text)
+        self.assertEqual(len(warn_text.strip().splitlines()), 1)
+
+        # 200 with empty body -> no warning
+        empty_server = _RecordingOTLPServer(status=200, response_body=b'')
+        self.addCleanup(empty_server.close)
+        err_empty = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': empty_server.endpoint}), \
+                contextlib.redirect_stderr(err_empty):
+            t2 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-empty-200', 'title': 'Empty'})
+        self.assertEqual(t2['id'], 't-empty-200')
+        self.assertEqual(len(empty_server.requests), 1)
+        self.assertEqual(err_empty.getvalue(), '')
+
+        # 200 with rejectedDataPoints == 0 -> no warning
+        zero_server = _RecordingOTLPServer(
+            status=200,
+            response_body=b'{"partialSuccess":{"rejectedDataPoints":"0"}}',
+        )
+        self.addCleanup(zero_server.close)
+        err_zero = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': zero_server.endpoint}), \
+                contextlib.redirect_stderr(err_zero):
+            t3 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-zero-200', 'title': 'Zero'})
+        self.assertEqual(t3['id'], 't-zero-200')
+        self.assertEqual(err_zero.getvalue(), '')
 
 
 if __name__ == '__main__':
