@@ -1,0 +1,400 @@
+//! ISO-8601 timestamp parsing equivalent to `app.py::_parse_iso_ts`.
+//!
+//! The core does not read the clock. Callers pass `tick_started_ts` and row
+//! values in; this module only converts the stored ISO strings to epoch
+//! seconds (`f64`, matching Python's `datetime.timestamp()`).
+
+use std::fmt;
+
+/// UTC microseconds for `0001-01-01T00:00:00Z` (`datetime.min` in UTC).
+const MIN_UTC_MICROS: i64 = -62_135_596_800_000_000;
+/// UTC microseconds for `9999-12-31T23:59:59.999999Z` (`datetime.max` in UTC).
+const MAX_UTC_MICROS: i64 = 253_402_300_799_999_999;
+
+/// Raised when a stored timestamp cannot be parsed. In Python this would be
+/// an exception escaping `_parse_iso_ts`; here it is an explicit error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampError {
+    pub input: String,
+}
+
+impl fmt::Display for TimestampError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid ISO-8601 timestamp {:?}", self.input)
+    }
+}
+
+impl std::error::Error for TimestampError {}
+
+/// Parse an ISO-8601 timestamp into epoch seconds.
+///
+/// Supports the forms produced by `datetime.isoformat()`:
+/// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`,
+/// optional fractional seconds (`.` or `,`), and an optional `Z` or
+/// `±HH`, `±HHMM`, `±HH:MM` offset, optionally followed by offset seconds and
+/// a fraction. A missing offset is treated as UTC, matching a naive
+/// `datetime.fromisoformat()` value interpreted in UTC by the existing code.
+pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
+    let err = || TimestampError {
+        input: value.to_string(),
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() < 10 {
+        return Err(err());
+    }
+
+    let year = parse_digits(&bytes[0..4]).ok_or_else(err)? as i64;
+    // datetime.MINYEAR is 1, so Python rejects year zero.
+    if year < 1 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(err());
+    }
+    let month = parse_digits(&bytes[5..7]).ok_or_else(err)?;
+    let day = parse_digits(&bytes[8..10]).ok_or_else(err)?;
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return Err(err());
+    }
+
+    let mut index = 10;
+    let mut hour = 0u32;
+    let mut minute = 0u32;
+    let mut second = 0u32;
+    let mut time_micros = 0u32;
+    let mut offset_micros = 0i64;
+
+    if index < bytes.len() {
+        if !matches!(bytes[index], b'T' | b't' | b' ') {
+            return Err(err());
+        }
+        index += 1;
+
+        // HH:MM
+        if index + 5 > bytes.len() || bytes[index + 2] != b':' {
+            return Err(err());
+        }
+        hour = parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+        minute = parse_digits(&bytes[index + 3..index + 5]).ok_or_else(err)?;
+        index += 5;
+
+        // :SS
+        if index < bytes.len() && bytes[index] == b':' {
+            if index + 3 > bytes.len() {
+                return Err(err());
+            }
+            second = parse_digits(&bytes[index + 1..index + 3]).ok_or_else(err)?;
+            index += 3;
+        }
+
+        // .ffffff or ,ffffff
+        time_micros = parse_fraction(bytes, &mut index).ok_or_else(err)?;
+
+        // Optional timezone offset.
+        if index < bytes.len() {
+            match bytes[index] {
+                b'Z' => {
+                    index += 1;
+                }
+                sign @ (b'+' | b'-') => {
+                    let negative = sign == b'-';
+                    index += 1;
+                    if index + 2 > bytes.len() {
+                        return Err(err());
+                    }
+                    let offset_hour =
+                        parse_digits(&bytes[index..index + 2]).ok_or_else(err)? as i64;
+                    index += 2;
+
+                    let mut offset_minute = 0u32;
+                    let mut offset_second = 0u32;
+                    if index < bytes.len() && bytes[index] == b':' {
+                        index += 1;
+                        if index + 2 > bytes.len() {
+                            return Err(err());
+                        }
+                        offset_minute =
+                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                        index += 2;
+                        if index < bytes.len() && bytes[index] == b':' {
+                            index += 1;
+                            if index + 2 > bytes.len() {
+                                return Err(err());
+                            }
+                            offset_second =
+                                parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                            index += 2;
+                        }
+                    } else if index < bytes.len() && bytes[index].is_ascii_digit() {
+                        if index + 2 > bytes.len() {
+                            return Err(err());
+                        }
+                        offset_minute =
+                            parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                        index += 2;
+                        if index < bytes.len() && bytes[index].is_ascii_digit() {
+                            if index + 2 > bytes.len() {
+                                return Err(err());
+                            }
+                            offset_second =
+                                parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                            index += 2;
+                        }
+                    }
+
+                    let parsed_offset_fraction =
+                        parse_fraction(bytes, &mut index).ok_or_else(err)?;
+                    if offset_hour > 23 || offset_minute > 59 || offset_second > 59 {
+                        return Err(err());
+                    }
+                    // CPython 3.12 (gh-152079) ignores the offset fraction when
+                    // the offset's hour, minute and second are all zero.
+                    let offset_fraction =
+                        if offset_hour == 0 && offset_minute == 0 && offset_second == 0 {
+                            0
+                        } else {
+                            parsed_offset_fraction
+                        };
+                    let magnitude = (offset_hour * 3600
+                        + i64::from(offset_minute) * 60
+                        + i64::from(offset_second))
+                        * 1_000_000
+                        + i64::from(offset_fraction);
+                    offset_micros = if negative { -magnitude } else { magnitude };
+                }
+                _ => return Err(err()),
+            }
+        }
+
+        if index != bytes.len() {
+            return Err(err());
+        }
+    }
+
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(err());
+    }
+
+    let days = days_from_civil(year, month as i64, day as i64);
+    let seconds_of_day = i64::from(hour * 3600 + minute * 60 + second);
+    // Compute signed epoch microseconds first, then divide once. This keeps
+    // equality stable for timestamps just before the Unix epoch.
+    let total_micros =
+        (days * 86_400 + seconds_of_day) * 1_000_000 + i64::from(time_micros) - offset_micros;
+    if !(MIN_UTC_MICROS..=MAX_UTC_MICROS).contains(&total_micros) {
+        return Err(err());
+    }
+    Ok(total_micros as f64 / 1_000_000.0)
+}
+
+/// Parse an optional `.[0-9]+` or `,[0-9]+` fraction at `index` into
+/// microseconds. Returns `Some(0)` when there is no fraction.
+fn parse_fraction(bytes: &[u8], index: &mut usize) -> Option<u32> {
+    if *index >= bytes.len() || !(bytes[*index] == b'.' || bytes[*index] == b',') {
+        return Some(0);
+    }
+    *index += 1;
+    let start = *index;
+    while *index < bytes.len() && bytes[*index].is_ascii_digit() {
+        *index += 1;
+    }
+    if *index == start {
+        return None;
+    }
+    let digits = &bytes[start..*index];
+    let take = digits.len().min(6);
+    let mut value = 0u32;
+    for position in 0..6 {
+        let digit = if position < take {
+            u32::from(digits[position] - b'0')
+        } else {
+            0
+        };
+        value = value * 10 + digit;
+    }
+    Some(value)
+}
+
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+// Howard Hinnant's days_from_civil algorithm.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_epoch_with_microseconds_and_offset() {
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:00.000000+00:00"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:03.000000+00:00"), Ok(3.0));
+    }
+
+    #[test]
+    fn parses_zulu_and_fractional_seconds() {
+        assert_eq!(parse_iso_ts("2023-11-14T22:13:20Z"), Ok(1_700_000_000.0));
+        assert_eq!(
+            parse_iso_ts("1970-01-01T00:00:00.500000+00:00"),
+            Ok(0.5)
+        );
+    }
+
+    #[test]
+    fn applies_offsets() {
+        assert_eq!(parse_iso_ts("1970-01-01T01:00:00+01:00"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1969-12-31T23:00:00-01:00"), Ok(0.0));
+        // datetime.isoformat() can emit offset seconds/fractions.
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+00:00:30"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30.5+00:00:30.5"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+0000"), Ok(30.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030"), Ok(0.0));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030.5"), Ok(-0.5));
+    }
+
+    #[test]
+    fn gh152079_offset_fraction_is_ignored_when_offset_is_zero() {
+        // Measured against CPython 3.12.3: the offset fraction is ignored when
+        // the offset's hour, minute and second are all zero (gh-152079).
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20-00:00:00.5"),
+            Ok(1_700_000_000.0)
+        );
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20+00:00:00.5"),
+            Ok(1_700_000_000.0)
+        );
+        // A non-zero offset component keeps the fraction.
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20+01:00:00.5"),
+            Ok(1_699_996_399.5)
+        );
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20-00:00:30.5"),
+            Ok(1_700_000_030.5)
+        );
+    }
+
+    #[test]
+    fn keeps_pre_epoch_microsecond_equality() {
+        assert_eq!(
+            parse_iso_ts("1969-12-31T23:59:59.999998+00:00"),
+            Ok(-0.000002)
+        );
+    }
+
+    #[test]
+    fn rejects_year_zero() {
+        assert!(parse_iso_ts("0000-01-01T00:00:00+00:00").is_err());
+        assert_eq!(parse_iso_ts("0001-01-01T00:00:00+00:00"), Ok(-62_135_596_800.0));
+    }
+
+    #[test]
+    fn rejects_malformed_values() {
+        assert!(parse_iso_ts("nope").is_err());
+        assert!(parse_iso_ts("2023-13-01T00:00:00+00:00").is_err());
+        assert!(parse_iso_ts("2023-02-29T00:00:00+00:00").is_err());
+        assert!(parse_iso_ts("2023-11-14T24:00:00+00:00").is_err());
+        assert!(parse_iso_ts("2023-11-14T22:13:20+99:00").is_err());
+    }
+
+    #[test]
+    fn rejects_lowercase_z_but_accepts_lowercase_t_and_space() {
+        // CPython 3.12.3 fromisoformat accepts only uppercase 'Z', while both
+        // 't' and ' ' are valid date-time separators.
+        assert!(parse_iso_ts("2023-11-14T22:13:20z").is_err());
+        assert!(parse_iso_ts("2023-11-14t22:13:20z").is_err());
+        assert_eq!(parse_iso_ts("2023-11-14t22:13:20Z"), Ok(1_700_000_000.0));
+        assert_eq!(parse_iso_ts("2023-11-14 22:13:20Z"), Ok(1_700_000_000.0));
+    }
+
+    #[test]
+    fn enforces_utc_min_and_max_boundaries_after_offset_conversion() {
+        // Minimum UTC instant: 0001-01-01T00:00:00Z
+        assert_eq!(
+            parse_iso_ts("0001-01-01T00:00:00Z"),
+            Ok(-62_135_596_800.0)
+        );
+        assert_eq!(
+            parse_iso_ts("0001-01-01T01:00:00+01:00"),
+            Ok(-62_135_596_800.0)
+        );
+        assert!(parse_iso_ts("0001-01-01T00:00:00+01:00").is_err());
+        assert!(parse_iso_ts("0001-01-01T00:00:00+00:00:01").is_err());
+
+        // Maximum UTC instant: 9999-12-31T23:59:59.999999Z
+        assert_eq!(
+            parse_iso_ts("9999-12-31T23:59:59.999999Z"),
+            Ok(253_402_300_800.0)
+        );
+        assert_eq!(
+            parse_iso_ts("9999-12-31T22:59:59.999999-01:00"),
+            Ok(253_402_300_800.0)
+        );
+        assert!(parse_iso_ts("9999-12-31T23:59:59-01:00").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:00:00-01:00").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:59:59.999999-00:00:01").is_err());
+        // Zero HMS offset ignores its fraction per gh-152079, so this stays in range.
+        assert_eq!(
+            parse_iso_ts("9999-12-31T23:59:59.999999-00:00:00.000001"),
+            Ok(253_402_300_800.0)
+        );
+    }
+
+    #[test]
+    fn enforces_leap_year_rules() {
+        assert_eq!(parse_iso_ts("2020-02-29"), Ok(1_582_934_400.0));
+        assert_eq!(parse_iso_ts("2000-02-29"), Ok(951_782_400.0));
+        assert!(parse_iso_ts("1900-02-29").is_err());
+        assert!(parse_iso_ts("2100-02-29").is_err());
+    }
+
+    #[test]
+    fn parses_date_only_no_seconds_comma_fraction_truncation_and_naive_utc() {
+        // Date only
+        assert_eq!(parse_iso_ts("2023-11-14"), Ok(1_699_920_000.0));
+        // Without seconds
+        assert_eq!(parse_iso_ts("2023-11-14T22:13"), Ok(1_699_999_980.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13Z"), Ok(1_699_999_980.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13+09:00"), Ok(1_699_967_580.0));
+        // Comma decimal separator
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:00,500000+00:00"), Ok(0.5));
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:30,5+00:00:30,5"), Ok(0.0));
+        // 7+ digit fractions are truncated (not rounded) to microseconds
+        assert_eq!(
+            parse_iso_ts("1970-01-01T00:00:00.0000019+00:00"),
+            Ok(0.000001)
+        );
+        // Naive timestamps are treated as UTC
+        assert_eq!(parse_iso_ts("1970-01-01T00:00:00"), Ok(0.0));
+        assert_eq!(parse_iso_ts("2023-11-14T22:13:20"), Ok(1_700_000_000.0));
+    }
+}

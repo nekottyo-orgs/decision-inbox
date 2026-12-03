@@ -1,0 +1,4 @@
+/target/
+# The repository root ignores Cargo.lock globally; this workspace commits it
+# so CI can build with --locked.
+!Cargo.lock
