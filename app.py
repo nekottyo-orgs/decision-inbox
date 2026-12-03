@@ -2190,6 +2190,9 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
             skipped = _OTEL_EXPORT_SKIPPED
         else:
             _OTEL_EXPORT_IN_FLIGHT = True
+            # skip カウンタは export のエピソードごとに数え直す (新しい export が
+            # 開始できたら、次に固まったときの「初回 skip」で改めて warning を出すため)
+            _OTEL_EXPORT_SKIPPED = 0
             skipped = 0
     if skipped:
         # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す

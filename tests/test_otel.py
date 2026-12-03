@@ -953,15 +953,19 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertTrue(started.is_set())
             self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
 
-            # 2 回目: 前の export が live な間は開始せず skip として数える
+            # 2 回目: 前の export が live な間は開始せず skip として数え、初回 skip は warning を出す
             skipped_before = app_module._OTEL_EXPORT_SKIPPED
+            err_buf = io.StringIO()
             t0 = time.monotonic()
-            second = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
+            with contextlib.redirect_stderr(err_buf):
+                second = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
             elapsed = time.monotonic() - t0
             self.assertIsNone(second)
             self.assertLess(elapsed, 1.0)
             self.assertEqual(app_module._OTEL_EXPORT_SKIPPED, skipped_before + 1)
             self.assertEqual(post_mock.call_count, 1)
+            self.assertIn('OTel export skipped', err_buf.getvalue())
+            self.assertIn(f'total skipped: {skipped_before + 1}', err_buf.getvalue())
 
             # worker が実際に終わればガードは解放され、次の export は通常どおり走る
             release.set()
@@ -986,6 +990,26 @@ class OTelMetricsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
         # start 失敗でガードが残らず、次の export が通常どおり実行されること
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        with mock.patch.object(app_module, '_post_otlp_json', return_value=None) as post_mock:
+            result = app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        self.assertIsNone(result)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+    def test_export_thread_constructor_failure_resets_in_flight_guard(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(threading.Thread, '__init__', side_effect=RuntimeError('ctor failed')):
+            with self.assertRaises(RuntimeError):
+                app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        # Thread 生成失敗でもガードが残らず、次の export が通常どおり実行されること
         self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
         with mock.patch.object(app_module, '_post_otlp_json', return_value=None) as post_mock:
             result = app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
