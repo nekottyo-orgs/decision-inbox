@@ -794,6 +794,32 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(task['id'], 't-bad-url')
         self.assertIn('warning:', err_buf.getvalue())
 
+    def test_endpoint_with_userinfo_is_rejected_at_config_without_sending_or_leaking_password(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        server_with_userinfo = server.endpoint.replace('http://', 'http://alice:s3cr3t@', 1)
+
+        cases = (
+            ('t-userinfo-noport', 'http://alice:s3cr3t@collector', ('alice', 's3cr3t')),
+            ('t-userinfo-passonly', 'http://:s3cr3t@collector', ('s3cr3t',)),
+            ('t-userinfo-useronly', 'http://alice@collector', ('alice',)),
+            ('t-userinfo-port', server_with_userinfo, ('alice', 's3cr3t')),
+        )
+        for task_id, endpoint, secrets in cases:
+            err_buf = io.StringIO()
+            with mock.patch('urllib.request.OpenerDirector.open') as open_mock, \
+                    mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}), \
+                    contextlib.redirect_stderr(err_buf):
+                task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': task_id, 'title': 'Userinfo'})
+            self.assertEqual(task['id'], task_id)
+            open_mock.assert_not_called()
+            warn_text = err_buf.getvalue()
+            self.assertIn('warning:', warn_text)
+            self.assertIn('***@', warn_text)
+            for secret in secrets:
+                self.assertNotIn(secret, warn_text)
+        self.assertEqual(server.requests, [])
+
     def test_response_body_read_is_always_bounded(self):
         large_body = b'{' + (b' ' * (OTEL_RESPONSE_MAX_BYTES + 4096)) + b'}'
         server = _RecordingOTLPServer(status=200, response_body=large_body)
@@ -897,6 +923,23 @@ class OTelMetricsTests(unittest.TestCase):
                 t3 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-epipe-3', 'title': 'Epipe 3'})
         self.assertEqual((t1['id'], t2['id'], t3['id']), ('t-epipe-1', 't-epipe-2', 't-epipe-3'))
 
+        # Closed stderr (ValueError) and ASCII stderr (UnicodeEncodeError) must never propagate
+        closed_stderr = io.StringIO()
+        closed_stderr.close()
+        with mock.patch('sys.stderr', closed_stderr), \
+                mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': bad_server.endpoint}):
+            t_closed = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-closed-stderr', 'title': 'Closed stderr'})
+        self.assertEqual(t_closed['id'], 't-closed-stderr')
+
+        ascii_stderr = io.TextIOWrapper(io.BytesIO(), encoding='ascii')
+        with mock.patch('sys.stderr', ascii_stderr), \
+                mock.patch.dict(os.environ, {
+                    'OTEL_EXPORTER_OTLP_ENDPOINT': bad_server.endpoint,
+                    'OTEL_EXPORTER_OTLP_PROTOCOL': '非対応',
+                }):
+            t_ascii = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-ascii-stderr', 'title': 'ASCII stderr'})
+        self.assertEqual(t_ascii['id'], 't-ascii-stderr')
+
         # Invalid endpoint masks userinfo and escapes via !r
         err_ep = io.StringIO()
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://alice:secret-token@127.0.0.1:bad\nline'}), \
@@ -974,6 +1017,20 @@ class OTelMetricsTests(unittest.TestCase):
             t3 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-zero-200', 'title': 'Zero'})
         self.assertEqual(t3['id'], 't-zero-200')
         self.assertEqual(err_zero.getvalue(), '')
+
+        # 200 with rejectedDataPoints == 1e400 (Infinity) -> OverflowError ignored, no export failure warning
+        inf_server = _RecordingOTLPServer(
+            status=200,
+            response_body=b'{"partialSuccess":{"rejectedDataPoints":1e400,"errorMessage":"ignored"}}',
+        )
+        self.addCleanup(inf_server.close)
+        err_inf = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': inf_server.endpoint}), \
+                contextlib.redirect_stderr(err_inf):
+            t4 = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-inf-200', 'title': 'Inf'})
+        self.assertEqual(t4['id'], 't-inf-200')
+        self.assertEqual(len(inf_server.requests), 1)
+        self.assertEqual(err_inf.getvalue(), '')
 
 
 if __name__ == '__main__':

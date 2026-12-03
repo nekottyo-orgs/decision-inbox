@@ -2061,7 +2061,7 @@ OTEL_SCOPE_NAME = 'cue'
 
 
 def _otel_warn(message):
-    with suppress(OSError):
+    with suppress(OSError, ValueError):
         print(f'warning: {message}', file=sys.stderr)
 
 
@@ -2091,6 +2091,8 @@ def _otel_config_from_env():
         parsed = urlsplit(metrics_url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             raise ValueError('invalid scheme or host')
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError('userinfo is not allowed')
         parsed.port
     except ValueError:
         _otel_warn(
@@ -2142,7 +2144,7 @@ def _parse_otlp_partial_success_warning(raw_body):
         return None
     try:
         rejected = int(rejected_raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if rejected <= 0:
         return None
