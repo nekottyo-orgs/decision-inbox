@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.11](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.10...v0.0.11) - 2026-12-03
+
+- fix: OTel export ガードの polish (PR #90 の cross-check should/nit 対応) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/92
+
 ## [v0.0.10](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.9...v0.0.10) - 2026-12-03
 
 - feat: Cue に OTel 設定と OTLP メトリクス出力を追加する (agents #851) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/90
