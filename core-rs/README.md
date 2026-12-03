@@ -245,11 +245,17 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - ISO-8601 パーサは `datetime.isoformat()` が生成する形式
   (`YYYY-MM-DD`、`T`/空白区切り、任意の秒・小数秒、`Z`/`±HH[:MM[:SS[.ffffff]]]`)
   を対象とする。週日付・序数日付など Python の拡張形式は対象外。
+- offset 小数秒の契約は本番 CPython 3.12 (gh-152079) に合わせる: offset の
+  時・分・秒がすべて 0 のときは小数秒を無視し、それ以外では適用する。
 - 保存値が不正な時刻文字列だった場合は Python と同じく判断不能として `Err` を返す。
   NULL とは区別する。
 - 未知フィールドの扱いだけは `serde_json` の制約で Python より厳しい:
   無視されるフィールド内の lone surrogate や 128 段を超えるネストは
   パース時に拒否され、stdout 全体が不正になる。`title` / `body` / `key` の
   検証結果や、受理された行のイベント内容には影響しない (fail-closed 側)。
+- 同じ制限はキー重複で上書きされる保持フィールドの値にも及ぶ。
+  `{"title":"\ud800","title":"valid","body":"b"}` は Python では後勝ちで
+  受理されるが、Rust は上書きされる側の lone surrogate をパース時に拒否する
+  ため行全体が不正になる (`invalid_json`)。
 - JSON オブジェクト内のキー重複は後勝ちで Python と一致する。
   `1e400` のような f64 範囲外の未知数値も受理する。

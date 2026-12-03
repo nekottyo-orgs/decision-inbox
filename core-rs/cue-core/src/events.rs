@@ -333,6 +333,18 @@ mod tests {
     }
 
     #[test]
+    fn c3_duplicate_key_with_lone_surrogate_in_overwritten_value_is_rejected() {
+        // Python's json.loads accepts this: the later "valid" title wins and
+        // the overwritten lone surrogate never reaches validation. serde_json
+        // rejects the surrogate before last-wins applies, so Rust fails closed.
+        let stdout = b"{\"title\":\"\\ud800\",\"title\":\"valid\",\"body\":\"b\"}\n";
+        assert_eq!(
+            parse_check_jsonl(stdout),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+    }
+
+    #[test]
     fn c3_empty_or_whitespace_only_stdout_is_valid_and_empty() {
         assert_eq!(parse_check_jsonl(b""), Ok(vec![]));
         assert_eq!(parse_check_jsonl(b"\n \n\t\r\n \t"), Ok(vec![]));

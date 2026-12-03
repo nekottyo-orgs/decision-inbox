@@ -134,10 +134,19 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
                         }
                     }
 
-                    let offset_fraction = parse_fraction(bytes, &mut index).ok_or_else(err)?;
+                    let parsed_offset_fraction =
+                        parse_fraction(bytes, &mut index).ok_or_else(err)?;
                     if offset_hour > 23 || offset_minute > 59 || offset_second > 59 {
                         return Err(err());
                     }
+                    // CPython 3.12 (gh-152079) ignores the offset fraction when
+                    // the offset's hour, minute and second are all zero.
+                    let offset_fraction =
+                        if offset_hour == 0 && offset_minute == 0 && offset_second == 0 {
+                            0
+                        } else {
+                            parsed_offset_fraction
+                        };
                     let magnitude = (offset_hour * 3600
                         + i64::from(offset_minute) * 60
                         + i64::from(offset_second))
@@ -261,6 +270,29 @@ mod tests {
         assert_eq!(parse_iso_ts("1970-01-01T00:00:30+0000"), Ok(30.0));
         assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030"), Ok(0.0));
         assert_eq!(parse_iso_ts("1970-01-01T00:00:30+000030.5"), Ok(-0.5));
+    }
+
+    #[test]
+    fn gh152079_offset_fraction_is_ignored_when_offset_is_zero() {
+        // Measured against CPython 3.12.3: the offset fraction is ignored when
+        // the offset's hour, minute and second are all zero (gh-152079).
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20-00:00:00.5"),
+            Ok(1_700_000_000.0)
+        );
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20+00:00:00.5"),
+            Ok(1_700_000_000.0)
+        );
+        // A non-zero offset component keeps the fraction.
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20+01:00:00.5"),
+            Ok(1_699_996_399.5)
+        );
+        assert_eq!(
+            parse_iso_ts("2023-11-14T22:13:20-00:00:30.5"),
+            Ok(1_700_000_030.5)
+        );
     }
 
     #[test]
