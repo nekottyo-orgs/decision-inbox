@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.10](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.9...v0.0.10) - 2026-12-03
+
+- feat: Cue に OTel 設定と OTLP メトリクス出力を追加する (agents #851) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/90
+
 ## [v0.0.9](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.8...v0.0.9) - 2026-12-02
 
 - docs: tick 意味論コアの棚卸しと境界を文書化する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/84
