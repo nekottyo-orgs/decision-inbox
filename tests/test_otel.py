@@ -953,15 +953,19 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertTrue(started.is_set())
             self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
 
-            # 2 回目: 前の export が live な間は開始せず skip として数える
+            # 2 回目: 前の export が live な間は開始せず skip として数え、初回 skip は warning を出す
             skipped_before = app_module._OTEL_EXPORT_SKIPPED
+            err_buf = io.StringIO()
             t0 = time.monotonic()
-            second = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
+            with contextlib.redirect_stderr(err_buf):
+                second = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
             elapsed = time.monotonic() - t0
             self.assertIsNone(second)
             self.assertLess(elapsed, 1.0)
             self.assertEqual(app_module._OTEL_EXPORT_SKIPPED, skipped_before + 1)
             self.assertEqual(post_mock.call_count, 1)
+            self.assertIn('OTel export skipped', err_buf.getvalue())
+            self.assertIn(f'skipped in current episode: {skipped_before + 1}', err_buf.getvalue())
 
             # worker が実際に終わればガードは解放され、次の export は通常どおり走る
             release.set()
@@ -972,6 +976,104 @@ class OTelMetricsTests(unittest.TestCase):
             third = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
             self.assertIsNone(third)
             self.assertEqual(post_mock.call_count, 2)
+
+    def test_export_skip_warning_throttle_and_episode_reset(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        app_module._OTEL_EXPORT_SKIPPED = 0
+
+        holder = {'block': True, 'release': threading.Event()}
+        self.addCleanup(holder['release'].set)
+
+        def controlled_post(url, body, *, timeout):
+            if holder['block']:
+                holder['release'].wait(timeout=10.0)
+            return None
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(app_module, '_post_otlp_json', side_effect=controlled_post):
+            # エピソード 1: worker が受け口側でブロックされ続ける
+            with self.assertRaises(TimeoutError):
+                app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=0.3)
+            self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+            def skip():
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    result = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0)
+                self.assertIsNone(result)
+                return err_buf.getvalue()
+
+            # 1 回目の skip は warning、2 回目は出ず、100 回目で再び出る (throttle)
+            self.assertIn('skipped in current episode: 1', skip())
+            self.assertNotIn('OTel export skipped', skip())
+            for _ in range(97):
+                skip()
+            self.assertEqual(app_module._OTEL_EXPORT_SKIPPED, 99)
+            self.assertIn('skipped in current episode: 100', skip())
+
+            # worker が終われば次の export が走り、カウンタはエピソード単位でリセットされる
+            holder['release'].set()
+            wait_until = time.monotonic() + 5.0
+            while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+                time.sleep(0.01)
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            holder['block'] = False
+            self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0))
+            self.assertEqual(app_module._OTEL_EXPORT_SKIPPED, 0)
+
+            # エピソード 2: 再び固まれば、初回 skip で改めて warning が出る
+            holder['block'] = True
+            holder['release'] = threading.Event()
+            self.addCleanup(holder['release'].set)
+            with self.assertRaises(TimeoutError):
+                app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=0.3)
+            self.assertIn('skipped in current episode: 1', skip())
+            holder['release'].set()
+
+    def test_export_thread_start_failure_resets_in_flight_guard(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError('start failed')):
+            with self.assertRaises(RuntimeError):
+                app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        # start 失敗でガードが残らず、次の export が通常どおり実行されること
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        with mock.patch.object(app_module, '_post_otlp_json', return_value=None) as post_mock:
+            result = app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        self.assertIsNone(result)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+    def test_export_thread_constructor_failure_resets_in_flight_guard(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(threading.Thread, '__init__', side_effect=RuntimeError('ctor failed')):
+            with self.assertRaises(RuntimeError):
+                app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        # Thread 生成失敗でもガードが残らず、次の export が通常どおり実行されること
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        with mock.patch.object(app_module, '_post_otlp_json', return_value=None) as post_mock:
+            result = app_module._export_otlp_json(url, b'{}', timeout=0.5, deadline=0.5)
+        self.assertIsNone(result)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
 
     def test_warning_suppresses_stderr_oserror_and_escapes_sensitive_and_server_strings(self):
         class _BrokenStderr:
