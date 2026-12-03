@@ -1,0 +1,249 @@
+# cue-core
+
+decision-inbox の tick 意味論コア (C1–C12) のうち、C2 (due 判定) と C3
+(check stdout の検証) を Rust で実装した純粋コア。
+
+## 境界
+
+`cue-core` は判断だけを行う。
+
+- DB を読まない。行データはすべて引数 (`CheckRow`) で受け取る。
+- 時計を読まない。tick 開始時刻は `tick_started_ts` として受け取る。
+- ファイル I/O・subprocess・UUID 生成をしない。
+- 入力はスナップショットであり、コアは状態を持たない。
+- I/O を持つのは `cue-core-adapter` バイナリの stdin/stdout だけ。
+
+`app.py`、`proofs/`、DB スキーマには触れない。このディレクトリは独立した
+Cargo workspace で、リポジトリ全体の Python 実装とはビルド時に結合しない。
+
+## 構成
+
+| パス | 内容 |
+| --- | --- |
+| `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
+| `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
+| `cue-core/src/timestamp.rs` | `_parse_iso_ts` 相当。ISO-8601 → epoch 秒 (`f64`) |
+| `cue-core-adapter/src/main.rs` | stdin の JSON 1 件を処理して stdout に JSON 1 件を返す |
+
+## 仕様との対応
+
+仕様の正は `docs/core-boundary.md` §3 と現行 `app.py`。食い違いがあれば
+`app.py` を正とする (旧版のアンカー行番号は使わない)。
+
+### C2 (due 判定)
+
+現行実装: `app.py::check_due_info`、`app.py::select_due_checks`、
+`app.py::check_grace_seconds`。形式モデル: `proofs/CheckRunner.lean` の
+`grace` / `isClockAnomaly` / `dueBase` / `isDue`。
+
+| 規則 | 実装 | Rust テスト |
+| --- | --- | --- |
+| `last_started` / `last_actual_started_at` / `last_outcome` のいずれかが NULL なら即 due、group 0 | `check_due_info` | `c2_each_null_history_field_is_immediately_due` |
+| どちらかの開始時刻が tick 開始より未来なら clock anomaly で即 due、group 1 | `check_due_info` | `c2_future_timestamp_is_clock_anomaly_and_due` |
+| 成功系は `last_started`、失敗系 (およびその他) は `last_actual_started_at` を基準 | `check_due_info` + `CHECK_SUCCESS_OUTCOMES` | `c2_success_uses_last_started_and_equal_boundary_is_due` / `c2_failure_uses_last_actual_started_at` |
+| `grace = min(30, floor(interval / 10))` (下限 0) | `check_grace_seconds` | `c2_grace_floors_to_whole_seconds` |
+| `tick_started_ts >= base_ts + interval - grace` (等号は due) | `check_due_info` | `c2_success_uses_last_started_and_equal_boundary_is_due` |
+| 並び順 `(priority_group, last_started, last_actual_started_at, toml_order)`、group は履歴なし 0 / 巻き戻り 1 / 通常 2 | `select_due_checks` | `c2_order_is_no_history_then_clock_anomaly_then_oldest` / `c2_order_uses_oldest_then_toml_order` |
+| DB 無効または TOML 無効の check は選択しない | `select_due_checks` | `c2_toml_disabled_and_db_disabled_are_excluded` |
+| 不正な保存時刻は例外 (Python) = `Err` (Rust) | `parse_iso_ts` | `c2_invalid_timestamp_is_an_error` / `timestamp::tests::rejects_malformed_values` |
+
+成功系の集合は `["ok_silent", "fired", "suppressed", "mixed"]`、失敗系は
+`["failed_exit", "failed_timeout", "failed_output"]` で、`app.py` の定数に
+合わせている。それ以外の非 NULL outcome は Python の `else` と同じく
+`last_actual_started_at` を基準にする。
+
+### C3 (check stdout)
+
+現行実装: `app.py::parse_check_jsonl`。
+
+| 契約 | 実装 | Rust テスト |
+| --- | --- | --- |
+| 入力は stdout の生バイト列。64 KiB 超は不正 | `CHECK_STDOUT_LIMIT` | `c3_stdout_byte_limit_is_64_kib` |
+| UTF-8 不正は不正 | `InvalidUtf8` | `c3_invalid_utf8_is_rejected` |
+| 空行・空白のみの行は無視。空 stdout は 0 件で正常 | line loop | `c3_empty_or_whitespace_only_stdout_is_valid_and_empty` |
+| 各行は JSON オブジェクト。非 JSON・非オブジェクトは不正 | `InvalidJson` / `NotAnObject` | `c3_non_json_and_non_object_lines_are_invalid` |
+| `title` 必須、1〜200 コードポイント、NUL 拒否、サロゲート拒否 | `valid_title` | `c3_title_length_200_ok_201_invalid` / `c3_title_rejects_empty_and_nul` / `c3_surrogate_escape_is_rejected` |
+| `body` 必須、文字列 (サロゲート拒否) | `valid_body` | `c3_missing_or_wrong_typed_fields_are_invalid` / `c3_surrogate_escape_is_rejected` |
+| `key` 任意。`^[A-Za-z0-9._/-]{1,200}$`。省略時は空文字列 | `valid_key` | `c3_key_length_200_ok_201_invalid_and_charset` |
+| 同一 stdout 内の dedup_key 重複は run 全体が不正 (key 省略行の複数も重複) | `HashSet` | `c3_two_omitted_keys_are_a_duplicate` / `c3_duplicate_key_is_invalid_even_with_different_content` |
+| 未知フィールドは無視 | `Value` のオブジェクト参照 | `c3_accepts_well_formed_lines_and_ignores_unknown_fields` |
+| 1 行でも不正ならイベントを一切返さない (fail-closed) | 全行検証後に `Ok` | `c3_fail_closed_after_a_valid_line` |
+
+補足:
+
+- 文字数は Python の `len()` と同じ Unicode コードポイント数
+  (`chars().count()`) で数える。バイト数でも書記素数でもない。
+- Python の `json.loads` は lone surrogate を文字列として通すため現行コードが
+  明示的に拒否している。Rust の `String` はサロゲートを表現できず、
+  `serde_json` は `\udXXX` の unpaired surrogate をパース時に拒否する。
+  結果として stdout 全体が不正になり、fail-closed の意味は同じ。
+- 1 つの JSON オブジェクト内で同じキーが重複した場合は後勝ち。
+  `serde_json::Value` の `Map` も後勝ちなので Python と一致する
+  (`c3_duplicate_json_object_key_is_last_wins_like_python`)。
+- このコアは stdout 上限も自分で検査する。呼び出し側グルーが事前に同じ上限を
+  見ていても二重検査になるだけで、判断結果は変わらない。
+
+## adapter 契約
+
+`cue-core-adapter` は stdin から JSON を 1 件読み、stdout に JSON を 1 件返す。
+複数行の入力を想定しない。`op` 以外の未知フィールドは無視する。
+
+### 共通
+
+成功時は `"ok": true`、要求自体が不正または未対応なら `"ok": false` と
+`error.code` / `error.message` を返す。要求の解釈に失敗した場合と未対応 op は
+終了コード 1、stdin が JSON でない場合は終了コード 2。
+
+### `parse_events`
+
+```json
+{"op": "parse_events", "stdout_b64": "<base64>"}
+```
+
+`stdout_b64` は check プロセスの stdout 生バイト列の標準 base64。UTF-8 不正を
+含み得るため文字列ではなく base64 で受ける。
+
+検証成功 (0 件を含む):
+
+```json
+{
+  "ok": true,
+  "op": "parse_events",
+  "valid": true,
+  "count": 1,
+  "events": [
+    {"dedup_key": "k1", "title": "t", "body": "b"}
+  ]
+}
+```
+
+stdout が不正 (この場合も `ok` は true、`valid` が false):
+
+```json
+{
+  "ok": true,
+  "op": "parse_events",
+  "valid": false,
+  "error": {"code": "duplicate_dedup_key", "message": "..."}
+}
+```
+
+`error.code` は `stdout_too_large` / `invalid_stdout_utf8` / `invalid_json` /
+`not_an_object` / `missing_field` / `invalid_title` / `invalid_body` /
+`invalid_key` / `duplicate_dedup_key`。
+
+### `due_info`
+
+```json
+{
+  "op": "due_info",
+  "tick_started_ts": 1700000000.0,
+  "row": {
+    "interval": 300,
+    "last_started": "2023-11-14T22:13:20.000000+00:00",
+    "last_actual_started_at": "2023-11-14T22:13:20.000000+00:00",
+    "last_outcome": "ok_silent"
+  }
+}
+```
+
+`last_*` は `null` または省略で NULL。時刻は ISO-8601
+(`YYYY-MM-DDTHH:MM:SS.ffffff+00:00`、`Z` 可)。`tick_started_ts` は epoch 秒。
+
+```json
+{
+  "ok": true,
+  "op": "due_info",
+  "is_due": true,
+  "priority_group": 2,
+  "clock_anomaly": false,
+  "last_started_ts": 1700000000.0,
+  "last_actual_started_at_ts": 1700000000.0
+}
+```
+
+### `select_due`
+
+```json
+{
+  "op": "select_due",
+  "tick_started_ts": 1700001000.0,
+  "checks": [
+    {
+      "name": "a",
+      "interval": 60,
+      "toml_order": 0,
+      "enabled": true,
+      "toml_enabled": true,
+      "last_started": null,
+      "last_actual_started_at": null,
+      "last_outcome": null
+    }
+  ]
+}
+```
+
+`enabled` (DB 側) と `toml_enabled` (TOML 側) は省略時 `true`。どちらかが
+false の行は選択されない。`checks` は省略時空配列。
+
+```json
+{
+  "ok": true,
+  "op": "select_due",
+  "count": 1,
+  "due": [
+    {
+      "name": "a",
+      "interval": 60,
+      "toml_order": 0,
+      "priority_group": 0,
+      "clock_anomaly": false,
+      "last_started": null,
+      "last_actual_started_at": null,
+      "last_outcome": null,
+      "last_started_ts": null,
+      "last_actual_started_at_ts": null
+    }
+  ]
+}
+```
+
+### 未対応 op
+
+commit 判断 (run ケース) は本コアの対象外。`{"op": "commit", ...}` などは
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "unsupported_op",
+    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due"
+  }
+}
+```
+
+を返し、終了コード 1 になる。
+
+## 実行
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
+```
+
+アダプタの手動実行:
+
+```sh
+printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9Cg=="}' \
+  | cargo run -q -p cue-core-adapter
+```
+
+## 検証範囲と前提
+
+- C2 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
+  Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
+- ISO-8601 パーサは `datetime.isoformat()` が生成する形式
+  (`YYYY-MM-DD`、`T`/空白区切り、任意の秒・小数秒、`Z`/`±HH:MM`) を対象とする。
+  週日付・序数日付など Python の拡張形式は対象外。
+- 保存値が不正な時刻文字列だった場合は Python と同じく判断不能として `Err` を返す。
+  NULL とは区別する。
