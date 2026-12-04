@@ -1,0 +1,690 @@
+//! C1 (part 2): Pure `checks` mirror sync diff calculation.
+//!
+//! Mirrors `app.py::sync_checks_mirror` without performing SQLite I/O.
+//! Given the existing `checks` table rows and the validated configuration
+//! entries, computes the minimal operation sequence (`Insert`, `Update`,
+//! `Disable`) needed to synchronize the mirror table.
+//!
+//! Invariants:
+//! - `fault_count` is reset to `0` on command identity change
+//!   (`prev.prev_command != item.command_identity`) or disablement
+//!   (`!item.enabled` or `Disable`), and preserved on `env` / `timeout` /
+//!   `interval` / `skill` / `fault_threshold` / `toml_order` updates.
+//! - Idempotency: when the existing rows already match the validated
+//!   definitions (and removed rows are already `enabled = false` with
+//!   `fault_count = 0`), the returned operation list is empty.
+//! - History columns (`last_started`, `last_actual_started_at`,
+//!   `last_outcome`) are never modified or cleared by mirror sync.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use crate::config::{
+    format_json_string_map, is_non_blank_no_nul, is_valid_env_key, ValidatedCheck,
+    CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC,
+};
+
+/// Snapshot of an existing row from the SQLite `checks` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExistingCheckRow {
+    pub name: String,
+    pub interval: f64,
+    pub command: String,
+    pub timeout: f64,
+    pub skill: String,
+    pub env: String,
+    pub fault_threshold: i64,
+    pub enabled: bool,
+    pub toml_order: i64,
+    pub fault_count: i64,
+    pub prev_command: String,
+}
+
+/// Target mirrored column values for `Insert` or `Update` operations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorCheckValues {
+    pub name: String,
+    pub interval: f64,
+    pub command: String,
+    pub timeout: f64,
+    pub skill: String,
+    pub env: String,
+    pub fault_threshold: i64,
+    pub enabled: bool,
+    pub toml_order: i64,
+    pub fault_count: i64,
+    pub prev_command: String,
+}
+
+/// A pure mirror sync operation to be executed by the SQLite glue layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirrorOp {
+    Insert(MirrorCheckValues),
+    Update(MirrorCheckValues),
+    Disable { name: String },
+}
+
+/// Fail-closed validation errors for `plan_checks_mirror_sync` inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorError {
+    DuplicateExistingCheck { name: String },
+    DuplicateConfiguredCheck { name: String },
+    InvalidExistingCheck { name: String, detail: &'static str },
+    InvalidConfiguredCheck { name: String, detail: &'static str },
+}
+
+impl MirrorError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            MirrorError::DuplicateExistingCheck { .. } => "duplicate_existing_check",
+            MirrorError::DuplicateConfiguredCheck { .. } => "duplicate_configured_check",
+            MirrorError::InvalidExistingCheck { .. } => "invalid_existing_check",
+            MirrorError::InvalidConfiguredCheck { .. } => "invalid_configured_check",
+        }
+    }
+}
+
+impl fmt::Display for MirrorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirrorError::DuplicateExistingCheck { name } => {
+                write!(f, "duplicate existing check row {name:?}")
+            }
+            MirrorError::DuplicateConfiguredCheck { name } => {
+                write!(f, "duplicate configured check {name:?}")
+            }
+            MirrorError::InvalidExistingCheck { name, detail } => {
+                write!(f, "invalid existing check {name:?}: {detail}")
+            }
+            MirrorError::InvalidConfiguredCheck { name, detail } => {
+                write!(f, "invalid configured check {name:?}: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MirrorError {}
+
+fn validate_existing_row(row: &ExistingCheckRow) -> Result<(), MirrorError> {
+    if row.name.is_empty() || row.name.contains('\0') {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "name must be non-empty without NUL",
+        });
+    }
+    if !row.interval.is_finite() {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "interval must be finite",
+        });
+    }
+    if !row.timeout.is_finite() {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "timeout must be finite",
+        });
+    }
+    if row.fault_threshold < 1 {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "fault_threshold must be >= 1",
+        });
+    }
+    if row.fault_count < 0 {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "fault_count must be >= 0",
+        });
+    }
+    Ok(())
+}
+
+fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
+    if !is_non_blank_no_nul(&item.name) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "name must be non-empty without NUL",
+        });
+    }
+    if !item.interval.is_finite() || item.interval <= 0.0 {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "interval must be finite and > 0",
+        });
+    }
+    if !item.timeout.is_finite() || item.timeout <= 0.0 || item.timeout > CHECK_MAX_TIMEOUT_SEC {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "timeout must satisfy 0 < timeout <= 180",
+        });
+    }
+    if !(1..=CHECK_MAX_FAULT_THRESHOLD).contains(&item.fault_threshold) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "fault_threshold out of range",
+        });
+    }
+    if !is_non_blank_no_nul(&item.skill) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "skill must be non-empty without NUL",
+        });
+    }
+    if item.command.is_empty() || item.command.contains('\0') {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command must be non-empty without NUL",
+        });
+    }
+    if item.command_identity.is_empty() || item.command_identity.contains('\0') {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command_identity must be non-empty without NUL",
+        });
+    }
+    if item.toml_order < 0 {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "toml_order must be >= 0",
+        });
+    }
+    for (k, v) in &item.env {
+        if !is_valid_env_key(k) || v.contains('\0') {
+            return Err(MirrorError::InvalidConfiguredCheck {
+                name: item.name.clone(),
+                detail: "env contains invalid key or NUL byte",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Compute the pure mirror sync operation list from `existing` DB rows and
+/// validated `checks_cfg` definitions.
+pub fn plan_checks_mirror_sync(
+    existing: &[ExistingCheckRow],
+    checks_cfg: &[ValidatedCheck],
+) -> Result<Vec<MirrorOp>, MirrorError> {
+    let mut existing_map: HashMap<&str, &ExistingCheckRow> = HashMap::with_capacity(existing.len());
+    for row in existing {
+        validate_existing_row(row)?;
+        if existing_map.insert(row.name.as_str(), row).is_some() {
+            return Err(MirrorError::DuplicateExistingCheck {
+                name: row.name.clone(),
+            });
+        }
+    }
+
+    let mut seen: HashSet<&str> = HashSet::with_capacity(checks_cfg.len());
+    let mut ops: Vec<MirrorOp> = Vec::new();
+
+    for item in checks_cfg {
+        validate_configured_check(item)?;
+        if !seen.insert(item.name.as_str()) {
+            return Err(MirrorError::DuplicateConfiguredCheck {
+                name: item.name.clone(),
+            });
+        }
+
+        let env_json = format_json_string_map(&item.env);
+
+        if let Some(prev) = existing_map.get(item.name.as_str()) {
+            let command_changed = prev.prev_command != item.command_identity;
+            let next_fault_count = if command_changed || !item.enabled {
+                0
+            } else {
+                prev.fault_count
+            };
+
+            let target = MirrorCheckValues {
+                name: item.name.clone(),
+                interval: item.interval,
+                command: item.command.clone(),
+                timeout: item.timeout,
+                skill: item.skill.clone(),
+                env: env_json,
+                fault_threshold: item.fault_threshold,
+                enabled: item.enabled,
+                toml_order: item.toml_order,
+                fault_count: next_fault_count,
+                prev_command: item.command_identity.clone(),
+            };
+
+            let changed = prev.interval != target.interval
+                || prev.command != target.command
+                || prev.timeout != target.timeout
+                || prev.skill != target.skill
+                || prev.env != target.env
+                || prev.fault_threshold != target.fault_threshold
+                || prev.enabled != target.enabled
+                || prev.toml_order != target.toml_order
+                || prev.fault_count != target.fault_count
+                || prev.prev_command != target.prev_command;
+
+            if changed {
+                ops.push(MirrorOp::Update(target));
+            }
+        } else {
+            ops.push(MirrorOp::Insert(MirrorCheckValues {
+                name: item.name.clone(),
+                interval: item.interval,
+                command: item.command.clone(),
+                timeout: item.timeout,
+                skill: item.skill.clone(),
+                env: env_json,
+                fault_threshold: item.fault_threshold,
+                enabled: item.enabled,
+                toml_order: item.toml_order,
+                fault_count: 0,
+                prev_command: item.command_identity.clone(),
+            }));
+        }
+    }
+
+    for row in existing {
+        if !seen.contains(row.name.as_str()) && (row.enabled || row.fault_count != 0) {
+            ops.push(MirrorOp::Disable {
+                name: row.name.clone(),
+            });
+        }
+    }
+
+    Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn cfg_check(name: &str, cmd: &str, cmd_id: &str, toml_order: i64) -> ValidatedCheck {
+        ValidatedCheck {
+            name: name.into(),
+            interval: 60.0,
+            command: cmd.into(),
+            command_identity: cmd_id.into(),
+            argv: vec![cmd_id.into()],
+            timeout: 10.0,
+            skill: "s1".into(),
+            env: BTreeMap::new(),
+            fault_threshold: 3,
+            enabled: true,
+            toml_order,
+        }
+    }
+
+    fn apply_ops(existing: &[ExistingCheckRow], ops: &[MirrorOp]) -> Vec<ExistingCheckRow> {
+        let mut rows: Vec<ExistingCheckRow> = existing.to_vec();
+        for op in ops {
+            match op {
+                MirrorOp::Insert(v) => {
+                    assert!(
+                        !rows.iter().any(|r| r.name == v.name),
+                        "Insert must not target an existing row: {}",
+                        v.name
+                    );
+                    rows.push(ExistingCheckRow {
+                        name: v.name.clone(),
+                        interval: v.interval,
+                        command: v.command.clone(),
+                        timeout: v.timeout,
+                        skill: v.skill.clone(),
+                        env: v.env.clone(),
+                        fault_threshold: v.fault_threshold,
+                        enabled: v.enabled,
+                        toml_order: v.toml_order,
+                        fault_count: v.fault_count,
+                        prev_command: v.prev_command.clone(),
+                    });
+                }
+                MirrorOp::Update(v) => {
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| r.name == v.name)
+                        .expect("Update must target an existing row");
+                    row.interval = v.interval;
+                    row.command = v.command.clone();
+                    row.timeout = v.timeout;
+                    row.skill = v.skill.clone();
+                    row.env = v.env.clone();
+                    row.fault_threshold = v.fault_threshold;
+                    row.enabled = v.enabled;
+                    row.toml_order = v.toml_order;
+                    row.fault_count = v.fault_count;
+                    row.prev_command = v.prev_command.clone();
+                }
+                MirrorOp::Disable { name } => {
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| r.name == *name)
+                        .expect("Disable must target an existing row");
+                    row.enabled = false;
+                    row.fault_count = 0;
+                }
+            }
+        }
+        rows
+    }
+
+    // --- Ported from test_mirror_sync_disables_removed_and_disabled_checks_preserving_history ---
+
+    #[test]
+    fn c1_mirror_sync_disables_removed_and_disabled_checks_and_is_idempotent() {
+        let keep_cfg = cfg_check("keep", r#"["scripts/fail.sh"]"#, r#"["/repo/scripts/fail.sh"]"#, 0);
+        let drop_cfg = cfg_check("drop", r#"["scripts/fail.sh"]"#, r#"["/repo/scripts/fail.sh"]"#, 1);
+
+        // Initial insert from zero existing rows.
+        let initial_ops = plan_checks_mirror_sync(&[], &[keep_cfg.clone(), drop_cfg.clone()]).unwrap();
+        assert_eq!(initial_ops.len(), 2);
+        assert!(matches!(&initial_ops[0], MirrorOp::Insert(v) if v.name == "keep" && v.fault_count == 0));
+        assert!(matches!(&initial_ops[1], MirrorOp::Insert(v) if v.name == "drop" && v.fault_count == 0));
+
+        // Simulate ticks incrementing fault_count to 1 on both rows.
+        let mut rows = apply_ops(&[], &initial_ops);
+        rows[0].fault_count = 1;
+        rows[1].fault_count = 1;
+
+        // Idempotency check before any config change: identical config -> empty ops.
+        assert_eq!(
+            plan_checks_mirror_sync(&rows, &[keep_cfg.clone(), drop_cfg]).unwrap(),
+            vec![]
+        );
+
+        // Now keep is disabled (`enabled = false`) and drop is removed from TOML.
+        let mut keep_disabled = keep_cfg;
+        keep_disabled.enabled = false;
+        let ops = plan_checks_mirror_sync(&rows, &[keep_disabled.clone()]).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(
+            &ops[0],
+            MirrorOp::Update(v) if v.name == "keep" && !v.enabled && v.fault_count == 0
+        ));
+        assert_eq!(
+            ops[1],
+            MirrorOp::Disable {
+                name: "drop".into()
+            }
+        );
+
+        // Re-running after applying ops yields empty ops (idempotent, no re-disable / re-insert).
+        let after = apply_ops(&rows, &ops);
+        assert_eq!(plan_checks_mirror_sync(&after, &[keep_disabled]).unwrap(), vec![]);
+    }
+
+    // --- Ported from test_fault_lifecycle_namespace_isolation_and_config_reset ---
+
+    #[test]
+    fn c1_mirror_sync_preserves_fault_count_on_env_timeout_and_resets_on_command_change() {
+        let mut base_cfg = cfg_check(
+            "flaky",
+            r#"["scripts/flaky.sh"]"#,
+            r#"["/repo/scripts/flaky.sh"]"#,
+            0,
+        );
+        let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[base_cfg.clone()]).unwrap());
+        rows[0].fault_count = 1;
+
+        // Changing env + timeout preserves fault_count = 1.
+        base_cfg.timeout = 20.0;
+        base_cfg.env.insert("FOO".into(), "bar".into());
+        let ops1 = plan_checks_mirror_sync(&rows, &[base_cfg.clone()]).unwrap();
+        assert_eq!(ops1.len(), 1);
+        match &ops1[0] {
+            MirrorOp::Update(v) => {
+                assert_eq!(v.fault_count, 1);
+                assert_eq!(v.timeout, 20.0);
+                assert_eq!(v.env, r#"{"FOO": "bar"}"#);
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // Simulate one more failure (fault_count = 2), then change command -> resets to 0.
+        let mut rows2 = apply_ops(&rows, &ops1);
+        rows2[0].fault_count = 2;
+
+        let mut v2_cfg = base_cfg;
+        v2_cfg.command = r#"["scripts/flaky_v2.sh"]"#.into();
+        v2_cfg.command_identity = r#"["/repo/scripts/flaky_v2.sh"]"#.into();
+        v2_cfg.env.clear();
+        let ops2 = plan_checks_mirror_sync(&rows2, &[v2_cfg.clone()]).unwrap();
+        assert_eq!(ops2.len(), 1);
+        match &ops2[0] {
+            MirrorOp::Update(v) => {
+                assert_eq!(v.fault_count, 0);
+                assert_eq!(v.prev_command, r#"["/repo/scripts/flaky_v2.sh"]"#);
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        let rows3 = apply_ops(&rows2, &ops2);
+        assert_eq!(plan_checks_mirror_sync(&rows3, &[v2_cfg]).unwrap(), vec![]);
+    }
+
+    // --- Ported from test_command_string_and_array_forms_have_distinct_identity_in_mirror_sync ---
+
+    #[test]
+    fn c1_mirror_sync_distinguishes_string_and_array_command_identity() {
+        let str_cfg = cfg_check(
+            "ambig",
+            r#"["[\"probe\"]"]"#,
+            r#"["/repo/[\"probe\"]"]"#,
+            0,
+        );
+        let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[str_cfg.clone()]).unwrap());
+        rows[0].fault_count = 1;
+
+        // Same string command form, timeout changed -> fault_count preserved.
+        let mut str_cfg_timeout = str_cfg;
+        str_cfg_timeout.timeout = 20.0;
+        let ops1 = plan_checks_mirror_sync(&rows, &[str_cfg_timeout]).unwrap();
+        assert!(matches!(&ops1[0], MirrorOp::Update(v) if v.fault_count == 1));
+
+        // Switch to array form `["probe"]` -> different command_identity -> fault_count resets to 0.
+        let mut rows2 = apply_ops(&rows, &ops1);
+        rows2[0].fault_count = 2;
+        let mut arr_cfg = cfg_check("ambig", r#"["probe"]"#, r#"["/repo/probe"]"#, 0);
+        arr_cfg.timeout = 20.0;
+        let ops2 = plan_checks_mirror_sync(&rows2, &[arr_cfg]).unwrap();
+        assert!(matches!(
+            &ops2[0],
+            MirrorOp::Update(v) if v.fault_count == 0 && v.prev_command == r#"["/repo/probe"]"#
+        ));
+    }
+
+    // --- Boundary & fail-closed tests ---
+
+    #[test]
+    fn c1_mirror_sync_boundary_empty_inputs_all_disabled_and_reordered() {
+        // Both empty -> empty ops.
+        assert_eq!(plan_checks_mirror_sync(&[], &[]).unwrap(), vec![]);
+
+        // All checks disabled in config, starting from zero existing rows -> Insert with enabled=false, fault_count=0.
+        let mut dis = cfg_check("c1", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+        dis.enabled = false;
+        let ops = plan_checks_mirror_sync(&[], &[dis.clone()]).unwrap();
+        assert!(matches!(&ops[0], MirrorOp::Insert(v) if !v.enabled && v.fault_count == 0));
+
+        // Empty config disables all existing enabled rows; already disabled fault_count=0 rows are untouched.
+        let rows = vec![
+            ExistingCheckRow {
+                name: "active".into(),
+                interval: 60.0,
+                command: r#"["a.sh"]"#.into(),
+                timeout: 10.0,
+                skill: "s".into(),
+                env: "{}".into(),
+                fault_threshold: 3,
+                enabled: true,
+                toml_order: 0,
+                fault_count: 0,
+                prev_command: r#"["/repo/a.sh"]"#.into(),
+            },
+            ExistingCheckRow {
+                name: "already_off".into(),
+                interval: 60.0,
+                command: r#"["b.sh"]"#.into(),
+                timeout: 10.0,
+                skill: "s".into(),
+                env: "{}".into(),
+                fault_threshold: 3,
+                enabled: false,
+                toml_order: 1,
+                fault_count: 0,
+                prev_command: r#"["/repo/b.sh"]"#.into(),
+            },
+            ExistingCheckRow {
+                name: "off_with_stale_fault".into(),
+                interval: 60.0,
+                command: r#"["c.sh"]"#.into(),
+                timeout: 10.0,
+                skill: "s".into(),
+                env: "{}".into(),
+                fault_threshold: 3,
+                enabled: false,
+                toml_order: 2,
+                fault_count: 2,
+                prev_command: r#"["/repo/c.sh"]"#.into(),
+            },
+        ];
+        let disable_ops = plan_checks_mirror_sync(&rows, &[]).unwrap();
+        assert_eq!(
+            disable_ops,
+            vec![
+                MirrorOp::Disable {
+                    name: "active".into()
+                },
+                MirrorOp::Disable {
+                    name: "off_with_stale_fault".into()
+                },
+            ]
+        );
+        let after = apply_ops(&rows, &disable_ops);
+        assert_eq!(plan_checks_mirror_sync(&after, &[]).unwrap(), vec![]);
+
+        // Reordering checks updates `toml_order` while preserving `fault_count`, and is idempotent.
+        let mut reordered_a = cfg_check("a", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+        reordered_a.interval = 60.0;
+        let mut reordered_b = cfg_check("b", r#"["b.sh"]"#, r#"["/repo/b.sh"]"#, 1);
+        reordered_b.interval = 60.0;
+        let mut reordered_rows = apply_ops(
+            &[],
+            &plan_checks_mirror_sync(&[], &[reordered_a.clone(), reordered_b.clone()]).unwrap(),
+        );
+        reordered_rows[0].fault_count = 2;
+        reordered_rows[1].fault_count = 1;
+
+        reordered_b.toml_order = 0;
+        reordered_a.toml_order = 1;
+        let reorder_ops =
+            plan_checks_mirror_sync(&reordered_rows, &[reordered_b.clone(), reordered_a.clone()])
+                .unwrap();
+        assert_eq!(reorder_ops.len(), 2);
+        assert!(matches!(
+            &reorder_ops[0],
+            MirrorOp::Update(v) if v.name == "b" && v.toml_order == 0 && v.fault_count == 1
+        ));
+        assert!(matches!(
+            &reorder_ops[1],
+            MirrorOp::Update(v) if v.name == "a" && v.toml_order == 1 && v.fault_count == 2
+        ));
+        let after_reorder = apply_ops(&reordered_rows, &reorder_ops);
+        assert_eq!(
+            plan_checks_mirror_sync(&after_reorder, &[reordered_b, reordered_a]).unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn c1_mirror_sync_handles_re_enable_same_identity_symlink_and_lowered_threshold() {
+        // 1. Symlink path change with unchanged `command_identity` preserves `fault_count`.
+        let orig = cfg_check("sym", r#"["scripts/link_a.sh"]"#, r#"["/repo/scripts/real.sh"]"#, 0);
+        let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[orig]).unwrap());
+        rows[0].fault_count = 2;
+
+        let mut new_link = cfg_check("sym", r#"["scripts/link_b.sh"]"#, r#"["/repo/scripts/real.sh"]"#, 0);
+        new_link.fault_threshold = 1; // Lowered below existing fault_count=2 (C7 boundary)
+        let ops_sym = plan_checks_mirror_sync(&rows, &[new_link.clone()]).unwrap();
+        assert_eq!(ops_sym.len(), 1);
+        assert!(matches!(
+            &ops_sym[0],
+            MirrorOp::Update(v)
+                if v.command == r#"["scripts/link_b.sh"]"#
+                && v.fault_threshold == 1
+                && v.fault_count == 2
+        ));
+        let rows2 = apply_ops(&rows, &ops_sym);
+        assert_eq!(plan_checks_mirror_sync(&rows2, &[new_link.clone()]).unwrap(), vec![]);
+
+        // 2. Disabling in TOML resets `fault_count` to 0, then stays idempotent, then re-enabling sets `enabled=true`.
+        let mut disabled_cfg = new_link.clone();
+        disabled_cfg.enabled = false;
+        let ops_dis = plan_checks_mirror_sync(&rows2, &[disabled_cfg.clone()]).unwrap();
+        assert_eq!(ops_dis.len(), 1);
+        assert!(matches!(
+            &ops_dis[0],
+            MirrorOp::Update(v) if !v.enabled && v.fault_count == 0
+        ));
+        let rows3 = apply_ops(&rows2, &ops_dis);
+        assert_eq!(plan_checks_mirror_sync(&rows3, &[disabled_cfg]).unwrap(), vec![]);
+
+        let ops_reenable = plan_checks_mirror_sync(&rows3, &[new_link.clone()]).unwrap();
+        assert_eq!(ops_reenable.len(), 1);
+        assert!(matches!(
+            &ops_reenable[0],
+            MirrorOp::Update(v) if v.enabled && v.fault_count == 0
+        ));
+        let rows4 = apply_ops(&rows3, &ops_reenable);
+        assert_eq!(plan_checks_mirror_sync(&rows4, &[new_link]).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn c1_mirror_sync_rejects_invalid_and_duplicate_inputs_fail_closed() {
+        let valid = cfg_check("c1", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+
+        // Duplicate configured checks.
+        let err = plan_checks_mirror_sync(&[], &[valid.clone(), valid.clone()]).unwrap_err();
+        assert_eq!(err.code(), "duplicate_configured_check");
+
+        // Duplicate existing rows.
+        let existing_row = ExistingCheckRow {
+            name: "c1".into(),
+            interval: 60.0,
+            command: r#"["a.sh"]"#.into(),
+            timeout: 10.0,
+            skill: "s".into(),
+            env: "{}".into(),
+            fault_threshold: 3,
+            enabled: true,
+            toml_order: 0,
+            fault_count: 0,
+            prev_command: r#"["/repo/a.sh"]"#.into(),
+        };
+        let err =
+            plan_checks_mirror_sync(&[existing_row.clone(), existing_row.clone()], &[]).unwrap_err();
+        assert_eq!(err.code(), "duplicate_existing_check");
+
+        // Negative fault_count in existing row.
+        let mut neg_fc = existing_row;
+        neg_fc.fault_count = -1;
+        assert_eq!(
+            plan_checks_mirror_sync(&[neg_fc], &[]).unwrap_err().code(),
+            "invalid_existing_check"
+        );
+
+        // Invalid configured check (e.g. fault_threshold == 0 or negative toml_order).
+        let mut bad_cfg = valid.clone();
+        bad_cfg.fault_threshold = 0;
+        assert_eq!(
+            plan_checks_mirror_sync(&[], &[bad_cfg]).unwrap_err().code(),
+            "invalid_configured_check"
+        );
+
+        let mut neg_order = valid;
+        neg_order.toml_order = -1;
+        assert_eq!(
+            plan_checks_mirror_sync(&[], &[neg_order]).unwrap_err().code(),
+            "invalid_configured_check"
+        );
+    }
+}

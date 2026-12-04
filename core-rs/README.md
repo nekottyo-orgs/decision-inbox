@@ -1,9 +1,9 @@
 # cue-core
 
-decision-inbox の tick 意味論コア (C1–C12) のうち、C2 (due 判定)、C3
-(check stdout の検証)、および C4–C8 (commit 判断束: outcome 優先順位、イベント
-起票と 20 件上限、重複抑止、fault 蓄積、task key / id 規則) を Rust で実装
-した純粋コア。
+decision-inbox の tick 意味論コア (C1–C12) のうち、C1 (設定検証の純粋部分
+と `checks` 鏡同期の差分計算)、C2 (due 判定)、C3 (check stdout の検証)、および
+C4–C8 (commit 判断束: outcome 優先順位、イベント起票と 20 件上限、重複抑止、
+fault 蓄積、task key / id 規則) を Rust で実装した純粋コア。
 
 ## 境界
 
@@ -22,6 +22,8 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 | パス | 内容 |
 | --- | --- |
+| `cue-core/src/config.rs` | C1: `validate_checks_config` / `parse_task_stagnation_config` / `is_strictly_inside_checkout` |
+| `cue-core/src/mirror.rs` | C1: `plan_checks_mirror_sync` (`Insert` / `Update` / `Disable`) |
 | `cue-core/src/commit.rs` | C4–C8: `commit_check_run` / `classify_outcome` / `process_events` / `excerpt_4k` |
 | `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
 | `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
@@ -32,6 +34,22 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 仕様の正は `docs/core-boundary.md` §3 と現行 `app.py`。食い違いがあれば
 `app.py` を正とする (旧版のアンカー行番号は使わない)。
+
+### C1 (設定検証・鏡同期の差分計算)
+
+現行実装: `app.py::parse_task_stagnation_config`、`app.py::load_and_validate_checks_config`
+(ファイル I/O と git 検査を除く検証ポリシーおよびパス包含判定)、`app.py::sync_checks_mirror`
+(SQLite 書き込みを除く差分計算)。形式モデル: `proofs/CheckRunner.lean::syncFaultCount`
+および `proofs/CheckRunner.als::stepConfigSync` (`fault_count` リセット規則)。
+その他の TOML 検証・鏡同期の詳細は `docs/core-boundary.md` §5.3 と `app.py` を正とする。
+
+| 対象 | 規則 | 実装 | Rust テスト |
+| --- | --- | --- | --- |
+| 最上位・未知キー | 最上位は `checks` (配列必須) と任意 `task_stagnation` のみ。`checks[i]` も `CHECK_ALLOWED_KEYS` のみ許容 | `validate_checks_config` | `c1_empty_checks_unknown_keys_and_type_boundaries` |
+| 値・範囲・重複 | `name` / `skill` 非空 (Python 空白・NUL 拒否)、`name` 重複拒否、`0 < timeout <= 180`、`interval > 0`、`1 <= fault_threshold <= i64::MAX` (厳密整数)、`env` キー (`""` / `=` / NUL 拒否) | `validate_checks_config` | `c1_rejects_bad_check_fields_matching_python_test_cases` / `c1_fault_threshold_int64_bounds_and_types` |
+| command 表現・包含 | 文字列形と配列形で `command` / `command_identity` を配列 JSON (`", "` 区切り) として区別。`resolved_commands` が無い場合は拒否、`real_path` は `checkout_root` 配下かつルート自身不可・`is_file=true` 必須 | `validate_checks_config` / `is_strictly_inside_checkout` | `c1_command_string_and_array_forms_have_distinct_canonical_command_and_identity` / `c1_rejects_command_outside_checkout_and_checkout_root_itself_and_missing_file` |
+| `[task_stagnation]` | 省略時は `{enabled: false, threshold_seconds: 7200}`。未知キー・非真偽値・非整数 (`3.0` / `bool` / `1 << 63`) を拒否 | `parse_task_stagnation_config` | `c1_task_stagnation_validation_and_defaults` |
+| 鏡同期差分・冪等性 | 未登録は `Insert(fault_count=0)`、既存は `prev_command != command_identity` または `enabled=false` 時のみ `fault_count=0` (`env`/`timeout`/並び順変更は保持)、TOML 外は `Disable`。同一状態なら操作列が空 | `plan_checks_mirror_sync` | `c1_mirror_sync_disables_removed_and_disabled_checks_and_is_idempotent` / `c1_mirror_sync_preserves_fault_count_on_env_timeout_and_resets_on_command_change` / `c1_mirror_sync_boundary_empty_inputs_all_disabled_and_reordered` / `c1_mirror_sync_handles_re_enable_same_identity_symlink_and_lowered_threshold` |
 
 ### C2 (due 判定)
 
@@ -284,17 +302,66 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 }
 ```
 
+### `validate_config`
+
+```json
+{
+  "op": "validate_config",
+  "config": {
+    "checks": [
+      {
+        "name": "c1",
+        "interval": 300,
+        "command": "scripts/ok.sh",
+        "timeout": 30,
+        "skill": "s1"
+      }
+    ],
+    "task_stagnation": {"enabled": true, "threshold_seconds": 600}
+  },
+  "command_context": {
+    "checkout_root": "/repo",
+    "resolved_commands": {
+      "scripts/ok.sh": {"real_path": "/repo/scripts/ok.sh", "is_file": true}
+    }
+  }
+}
+```
+
+`config` (TOML をパースしたスナップショット) と `command_context` (グルーが
+解決した `checkout_root` と `resolved_commands`) を検証する。整数フィールドへの
+小数 (`3.0`) や重複キー、整数型・複数キー等の不正な
+`$serde_json::private::Number` オブジェクト、非有限数 (`1e400`) は fail-closed で
+拒否する (`invalid_request` または `valid: false`)。検証成功時は `"valid": true` と
+`checks` / `task_stagnation` を返し、ポリシー拒否時は
+`"ok": true, "valid": false, "error": {...}` を返す。
+
+### `plan_mirror_sync`
+
+```json
+{
+  "op": "plan_mirror_sync",
+  "existing": [],
+  "checks": []
+}
+```
+
+`existing` (`checks` テーブルの既存行スナップショット。`enabled` は真偽値または
+`0`/`1` 整数) と `checks` (`validate_config` 済みの check 定義列) を受け取り、
+`ops` (`"action": "insert" | "update" | "disable"`) を返す。既存行と一致して
+変更が不要な場合は `"count": 0, "ops": []` になる。
+
 ### 未対応 op
 
-未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due`
-以外の文字列 `op`) は
+未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due` /
+`validate_config` / `plan_mirror_sync` 以外の文字列 `op`) は
 
 ```json
 {
   "ok": false,
   "error": {
     "code": "unsupported_op",
-    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due"
+    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync"
   }
 }
 ```
@@ -319,6 +386,26 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 
 ## 検証範囲と前提
 
+- C1 の形式検証との対応は `proofs/CheckRunner.lean::syncFaultCount` と
+  `proofs/CheckRunner.als::stepConfigSync` (`fault_count` リセット規則) に限られ、
+  TOML の型・値域・パス検査および鏡同期の差分規則全体はモデルがないため
+  `docs/core-boundary.md` §5.3 と `app.py` を正としている。
+- C1 のうち git checkout 検査 (`main` ブランチ・tracked clean・5 秒上限)、
+  `checks.toml` のファイル読込・TOML パース、および `realpath` / `is_file` の
+  システムコールはグルー (`app.py`) 側に残し、コアは `ConfigValue` と
+  `CommandResolutionContext` の純粋な検証だけを行う。
+- `scripts/difftest.py` は台帳 DB の `check_runs` (C4–C8) と `stagnation` (C10)
+  のみを抽出・再生対象としており、C1 (`validate_config` / `plan_mirror_sync`) の
+  ゴールデン生成・再生経路は持たない (`docs/difftest.md` §4 のとおり設定変更履歴は
+  台帳に保存されない)。
+- `cue-core-adapter` の `validate_config` (`StrictConfigValue`) は、workspace 共通の
+  `serde_json` (`arbitrary_precision`) の仕様上、`deserialize_any` 経由で浮動小数
+  (`3.0` や `10.5`) を内部表現 `$serde_json::private::Number` として受け取る。
+  そのため整数・複数キー・不正文字列の `$serde_json::private::Number` オブジェクトは
+  `invalid_request` として拒否できる一方、単一キーで小数表記の
+  `{"$serde_json::private::Number": "10.5"}` は浮動小数 `10.5` と区別できない
+  (ただし `fault_threshold` や `threshold_seconds` 等の整数専用項目に渡した場合は
+  `Float` としてポリシー拒否される)。
 - C2 / C4–C8 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
   Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
 - C4–C8 のタスク本文 (`title` / `request` / `done_when`) と `dedup_key` 規則、および

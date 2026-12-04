@@ -4,15 +4,19 @@
 //! the request, calls pure `cue-core` functions and serialises the result. No
 //! clock, database, subprocess or UUID access happens here either.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    check_due_info, commit_check_run, parse_check_jsonl, select_due_checks, CheckRow,
-    CommitCheckRunInput, CommitError, DueCheck, DueError, OpenTask, CHECK_STDOUT_LIMIT,
+    check_due_info, commit_check_run, parse_check_jsonl, plan_checks_mirror_sync,
+    select_due_checks, validate_checks_config, CheckRow, CommandResolutionContext,
+    CommitCheckRunInput, CommitError, ConfigValue, DueCheck, DueError, ExistingCheckRow,
+    MirrorCheckValues, MirrorOp, OpenTask, ResolvedCommandTarget, ValidatedCheck,
+    CHECK_STDOUT_LIMIT,
 };
 use serde::{
-    de::{self, IgnoredAny, MapAccess, Visitor},
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize,
 };
 use serde_json::{json, Value};
@@ -199,6 +203,148 @@ impl<'de> Deserialize<'de> for TimedOut {
         D: serde::Deserializer<'de>,
     {
         deserialize_timed_out(deserializer).map(Self)
+    }
+}
+
+struct StrictConfigValue(ConfigValue);
+
+impl From<StrictConfigValue> for ConfigValue {
+    fn from(value: StrictConfigValue) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictConfigValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ConfigValueVisitor;
+
+        impl<'de> Visitor<'de> for ConfigValueVisitor {
+            type Value = StrictConfigValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictConfigValue(ConfigValue::Bool(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictConfigValue(ConfigValue::Int(v)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match i64::try_from(v) {
+                    Ok(signed) => Ok(StrictConfigValue(ConfigValue::Int(signed))),
+                    Err(_) => Ok(StrictConfigValue(ConfigValue::Uint(v))),
+                }
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Err(E::custom("number must be finite"));
+                }
+                Ok(StrictConfigValue(ConfigValue::Float(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictConfigValue(ConfigValue::String(v.to_string())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictConfigValue(ConfigValue::String(v)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictConfigValue(ConfigValue::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictConfigValue>()? {
+                    items.push(elem.0);
+                }
+                Ok(StrictConfigValue(ConfigValue::Array(items)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut table = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, StrictConfigValue>()? {
+                    if key == "$serde_json::private::Number" {
+                        if !table.is_empty() || map.next_key::<String>()?.is_some() {
+                            return Err(de::Error::custom(
+                                "reserved key \"$serde_json::private::Number\" in object",
+                            ));
+                        }
+                        let ConfigValue::String(raw_num) = value.0 else {
+                            return Err(de::Error::custom(
+                                "invalid \"$serde_json::private::Number\" value",
+                            ));
+                        };
+                        let is_float_or_huge = raw_num.contains(['.', 'e', 'E'])
+                            || (raw_num.parse::<i64>().is_err() && raw_num.parse::<u64>().is_err());
+                        if !is_float_or_huge {
+                            return Err(de::Error::custom(
+                                "reserved key \"$serde_json::private::Number\" for integer",
+                            ));
+                        }
+                        let parsed: f64 = raw_num
+                            .parse()
+                            .map_err(|_| de::Error::custom("invalid number literal"))?;
+                        if !parsed.is_finite() {
+                            return Err(de::Error::custom("number must be finite"));
+                        }
+                        return Ok(StrictConfigValue(ConfigValue::Float(parsed)));
+                    }
+                    if table.insert(key.clone(), value.0).is_some() {
+                        return Err(de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                }
+                Ok(StrictConfigValue(ConfigValue::Table(table)))
+            }
+        }
+
+        deserializer.deserialize_any(ConfigValueVisitor)
+    }
+}
+
+struct StrictMap<V>(BTreeMap<String, V>);
+
+impl<V> From<StrictMap<V>> for BTreeMap<String, V> {
+    fn from(value: StrictMap<V>) -> Self {
+        value.0
+    }
+}
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for StrictMap<V> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for StrictMapVisitor<V> {
+            type Value = StrictMap<V>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, V>()? {
+                    if out.insert(key.clone(), value).is_some() {
+                        return Err(de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                }
+                Ok(StrictMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(StrictMapVisitor(std::marker::PhantomData))
     }
 }
 
@@ -455,6 +601,108 @@ impl_map_deserialize!(SelectRowInput, "a select_due check object" {
     toml_enabled: bool = default(true),
 });
 
+#[derive(Debug)]
+struct ResolvedCommandTargetInput {
+    real_path: String,
+    is_file: bool,
+}
+
+impl_map_deserialize!(ResolvedCommandTargetInput, "a resolved command target object" {
+    real_path: String = required,
+    is_file: bool = required,
+});
+
+#[derive(Debug)]
+struct CommandContextInput {
+    checkout_root: String,
+    resolved_commands: BTreeMap<String, ResolvedCommandTargetInput>,
+}
+
+impl_map_deserialize!(CommandContextInput, "a command_context object" {
+    checkout_root: String = required,
+    resolved_commands: BTreeMap<String, ResolvedCommandTargetInput> => StrictMap<ResolvedCommandTargetInput> = required,
+});
+
+#[derive(Debug)]
+struct ValidateConfigRequest {
+    config: ConfigValue,
+    command_context: CommandContextInput,
+}
+
+impl_map_deserialize!(ValidateConfigRequest, "a validate_config request object" {
+    config: ConfigValue => StrictConfigValue = required,
+    command_context: CommandContextInput = required,
+});
+
+#[derive(Debug)]
+struct ExistingCheckRowInput {
+    name: String,
+    interval: f64,
+    command: String,
+    timeout: f64,
+    skill: String,
+    env: String,
+    fault_threshold: i64,
+    enabled: bool,
+    toml_order: i64,
+    fault_count: i64,
+    prev_command: String,
+}
+
+impl_map_deserialize!(ExistingCheckRowInput, "an existing check row object" {
+    name: String = required,
+    interval: f64 => FiniteF64 = required,
+    command: String = required,
+    timeout: f64 => FiniteF64 = required,
+    skill: String = required,
+    env: String = required,
+    fault_threshold: i64 = required,
+    enabled: bool => ClockAnomaly = required,
+    toml_order: i64 = required,
+    fault_count: i64 = required,
+    prev_command: String = required,
+});
+
+#[derive(Debug)]
+struct ValidatedCheckInput {
+    name: String,
+    interval: f64,
+    command: String,
+    command_identity: String,
+    argv: Vec<String>,
+    timeout: f64,
+    skill: String,
+    env: BTreeMap<String, String>,
+    fault_threshold: i64,
+    enabled: bool,
+    toml_order: i64,
+}
+
+impl_map_deserialize!(ValidatedCheckInput, "a validated check object" {
+    name: String = required,
+    interval: f64 => FiniteF64 = required,
+    command: String = required,
+    command_identity: String = required,
+    argv: Vec<String> = default(Vec::new()),
+    timeout: f64 => FiniteF64 = required,
+    skill: String = required,
+    env: BTreeMap<String, String> => StrictMap<String> = required,
+    fault_threshold: i64 = required,
+    enabled: bool = required,
+    toml_order: i64 = required,
+});
+
+#[derive(Debug)]
+struct PlanMirrorSyncRequest {
+    existing: Vec<ExistingCheckRowInput>,
+    checks: Vec<ValidatedCheckInput>,
+}
+
+impl_map_deserialize!(PlanMirrorSyncRequest, "a plan_mirror_sync request object" {
+    existing: Vec<ExistingCheckRowInput> = required,
+    checks: Vec<ValidatedCheckInput> = required,
+});
+
 impl RowInput {
     fn into_check_row(self) -> CheckRow {
         CheckRow {
@@ -514,9 +762,13 @@ fn handle_str(input: &str) -> Result<Value, AdapterError> {
             "parse_events" => handle_parse_events(input),
             "due_info" => handle_due_info(input),
             "select_due" => handle_select_due(input),
+            "validate_config" => handle_validate_config(input),
+            "plan_mirror_sync" => handle_plan_mirror_sync(input),
             other => Err(AdapterError::new(
                 "unsupported_op",
-                format!("unsupported op {other:?}; supported: parse_events, due_info, select_due"),
+                format!(
+                    "unsupported op {other:?}; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync"
+                ),
             )),
         };
     }
@@ -635,6 +887,142 @@ fn due_check_json(row: &DueCheck) -> Value {
 
 fn map_commit_error(error: CommitError) -> AdapterError {
     AdapterError::new(error.code(), error.to_string())
+}
+
+fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
+    let request: ValidateConfigRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let ctx = CommandResolutionContext {
+        checkout_root: request.command_context.checkout_root,
+        resolved_commands: request
+            .command_context
+            .resolved_commands
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    ResolvedCommandTarget {
+                        real_path: v.real_path,
+                        is_file: v.is_file,
+                    },
+                )
+            })
+            .collect(),
+    };
+
+    match validate_checks_config(&request.config, &ctx) {
+        Ok(validated) => Ok(json!({
+            "ok": true,
+            "op": "validate_config",
+            "valid": true,
+            "checks": validated.checks.iter().map(|c| json!({
+                "name": c.name,
+                "interval": c.interval,
+                "command": c.command,
+                "command_identity": c.command_identity,
+                "argv": c.argv,
+                "timeout": c.timeout,
+                "skill": c.skill,
+                "env": c.env,
+                "fault_threshold": c.fault_threshold,
+                "enabled": c.enabled,
+                "toml_order": c.toml_order,
+            })).collect::<Vec<_>>(),
+            "task_stagnation": {
+                "enabled": validated.task_stagnation.enabled,
+                "threshold_seconds": validated.task_stagnation.threshold_seconds,
+            },
+        })),
+        Err(error) => Ok(json!({
+            "ok": true,
+            "op": "validate_config",
+            "valid": false,
+            "error": {
+                "code": error.code(),
+                "message": error.to_string(),
+            },
+        })),
+    }
+}
+
+fn mirror_values_json(action: &'static str, v: &MirrorCheckValues) -> Value {
+    json!({
+        "action": action,
+        "name": v.name,
+        "interval": v.interval,
+        "command": v.command,
+        "timeout": v.timeout,
+        "skill": v.skill,
+        "env": v.env,
+        "fault_threshold": v.fault_threshold,
+        "enabled": v.enabled,
+        "toml_order": v.toml_order,
+        "fault_count": v.fault_count,
+        "prev_command": v.prev_command,
+    })
+}
+
+fn handle_plan_mirror_sync(input: &str) -> Result<Value, AdapterError> {
+    let request: PlanMirrorSyncRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let existing: Vec<ExistingCheckRow> = request
+        .existing
+        .into_iter()
+        .map(|row| ExistingCheckRow {
+            name: row.name,
+            interval: row.interval,
+            command: row.command,
+            timeout: row.timeout,
+            skill: row.skill,
+            env: row.env,
+            fault_threshold: row.fault_threshold,
+            enabled: row.enabled,
+            toml_order: row.toml_order,
+            fault_count: row.fault_count,
+            prev_command: row.prev_command,
+        })
+        .collect();
+    let checks: Vec<ValidatedCheck> = request
+        .checks
+        .into_iter()
+        .map(|chk| ValidatedCheck {
+            name: chk.name,
+            interval: chk.interval,
+            command: chk.command,
+            command_identity: chk.command_identity,
+            argv: chk.argv,
+            timeout: chk.timeout,
+            skill: chk.skill,
+            env: chk.env,
+            fault_threshold: chk.fault_threshold,
+            enabled: chk.enabled,
+            toml_order: chk.toml_order,
+        })
+        .collect();
+
+    let ops = plan_checks_mirror_sync(&existing, &checks)
+        .map_err(|error| AdapterError::new(error.code(), error.to_string()))?;
+
+    let ops_json: Vec<Value> = ops
+        .iter()
+        .map(|op| match op {
+            MirrorOp::Insert(v) => mirror_values_json("insert", v),
+            MirrorOp::Update(v) => mirror_values_json("update", v),
+            MirrorOp::Disable { name } => json!({
+                "action": "disable",
+                "name": name,
+                "enabled": false,
+                "fault_count": 0,
+            }),
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "op": "plan_mirror_sync",
+        "count": ops_json.len(),
+        "ops": ops_json,
+    }))
 }
 
 fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
@@ -1206,5 +1594,251 @@ mod tests {
             let err = run_str(raw).unwrap_err();
             assert_eq!(err.code, "invalid_request", "expected invalid_request for {raw}");
         }
+    }
+
+    #[test]
+    fn adapter_validate_config_handles_valid_invalid_and_fail_closed_inputs() {
+        let valid_req = json!({
+            "op": "validate_config",
+            "config": {
+                "checks": [
+                    {
+                        "name": "c1",
+                        "interval": 300,
+                        "command": ["scripts/ok.sh", "--flag"],
+                        "timeout": 30,
+                        "skill": "s1",
+                        "env": {"FOO": "bar"}
+                    }
+                ],
+                "task_stagnation": {
+                    "enabled": true,
+                    "threshold_seconds": 600
+                }
+            },
+            "command_context": {
+                "checkout_root": "/repo",
+                "resolved_commands": {
+                    "scripts/ok.sh": {
+                        "real_path": "/repo/scripts/ok.sh",
+                        "is_file": true
+                    }
+                }
+            }
+        });
+        let resp = run_str(&valid_req.to_string()).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["op"], "validate_config");
+        assert_eq!(resp["valid"], true);
+        assert_eq!(resp["checks"][0]["command"], "[\"scripts/ok.sh\", \"--flag\"]");
+        assert_eq!(resp["checks"][0]["command_identity"], "[\"/repo/scripts/ok.sh\", \"--flag\"]");
+        assert_eq!(resp["checks"][0]["fault_threshold"], 3);
+        assert_eq!(resp["checks"][0]["enabled"], true);
+        assert_eq!(resp["task_stagnation"], json!({"enabled": true, "threshold_seconds": 600}));
+
+        // Policy rejection: valid adapter envelope, valid=false
+        let mut policy_bad = valid_req.clone();
+        policy_bad["config"]["checks"][0]["timeout"] = json!(181);
+        let bad_resp = run_str(&policy_bad.to_string()).unwrap();
+        assert_eq!(bad_resp["ok"], true);
+        assert_eq!(bad_resp["valid"], false);
+        assert_eq!(bad_resp["error"]["code"], "invalid_timeout");
+
+        // Float 3.0 is rejected for integer fault_threshold (strict int vs float),
+        // while 9223372036854775808 (1 << 63) is rejected and 9223372036854775807 is accepted.
+        let float_ft = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10.5,"skill":"s1","fault_threshold":3.0}]},"command_context":{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}}"#;
+        let float_resp = run_str(float_ft).unwrap();
+        assert_eq!(float_resp["valid"], false);
+        assert_eq!(float_resp["error"]["code"], "invalid_fault_threshold");
+
+        let overflow_ft = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10.5,"skill":"s1","fault_threshold":9223372036854775808}]},"command_context":{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}}"#;
+        let overflow_resp = run_str(overflow_ft).unwrap();
+        assert_eq!(overflow_resp["valid"], false);
+        assert_eq!(overflow_resp["error"]["code"], "invalid_fault_threshold");
+
+        let max_ft = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10.5,"skill":"s1","fault_threshold":9223372036854775807}]},"command_context":{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}}"#;
+        let max_resp = run_str(max_ft).unwrap();
+        assert_eq!(max_resp["valid"], true);
+        assert_eq!(max_resp["checks"][0]["fault_threshold"], 9223372036854775807_i64);
+        assert_eq!(max_resp["checks"][0]["timeout"], 10.5);
+
+        // $serde_json::private::Number inside config is rejected fail-closed as invalid_request.
+        let priv_num = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":{"$serde_json::private::Number":"10"},"skill":"s1"}]},"command_context":{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}}"#;
+        assert_eq!(run_str(priv_num).unwrap_err().code, "invalid_request");
+
+        // Duplicate keys in config object or resolved_commands are rejected as invalid_request.
+        let dup_key = r#"{"op":"validate_config","config":{"checks":[],"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        assert_eq!(run_str(dup_key).unwrap_err().code, "invalid_request");
+
+        let dup_resolved = r#"{"op":"validate_config","config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{"a":{"real_path":"/repo/a","is_file":true},"a":{"real_path":"/repo/a","is_file":true}}}}"#;
+        assert_eq!(run_str(dup_resolved).unwrap_err().code, "invalid_request");
+
+        // Non-finite 1e400 and missing command_context are rejected as invalid_request.
+        let inf_timeout = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":1e400,"skill":"s1"}]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        assert_eq!(run_str(inf_timeout).unwrap_err().code, "invalid_request");
+
+        let missing_ctx = r#"{"op":"validate_config","config":{"checks":[]}}"#;
+        assert_eq!(run_str(missing_ctx).unwrap_err().code, "invalid_request");
+
+        // Invalid task_stagnation returns valid=false policy rejection.
+        let bad_stag = r#"{"op":"validate_config","config":{"checks":[],"task_stagnation":{"enabled":true,"threshold_seconds":3.0}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let bad_stag_resp = run_str(bad_stag).unwrap();
+        assert_eq!(bad_stag_resp["ok"], true);
+        assert_eq!(bad_stag_resp["valid"], false);
+        assert_eq!(bad_stag_resp["error"]["code"], "invalid_task_stagnation_threshold");
+    }
+
+    #[test]
+    fn adapter_plan_mirror_sync_round_trips_and_is_idempotent() {
+        // Step 1: validate_config -> checks
+        let validated = run_str(
+            &json!({
+                "op": "validate_config",
+                "config": {
+                    "checks": [
+                        {
+                            "name": "keep",
+                            "interval": 60,
+                            "command": "scripts/fail.sh",
+                            "timeout": 10,
+                            "skill": "s",
+                            "fault_threshold": 5
+                        },
+                        {
+                            "name": "drop",
+                            "interval": 60,
+                            "command": "scripts/fail.sh",
+                            "timeout": 10,
+                            "skill": "s",
+                            "fault_threshold": 5
+                        }
+                    ]
+                },
+                "command_context": {
+                    "checkout_root": "/repo",
+                    "resolved_commands": {
+                        "scripts/fail.sh": {
+                            "real_path": "/repo/scripts/fail.sh",
+                            "is_file": true
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(validated["valid"], true);
+
+        // Step 2: plan_mirror_sync from empty existing -> 2 inserts
+        let insert_plan = run_str(
+            &json!({
+                "op": "plan_mirror_sync",
+                "existing": [],
+                "checks": validated["checks"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(insert_plan["count"], 2);
+        assert_eq!(insert_plan["ops"][0]["action"], "insert");
+        assert_eq!(insert_plan["ops"][1]["action"], "insert");
+
+        // Step 3: SQLite integer 0/1 for existing.enabled is accepted; identical state -> empty ops
+        let existing_same = json!([
+            {
+                "name": "keep",
+                "interval": 60.0,
+                "command": "[\"scripts/fail.sh\"]",
+                "timeout": 10.0,
+                "skill": "s",
+                "env": "{}",
+                "fault_threshold": 5,
+                "enabled": 1,
+                "toml_order": 0,
+                "fault_count": 1,
+                "prev_command": "[\"/repo/scripts/fail.sh\"]"
+            },
+            {
+                "name": "drop",
+                "interval": 60.0,
+                "command": "[\"scripts/fail.sh\"]",
+                "timeout": 10.0,
+                "skill": "s",
+                "env": "{}",
+                "fault_threshold": 5,
+                "enabled": 1,
+                "toml_order": 1,
+                "fault_count": 1,
+                "prev_command": "[\"/repo/scripts/fail.sh\"]"
+            }
+        ]);
+        let noop_plan = run_str(
+            &json!({
+                "op": "plan_mirror_sync",
+                "existing": existing_same,
+                "checks": validated["checks"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(noop_plan["count"], 0);
+        assert_eq!(noop_plan["ops"], json!([]));
+
+        // Step 4: update + disable operations via adapter
+        let mut updated_keep = validated["checks"][0].clone();
+        updated_keep["timeout"] = json!(20);
+        updated_keep["env"] = json!({"FOO": "bar"});
+        let update_disable_plan = run_str(
+            &json!({
+                "op": "plan_mirror_sync",
+                "existing": existing_same,
+                "checks": [updated_keep]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(update_disable_plan["count"], 2);
+        assert_eq!(update_disable_plan["ops"][0]["action"], "update");
+        assert_eq!(update_disable_plan["ops"][0]["name"], "keep");
+        assert_eq!(update_disable_plan["ops"][0]["fault_count"], 1);
+        assert_eq!(update_disable_plan["ops"][0]["timeout"], 20.0);
+        assert_eq!(update_disable_plan["ops"][0]["env"], r#"{"FOO": "bar"}"#);
+        assert_eq!(update_disable_plan["ops"][1]["action"], "disable");
+        assert_eq!(update_disable_plan["ops"][1]["name"], "drop");
+        assert_eq!(update_disable_plan["ops"][1]["enabled"], false);
+        assert_eq!(update_disable_plan["ops"][1]["fault_count"], 0);
+
+        // Step 5: invalid existing.enabled integer (2) and negative toml_order fail closed
+        let mut bad_enabled = existing_same.clone();
+        bad_enabled[0]["enabled"] = json!(2);
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "plan_mirror_sync",
+                    "existing": bad_enabled,
+                    "checks": []
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        let mut neg_order = validated["checks"][0].clone();
+        neg_order["toml_order"] = json!(-1);
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "plan_mirror_sync",
+                    "existing": [],
+                    "checks": [neg_order]
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_configured_check"
+        );
     }
 }
