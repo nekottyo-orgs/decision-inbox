@@ -171,7 +171,7 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
 
 /// Python's `str.strip()` treats U+001C..U+001F as whitespace in addition to
 /// the Unicode `White_Space` characters recognised by Rust's `is_whitespace`.
-fn is_python_whitespace(c: char) -> bool {
+pub(crate) fn is_python_whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 

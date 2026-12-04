@@ -1643,6 +1643,61 @@ class LedgerReconstructionAndOrderTests(DiffTestFixture):
         self.assertTrue(tracker.has_open_fault('c_missing'))
         self.assertTrue(tracker.has_open_fault('c_todo'))
 
+    def test_golden_fault_tracker_record_run_requires_empty_dedup_key(self):
+        tracker = difftest_mod._GoldenFaultTracker([])
+
+        # (1) tasks_created に dedup_key 非空の fault のみ含む run は fault_task_created=True でも数えない。
+        tracker.record_run({
+            'check_name': 'c_nonempty',
+            'tasks_created': [{
+                'task_id': 'rf_nonempty',
+                'kind': 'fault',
+                'dedup_key': 'custom-key',
+            }],
+            'tasks_final': [{'task_id': 'rf_nonempty', 'lane': 'todo'}],
+            'fault_task_created': True,
+        })
+        self.assertFalse(tracker.has_open_fault('c_nonempty'))
+
+        # (2) dedup_key='' の fault を含む run では従来どおり open fault として数える。
+        tracker.record_run({
+            'check_name': 'c_empty',
+            'tasks_created': [{
+                'task_id': 'rf_empty',
+                'kind': 'fault',
+                'dedup_key': '',
+            }],
+            'tasks_final': [{'task_id': 'rf_empty', 'lane': 'todo'}],
+            'fault_task_created': True,
+        })
+        self.assertTrue(tracker.has_open_fault('c_empty'))
+
+        # 境界値: dedup_key が欠けている / None の場合は '' 扱いとして数える。
+        tracker.record_run({
+            'check_name': 'c_missing_key',
+            'tasks_created': [{'task_id': 'rf_missing', 'kind': 'fault'}],
+            'tasks_final': [{'task_id': 'rf_missing', 'lane': 'todo'}],
+            'fault_task_created': True,
+        })
+        self.assertTrue(tracker.has_open_fault('c_missing_key'))
+
+        tracker.record_run({
+            'check_name': 'c_none_key',
+            'tasks_created': [{'task_id': 'rf_none', 'kind': 'fault', 'dedup_key': None}],
+            'tasks_final': [{'task_id': 'rf_none', 'lane': 'todo'}],
+            'fault_task_created': True,
+        })
+        self.assertTrue(tracker.has_open_fault('c_none_key'))
+
+        # フォールバック: tasks_created が空で fault_task_created=True の従来経路は維持する。
+        tracker.record_run({
+            'check_name': 'c_fallback_empty',
+            'tasks_created': [],
+            'tasks_final': [],
+            'fault_task_created': True,
+        })
+        self.assertTrue(tracker.has_open_fault('c_fallback_empty'))
+
     def test_positioned_initial_task_does_not_suppress_earlier_retained_run(self):
         t_late = '2023-11-14T22:20:00.000000+00:00'
         t_early = '2023-11-14T22:10:00.000000+00:00'
@@ -2296,6 +2351,104 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertEqual(replaced_db.read_bytes(), b'other-owner')
         self.assertTrue(Path(f'{replaced_db}-wal').exists())
         self.assertTrue(Path(f'{replaced_db}-shm').exists())
+
+    def test_scratch_ledger_open_fault_requires_empty_dedup_key_and_open_lane(self):
+        t0 = '2023-11-14T22:10:00.000000+00:00'
+        t1 = '2023-11-14T22:11:00.000000+00:00'
+        t2 = '2023-11-14T22:12:00.000000+00:00'
+        scratch_db = self.root / 'scratch-fault-dedup.sqlite3'
+        header = {
+            'type': 'header',
+            'schema': 1,
+            'checks': [
+                {'name': 'c_nonempty', 'skill': 's1', 'fault_threshold': 5, 'interval': 60, 'enabled': 1},
+                {'name': 'c_empty', 'skill': 's1', 'fault_threshold': 5, 'interval': 60, 'enabled': 1},
+                {'name': 'c_done_empty', 'skill': 's1', 'fault_threshold': 5, 'interval': 60, 'enabled': 1},
+                {'name': 'c_done_nonempty', 'skill': 's1', 'fault_threshold': 5, 'interval': 60, 'enabled': 1},
+            ],
+            'initial_tasks': [],
+        }
+        scratch = difftest_mod.ScratchLedger(scratch_db, header)
+
+        def fault_count_of(name):
+            with scratch.connect() as conn:
+                return conn.execute('SELECT fault_count FROM checks WHERE name=?', (name,)).fetchone()['fault_count']
+
+        # (1) 空でない dedup_key の open fault があっても fault_count はリセットされず進む。
+        scratch.insert_effects(
+            check_name='c_nonempty',
+            tasks_created=[{
+                'task_id': 'f_nonempty_open', 'kind': 'fault', 'dedup_key': 'custom-key',
+                'title': 'fault', 'request': 'r', 'lane': 'todo',
+                'task_kind': 'monitor', 'done_when': 'dw', 'skill': 'check-fault', 'needs_wake': 1,
+            }],
+            created_at=t0,
+        )
+        self.assertFalse(scratch.has_open_fault('c_nonempty'))
+        scratch.update_check_after_run(
+            'c_nonempty', outcome='failed_exit', fault_task_created=False,
+            started_at=t1, actual_started_at=t1, finished_at=t1,
+        )
+        self.assertEqual(fault_count_of('c_nonempty'), 1)
+        scratch.update_check_after_run(
+            'c_nonempty', outcome='failed_exit', fault_task_created=False,
+            started_at=t2, actual_started_at=t2, finished_at=t2,
+        )
+        self.assertEqual(fault_count_of('c_nonempty'), 2)
+
+        # (2) 空 dedup_key の open fault がある場合は従来どおり fault_count が 0 にリセットされる。
+        scratch.update_check_after_run(
+            'c_empty', outcome='failed_exit', fault_task_created=False,
+            started_at=t0, actual_started_at=t0, finished_at=t0,
+        )
+        self.assertEqual(fault_count_of('c_empty'), 1)
+        scratch.insert_effects(
+            check_name='c_empty',
+            tasks_created=[{
+                'task_id': 'f_empty_open', 'kind': 'fault', 'dedup_key': '',
+                'title': 'fault', 'request': 'r', 'lane': 'todo',
+                'task_kind': 'monitor', 'done_when': 'dw', 'skill': 'check-fault', 'needs_wake': 1,
+            }],
+            created_at=t0,
+        )
+        self.assertTrue(scratch.has_open_fault('c_empty'))
+        scratch.update_check_after_run(
+            'c_empty', outcome='failed_exit', fault_task_created=False,
+            started_at=t1, actual_started_at=t1, finished_at=t1,
+        )
+        self.assertEqual(fault_count_of('c_empty'), 0)
+
+        # 境界値: lane='done' の fault は dedup_key の空/非空にかかわらず数えない。
+        scratch.insert_effects(
+            check_name='c_done_empty',
+            tasks_created=[{
+                'task_id': 'f_done_empty', 'kind': 'fault', 'dedup_key': '',
+                'title': 'fault', 'request': 'r', 'lane': 'done',
+                'task_kind': 'monitor', 'done_when': 'dw', 'skill': 'check-fault', 'needs_wake': 1,
+            }],
+            created_at=t0,
+        )
+        scratch.insert_effects(
+            check_name='c_done_nonempty',
+            tasks_created=[{
+                'task_id': 'f_done_nonempty', 'kind': 'fault', 'dedup_key': 'custom-key',
+                'title': 'fault', 'request': 'r', 'lane': 'done',
+                'task_kind': 'monitor', 'done_when': 'dw', 'skill': 'check-fault', 'needs_wake': 1,
+            }],
+            created_at=t0,
+        )
+        self.assertFalse(scratch.has_open_fault('c_done_empty'))
+        self.assertFalse(scratch.has_open_fault('c_done_nonempty'))
+        scratch.update_check_after_run(
+            'c_done_empty', outcome='failed_exit', fault_task_created=False,
+            started_at=t1, actual_started_at=t1, finished_at=t1,
+        )
+        scratch.update_check_after_run(
+            'c_done_nonempty', outcome='failed_exit', fault_task_created=False,
+            started_at=t1, actual_started_at=t1, finished_at=t1,
+        )
+        self.assertEqual(fault_count_of('c_done_empty'), 1)
+        self.assertEqual(fault_count_of('c_done_nonempty'), 1)
 
 
 if __name__ == '__main__':

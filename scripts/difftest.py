@@ -371,6 +371,8 @@ class _GoldenFaultTracker:
         ]
         if fault_tasks:
             for item in fault_tasks:
+                if (item.get('dedup_key') or '') != '':
+                    continue
                 final = finals.get(item.get('task_id')) or {}
                 self._add_fault(check_name, final.get('lane'), final.get('updated_at'))
         elif run.get('fault_task_created'):
@@ -1067,7 +1069,7 @@ class ScratchLedger:
     def _has_open_fault_conn(connection, check_name):
         return connection.execute(
             '''SELECT 1 FROM check_tasks ct JOIN tasks t ON t.id = ct.task_id
-               WHERE ct.check_name=? AND ct.kind='fault' AND t.lane != 'done' LIMIT 1''',
+               WHERE ct.check_name=? AND ct.kind='fault' AND ct.dedup_key='' AND t.lane != 'done' LIMIT 1''',
             (check_name,),
         ).fetchone() is not None
 

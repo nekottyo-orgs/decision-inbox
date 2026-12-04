@@ -3,7 +3,7 @@ name = "cue-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure judgement core for decision-inbox check tick semantics (C2/C3)"
+description = "Pure judgement core for decision-inbox check tick semantics (C2-C8)"
 
 [dependencies]
 serde_json = { version = "1.0", features = ["arbitrary_precision", "float_roundtrip"] }

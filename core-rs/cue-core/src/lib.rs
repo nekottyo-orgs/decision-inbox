@@ -4,9 +4,18 @@
 //! subprocess execution and no UUID generation. Every input is passed in by
 //! the caller. See `core-rs/README.md` for the boundary contract.
 
+pub mod commit;
 pub mod due;
 pub mod events;
 pub mod timestamp;
+
+pub use commit::{
+    classify_outcome, commit_check_run, excerpt_4k, find_open_task, has_open_fault, process_events,
+    CheckStateUpdate, CheckTaskKind, CommitCheckRunInput, CommitDecision, CommitError,
+    CreatedTaskSpec, EventBatchDecision, OpenTask, Outcome, RunEventDecision, RunEventOutcome,
+    CHECK_EVENT_CAP, CHECK_EXCERPT_LIMIT, CHECK_FAULT_SKILL, TASK_LIMIT_DONE_WHEN,
+    TASK_LIMIT_REQUEST, TASK_LIMIT_TITLE,
+};
 
 pub use due::{
     check_due_info, check_grace_seconds, select_due_checks, CheckRow, DueCheck, DueError,
