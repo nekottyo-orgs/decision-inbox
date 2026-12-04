@@ -371,6 +371,8 @@ class _GoldenFaultTracker:
         ]
         if fault_tasks:
             for item in fault_tasks:
+                if (item.get('dedup_key') or '') != '':
+                    continue
                 final = finals.get(item.get('task_id')) or {}
                 self._add_fault(check_name, final.get('lane'), final.get('updated_at'))
         elif run.get('fault_task_created'):
