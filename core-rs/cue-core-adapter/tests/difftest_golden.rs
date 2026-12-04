@@ -101,6 +101,8 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        // Best-effort cleanup: ignore removal errors so Drop never panics or
+        // masks an earlier test failure during unwinding.
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -551,17 +553,34 @@ fn shell_quote_escapes_spaces_quotes_and_metacharacters() {
 
 #[test]
 fn temp_dir_creates_private_0700_directory() {
-    let dir = TempDir::new("cue-core-sec");
-    assert!(dir.path.is_dir());
+    let dir1 = TempDir::new("cue-core-sec");
+    let dir2 = TempDir::new("cue-core-sec");
+    let expected_base = std::env::temp_dir();
+    assert!(
+        dir1.path.starts_with(&expected_base),
+        "temp dir must reside under std::env::temp_dir(): {}",
+        dir1.path.display()
+    );
+    assert!(
+        dir2.path.starts_with(&expected_base),
+        "temp dir must reside under std::env::temp_dir(): {}",
+        dir2.path.display()
+    );
+    assert_ne!(dir1.path, dir2.path, "temp dir paths must be unique");
+    assert!(dir1.path.is_dir());
+    assert!(dir2.path.is_dir());
     #[cfg(unix)]
-    {
+    for dir in [&dir1, &dir2] {
         let meta = fs::symlink_metadata(&dir.path).unwrap();
         assert!(!meta.file_type().is_symlink());
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
     }
-    let path = dir.path.clone();
-    drop(dir);
-    assert!(!path.exists());
+    let path1 = dir1.path.clone();
+    let path2 = dir2.path.clone();
+    drop(dir1);
+    drop(dir2);
+    assert!(!path1.exists());
+    assert!(!path2.exists());
 }
 
 #[test]
