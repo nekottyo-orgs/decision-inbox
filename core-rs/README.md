@@ -88,8 +88,9 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 ## adapter 契約
 
-`cue-core-adapter` は stdin から JSON を 1 件読み、stdout に JSON を 1 件返す。
-複数行の入力を想定しない。`op` 以外の未知フィールドは無視する。
+`cue-core-adapter` は stdin から JSON オブジェクトを 1 件読み、stdout に JSON を 1 件返す。
+複数行の入力や配列などの非オブジェクト入力は想定しない (`invalid_request`)。`op` 以外の未知フィールドは無視する。
+入力オブジェクトに文字列 `"op"` が含まれる場合は、`schema` / `run` フィールドの有無にかかわらず `op` 形式として優先解釈する。
 
 ### 共通
 

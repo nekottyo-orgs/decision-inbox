@@ -1,11 +1,55 @@
-use std::fs;
+#[cfg(not(unix))]
+use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder, Permissions};
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(not(unix))]
+use std::hash::{BuildHasher, Hasher};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+fn random_hex_16() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .expect("read /dev/urandom for temp dir suffix");
+    }
+    #[cfg(not(unix))]
+    {
+        let h1 = RandomState::new().build_hasher().finish().to_le_bytes();
+        let h2 = RandomState::new().build_hasher().finish().to_le_bytes();
+        bytes[..8].copy_from_slice(&h1);
+        bytes[8..].copy_from_slice(&h2);
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn shell_quote(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
 
 struct TempDir {
     path: PathBuf,
@@ -13,11 +57,45 @@ struct TempDir {
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let candidate = base.join(format!("{prefix}-{}", random_hex_16()));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        let meta =
+                            fs::symlink_metadata(&candidate).expect("stat newly created temp dir");
+                        assert!(
+                            !meta.file_type().is_symlink() && meta.is_dir(),
+                            "temp dir must be a real directory: {}",
+                            candidate.display()
+                        );
+                        fs::set_permissions(&candidate, Permissions::from_mode(0o700))
+                            .expect("chmod 0700 temp dir");
+                        let mode = fs::symlink_metadata(&candidate)
+                            .expect("restat temp dir")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp dir permissions must be 0700");
+                    }
+                    return Self { path: candidate };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!(
+                    "failed to create temp dir {}: {err}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!(
+            "exhausted attempts creating unique temp dir under {}",
+            base.display()
+        );
     }
 }
 
@@ -204,6 +282,7 @@ fn difftest_replay_synthetic_golden_matches_python_zero_mismatches() {
     let temp = TempDir::new("cue-core-difftest");
     let golden_path = build_synthetic_ledger_and_golden(&root, &temp.path);
     let report_path = temp.path.join("report.json");
+    let adapter_cmd = shell_quote(adapter_bin);
 
     let output = Command::new("python3")
         .arg(&difftest_py)
@@ -211,7 +290,7 @@ fn difftest_replay_synthetic_golden_matches_python_zero_mismatches() {
         .arg("--golden")
         .arg(&golden_path)
         .arg("--adapter-cmd")
-        .arg(adapter_bin)
+        .arg(&adapter_cmd)
         .arg("--out")
         .arg(&report_path)
         .output()
@@ -269,7 +348,7 @@ fn difftest_replay_synthetic_golden_matches_python_zero_mismatches() {
         .arg("--golden")
         .arg(&mutated_golden)
         .arg("--adapter-cmd")
-        .arg(adapter_bin)
+        .arg(&adapter_cmd)
         .arg("--out")
         .arg(&mutated_report_path)
         .output()
@@ -391,7 +470,7 @@ threshold_seconds = 60
 '''.strip() + "\n", encoding="utf-8")
 
 git("add", ".")
-git("commit", "-m", "init checks")
+git("-c", "commit.gpgSign=false", "commit", "--no-gpg-sign", "-m", "init checks")
 
 env = os.environ.copy()
 env["HOME"] = str(work / "home")
@@ -427,13 +506,14 @@ subprocess.run(
         String::from_utf8_lossy(&setup_out.stderr)
     );
 
+    let adapter_cmd = shell_quote(adapter_bin);
     let replay_out = Command::new("python3")
         .arg(&difftest_py)
         .arg("replay")
         .arg("--golden")
         .arg(&golden_path)
         .arg("--adapter-cmd")
-        .arg(adapter_bin)
+        .arg(&adapter_cmd)
         .arg("--out")
         .arg(&report_path)
         .output()
@@ -458,4 +538,28 @@ subprocess.run(
         3
     );
     assert_eq!(report["mismatches"], serde_json::json!([]));
+}
+
+#[test]
+fn shell_quote_escapes_spaces_quotes_and_metacharacters() {
+    assert_eq!(shell_quote("/tmp/cue-core-adapter"), "'/tmp/cue-core-adapter'");
+    assert_eq!(
+        shell_quote("/tmp/dir with spaces/cue's $(cmd)"),
+        "'/tmp/dir with spaces/cue'\\''s $(cmd)'"
+    );
+}
+
+#[test]
+fn temp_dir_creates_private_0700_directory() {
+    let dir = TempDir::new("cue-core-sec");
+    assert!(dir.path.is_dir());
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(&dir.path).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+    let path = dir.path.clone();
+    drop(dir);
+    assert!(!path.exists());
 }

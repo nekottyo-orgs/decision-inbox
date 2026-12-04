@@ -12,7 +12,7 @@ use cue_core::{
     CommitCheckRunInput, CommitError, DueCheck, DueError, OpenTask, CHECK_STDOUT_LIMIT,
 };
 use serde::{
-    de::{self, IgnoredAny, Visitor},
+    de::{self, IgnoredAny, MapAccess, Visitor},
     Deserialize,
 };
 use serde_json::{json, Value};
@@ -66,83 +66,246 @@ where
     Ok(value)
 }
 
-#[derive(Debug, Deserialize)]
+fn set_field<T, E: de::Error>(
+    slot: &mut Option<T>,
+    value: T,
+    name: &'static str,
+) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Implement `Deserialize` accepting JSON objects (`visit_map`) only, rejecting
+/// positional JSON arrays (struct-from-sequence) and unknown-type primitives.
+macro_rules! impl_map_deserialize {
+    (
+        $ty:ident, $expecting:literal {
+            $( $field:ident : $fty:ty $( => $parse_ty:ty )? = $mode:ident $( ( $default:expr ) )? ),* $(,)?
+        }
+    ) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct StructVisitor;
+
+                impl<'de> Visitor<'de> for StructVisitor {
+                    type Value = $ty;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str($expecting)
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        $(
+                            let mut $field: impl_map_deserialize!(@slot $fty $( => $parse_ty )?, $mode) = None;
+                        )*
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                $(
+                                    stringify!($field) => {
+                                        let val = map.next_value::<impl_map_deserialize!(@val $fty $( => $parse_ty )?)>()?;
+                                        set_field(&mut $field, val, stringify!($field))?;
+                                    }
+                                )*
+                                _ => {
+                                    map.next_value::<IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok($ty {
+                            $(
+                                $field: impl_map_deserialize!(@finish $field, $mode $( ( $default ) )?),
+                            )*
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(StructVisitor)
+            }
+        }
+    };
+    (@slot $fty:ty => $parse_ty:ty, required) => { Option<$parse_ty> };
+    (@slot $fty:ty, required) => { Option<$fty> };
+    (@slot $fty:ty => $parse_ty:ty, default) => { Option<$parse_ty> };
+    (@slot $fty:ty, default) => { Option<$fty> };
+    (@slot $fty:ty => $parse_ty:ty, optional) => { Option<Option<$parse_ty>> };
+    (@slot $fty:ty, optional) => { Option<$fty> };
+    (@val $fty:ty => $parse_ty:ty) => { $parse_ty };
+    (@val $fty:ty) => { $fty };
+    (@finish $field:ident, required) => {
+        $field.ok_or_else(|| de::Error::missing_field(stringify!($field)))?.into()
+    };
+    (@finish $field:ident, default ( $default:expr )) => {
+        $field.map(Into::into).unwrap_or_else(|| $default)
+    };
+    (@finish $field:ident, optional) => {
+        $field.flatten().map(Into::into)
+    };
+}
+
+struct FiniteF64(f64);
+
+impl From<FiniteF64> for f64 {
+    fn from(value: FiniteF64) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_finite_f64(deserializer).map(Self)
+    }
+}
+
+struct ClockAnomaly(bool);
+
+impl From<ClockAnomaly> for bool {
+    fn from(value: ClockAnomaly) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockAnomaly {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_clock_anomaly(deserializer).map(Self)
+    }
+}
+
+struct TimedOut(bool);
+
+impl From<TimedOut> for bool {
+    fn from(value: TimedOut) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for TimedOut {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_timed_out(deserializer).map(Self)
+    }
+}
+
+#[derive(Debug)]
 struct RequestHeader {
-    #[serde(default)]
     op: Option<String>,
-    #[serde(default)]
     schema: Option<IgnoredAny>,
-    #[serde(default)]
     run: Option<IgnoredAny>,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(RequestHeader, "a JSON object" {
+    op: Option<String> = optional,
+    schema: Option<IgnoredAny> = optional,
+    run: Option<IgnoredAny> = optional,
+});
+
+#[derive(Debug)]
 struct DifftestRunCaseRequest {
     schema: i64,
-    #[serde(default)]
     tick: Option<DifftestTickInput>,
     run: DifftestRunInput,
     checks: Vec<DifftestCheckInput>,
     open_tasks: Vec<DifftestOpenTaskInput>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
+    schema: i64 = required,
+    tick: Option<DifftestTickInput> = optional,
+    run: DifftestRunInput = required,
+    checks: Vec<DifftestCheckInput> = required,
+    open_tasks: Vec<DifftestOpenTaskInput> = required,
+});
+
+#[derive(Debug, Default)]
 struct DifftestTickInput {
-    #[serde(default)]
     started_at: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(DifftestTickInput, "a tick object" {
+    started_at: Option<String> = optional,
+});
+
+#[derive(Debug)]
 struct DifftestRunInput {
     check_name: String,
-    #[serde(default)]
-    started_at: Option<String>,
-    #[serde(default)]
-    finished_at: Option<String>,
-    #[serde(default)]
+    started_at: String,
+    finished_at: String,
     exit_code: Option<i64>,
     aborted: bool,
-    #[serde(default)]
-    stdout_excerpt: Option<String>,
-    #[serde(default)]
-    stderr_excerpt: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_clock_anomaly")]
+    stdout_excerpt: String,
+    stderr_excerpt: String,
     clock_anomaly: bool,
-    #[serde(default)]
     fidelity: DifftestFidelityInput,
 }
 
-#[derive(Debug, Deserialize, Default)]
+impl_map_deserialize!(DifftestRunInput, "a run object" {
+    check_name: String = required,
+    started_at: String = required,
+    finished_at: String = required,
+    exit_code: Option<i64> = required,
+    aborted: bool = required,
+    stdout_excerpt: String = required,
+    stderr_excerpt: String = required,
+    clock_anomaly: bool => ClockAnomaly = default(false),
+    fidelity: DifftestFidelityInput = default(DifftestFidelityInput::default()),
+});
+
+#[derive(Debug, Default)]
 struct DifftestFidelityInput {
-    #[serde(default, deserialize_with = "deserialize_timed_out")]
     timed_out: bool,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(DifftestFidelityInput, "a fidelity object" {
+    timed_out: bool => TimedOut = default(false),
+});
+
+#[derive(Debug)]
 struct DifftestCheckInput {
     name: String,
-    #[serde(default)]
     skill: String,
     fault_threshold: i64,
     fault_count: i64,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(DifftestCheckInput, "a check object" {
+    name: String = required,
+    skill: String = required,
+    fault_threshold: i64 = required,
+    fault_count: i64 = required,
+});
+
+#[derive(Debug)]
 struct DifftestOpenTaskInput {
-    #[serde(default)]
     task_id: Option<String>,
-    #[serde(default)]
-    check_name: Option<String>,
+    check_name: String,
     kind: String,
-    #[serde(default)]
     dedup_key: String,
-    #[serde(default = "default_todo")]
     lane: String,
 }
 
-fn default_todo() -> String {
-    "todo".to_string()
-}
+impl_map_deserialize!(DifftestOpenTaskInput, "an open task object" {
+    task_id: Option<String> = optional,
+    check_name: String = required,
+    kind: String = required,
+    dedup_key: String = required,
+    lane: String = required,
+});
 
 fn deserialize_timed_out<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -223,60 +386,74 @@ where
     deserializer.deserialize_any(ClockAnomalyVisitor)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct ParseEventsRequest {
     stdout_b64: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(ParseEventsRequest, "a parse_events request object" {
+    stdout_b64: String = required,
+});
+
+#[derive(Debug)]
 struct RowInput {
-    #[serde(deserialize_with = "deserialize_finite_f64")]
     interval: f64,
-    #[serde(default)]
     last_started: Option<String>,
-    #[serde(default)]
     last_actual_started_at: Option<String>,
-    #[serde(default)]
     last_outcome: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(RowInput, "a row object" {
+    interval: f64 => FiniteF64 = required,
+    last_started: Option<String> = optional,
+    last_actual_started_at: Option<String> = optional,
+    last_outcome: Option<String> = optional,
+});
+
+#[derive(Debug)]
 struct DueInfoRequest {
-    #[serde(deserialize_with = "deserialize_finite_f64")]
     tick_started_ts: f64,
     row: RowInput,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(DueInfoRequest, "a due_info request object" {
+    tick_started_ts: f64 => FiniteF64 = required,
+    row: RowInput = required,
+});
+
+#[derive(Debug)]
 struct SelectDueRequest {
-    #[serde(deserialize_with = "deserialize_finite_f64")]
     tick_started_ts: f64,
-    #[serde(default)]
     checks: Vec<SelectRowInput>,
 }
 
-#[derive(Debug, Deserialize)]
+impl_map_deserialize!(SelectDueRequest, "a select_due request object" {
+    tick_started_ts: f64 => FiniteF64 = required,
+    checks: Vec<SelectRowInput> = default(Vec::new()),
+});
+
+#[derive(Debug)]
 struct SelectRowInput {
     name: String,
-    #[serde(deserialize_with = "deserialize_finite_f64")]
     interval: f64,
-    #[serde(default)]
     last_started: Option<String>,
-    #[serde(default)]
     last_actual_started_at: Option<String>,
-    #[serde(default)]
     last_outcome: Option<String>,
-    #[serde(default)]
     toml_order: i64,
-    #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(default = "default_true")]
     toml_enabled: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
+impl_map_deserialize!(SelectRowInput, "a select_due check object" {
+    name: String = required,
+    interval: f64 => FiniteF64 = required,
+    last_started: Option<String> = optional,
+    last_actual_started_at: Option<String> = optional,
+    last_outcome: Option<String> = optional,
+    toml_order: i64 = default(0),
+    enabled: bool = default(true),
+    toml_enabled: bool = default(true),
+});
 
 impl RowInput {
     fn into_check_row(self) -> CheckRow {
@@ -514,22 +691,19 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         .into_iter()
         .map(|task| OpenTask {
             task_id: task.task_id,
-            check_name: task.check_name.unwrap_or_default(),
+            check_name: task.check_name,
             kind: task.kind,
             dedup_key: task.dedup_key,
             lane: task.lane,
         })
         .collect();
 
-    let actual_started = request.run.started_at.as_deref().unwrap_or("");
+    let actual_started = request.run.started_at.as_str();
     let tick_started = request
         .tick
         .as_ref()
         .and_then(|tick| tick.started_at.as_deref())
         .unwrap_or(actual_started);
-    let finished = request.run.finished_at.as_deref().unwrap_or("");
-    let stdout = request.run.stdout_excerpt.as_deref().unwrap_or("");
-    let stderr = request.run.stderr_excerpt.as_deref().unwrap_or("");
 
     let decision = commit_check_run(&CommitCheckRunInput {
         check_name: &request.run.check_name,
@@ -539,10 +713,10 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         clock_anomaly: request.run.clock_anomaly,
         tick_started_iso: tick_started,
         actual_started_iso: actual_started,
-        finished_iso: finished,
+        finished_iso: &request.run.finished_at,
         exit_code: request.run.exit_code,
-        raw_stdout: stdout.as_bytes(),
-        raw_stderr: stderr.as_bytes(),
+        raw_stdout: request.run.stdout_excerpt.as_bytes(),
+        raw_stderr: request.run.stderr_excerpt.as_bytes(),
         timed_out: request.run.fidelity.timed_out,
         aborted: request.run.aborted,
         open_tasks: &open_tasks,
@@ -942,12 +1116,91 @@ mod tests {
         missing_open_tasks.as_object_mut().unwrap().remove("open_tasks");
         assert_eq!(run_str(&missing_open_tasks.to_string()).unwrap_err().code, "invalid_request");
 
+        // M1: required fields must fail closed when omitted (no silent defaults).
+        let mut missing_skill = base.clone();
+        missing_skill["checks"][0].as_object_mut().unwrap().remove("skill");
+        assert_eq!(run_str(&missing_skill.to_string()).unwrap_err().code, "invalid_request");
+
+        let open_task_template = json!({
+            "task_id": "t1",
+            "check_name": "c1",
+            "kind": "event",
+            "dedup_key": "k1",
+            "lane": "todo",
+        });
+        for field in ["dedup_key", "check_name", "lane"] {
+            let mut missing_task_field = base.clone();
+            let mut task = open_task_template.clone();
+            task.as_object_mut().unwrap().remove(field);
+            missing_task_field["open_tasks"] = json!([task]);
+            let err = run_str(&missing_task_field.to_string()).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "missing open_task.{field} should be rejected");
+        }
+
+        for field in [
+            "stdout_excerpt",
+            "stderr_excerpt",
+            "exit_code",
+            "started_at",
+            "finished_at",
+        ] {
+            let mut missing_run_field = base.clone();
+            missing_run_field["run"].as_object_mut().unwrap().remove(field);
+            let err = run_str(&missing_run_field.to_string()).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "missing run.{field} should be rejected");
+        }
+
+        // Null is rejected for NOT NULL run fields (only exit_code is nullable).
+        for field in ["started_at", "finished_at", "stdout_excerpt", "stderr_excerpt"] {
+            let mut null_run_field = base.clone();
+            null_run_field["run"][field] = Value::Null;
+            let err = run_str(&null_run_field.to_string()).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "null run.{field} should be rejected");
+        }
+
+        // M1 boundary: explicit empty strings for skill / dedup_key and explicit null exit_code remain valid.
+        let mut empty_strings = base.clone();
+        empty_strings["checks"][0]["skill"] = json!("");
+        empty_strings["open_tasks"] = json!([{
+            "task_id": "t1",
+            "check_name": "c1",
+            "kind": "event",
+            "dedup_key": "",
+            "lane": "todo",
+        }]);
+        assert_eq!(run_str(&empty_strings.to_string()).unwrap()["outcome"], "ok_silent");
+
+        // M2: positional arrays (struct-from-sequence) must be rejected at every level.
+        let mut checks_array_item = base.clone();
+        checks_array_item["checks"] = json!([["c1", "ev-skill", 3, 0]]);
+        assert_eq!(run_str(&checks_array_item.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut run_array = base.clone();
+        run_array["run"] = json!(["c1", "2023-11-14T22:13:21.000000+00:00", "2023-11-14T22:13:22.000000+00:00", 0, false, "", ""]);
+        assert_eq!(run_str(&run_array.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut fidelity_array = base.clone();
+        fidelity_array["run"]["fidelity"] = json!([true]);
+        assert_eq!(run_str(&fidelity_array.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut open_tasks_array_item = base.clone();
+        open_tasks_array_item["open_tasks"] = json!([["t1", "c1", "event", "k1", "todo"]]);
+        assert_eq!(run_str(&open_tasks_array_item.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut tick_array = base.clone();
+        tick_array["tick"] = json!(["2023-11-14T22:13:20.000000+00:00"]);
+        assert_eq!(run_str(&tick_array.to_string()).unwrap_err().code, "invalid_request");
+
         let raw_cases = [
             r#"{}"#,
+            r#"[]"#,
+            r#"[1]"#,
             r#"{"op":123}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":{"$serde_json::private::Number":"0"}},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":1.5},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","aborted":false,"exit_code":0},"checks":[{"name":"c1","skill":"s","fault_threshold":{"$serde_json::private::Number":"1"},"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"op":"due_info","tick_started_ts":1000.0,"row":[300]}"#,
+            r#"{"op":"select_due","tick_started_ts":1000.0,"checks":[["a",60]]}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21.000000+00:00","finished_at":"2023-11-14T22:13:22.000000+00:00","exit_code":{"$serde_json::private::Number":"0"},"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21.000000+00:00","finished_at":"2023-11-14T22:13:22.000000+00:00","exit_code":1.5,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s","fault_threshold":1,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21.000000+00:00","finished_at":"2023-11-14T22:13:22.000000+00:00","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s","fault_threshold":{"$serde_json::private::Number":"1"},"fault_count":0}],"open_tasks":[]}"#,
         ];
         for raw in raw_cases {
             let err = run_str(raw).unwrap_err();

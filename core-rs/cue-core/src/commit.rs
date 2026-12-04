@@ -306,6 +306,8 @@ pub fn has_open_fault(open_tasks: &[OpenTask], check_name: &str) -> bool {
 ///
 /// Suppressed events do not consume `event_cap`, and suppressed events appearing
 /// after `event_cap` is reached are still recorded in `events`.
+/// Assumes `dedup_key` uniqueness within `parsed_events`, as duplicate keys in a
+/// single stdout are already rejected by `parse_check_jsonl` (C3).
 pub fn process_events(
     check_name: &str,
     skill: &str,
@@ -361,7 +363,7 @@ pub fn process_events(
 
 /// Decide the full C4–C8 commit outcome and side-effect specifications for one check run.
 pub fn commit_check_run(input: &CommitCheckRunInput<'_>) -> Result<CommitDecision, CommitError> {
-    if input.check_name.trim().is_empty() {
+    if strip_python_whitespace(input.check_name).is_empty() {
         return Err(CommitError::EmptyCheckName);
     }
     if input.fault_threshold < 1 {
@@ -923,9 +925,74 @@ mod tests {
     // --- Fail-closed error cases ---
 
     #[test]
+    fn c5_c8_event_request_truncation_boundary_fixed_literal() {
+        let exact_1000 = "あ".repeat(1000);
+        let line_1000 = serde_json::json!({"title": "t", "body": exact_1000}).to_string();
+        let mut input = base_input(&[]);
+        input.raw_stdout = line_1000.as_bytes();
+        let d_1000 = commit_check_run(&input).unwrap();
+        assert_eq!(d_1000.tasks_created[0].request, exact_1000);
+        assert_eq!(d_1000.tasks_created[0].request.chars().count(), 1000);
+
+        let over_1001 = format!("{exact_1000}Z");
+        assert_eq!(over_1001.chars().count(), 1001);
+        let line_1001 = serde_json::json!({"title": "t", "body": over_1001}).to_string();
+        input.raw_stdout = line_1001.as_bytes();
+        let d_1001 = commit_check_run(&input).unwrap();
+        assert_eq!(d_1001.tasks_created[0].request, exact_1000);
+        assert_eq!(d_1001.tasks_created[0].request.chars().count(), 1000);
+    }
+
+    #[test]
+    fn c8_fault_title_and_request_truncation_boundary_fixed_literal() {
+        // "[check-fault] " (14) + " (failed_exit)" (14) = 28 chars outside check_name.
+        let name_200 = "あ".repeat(172);
+        let expected_title_200 = format!("[check-fault] {name_200} (failed_exit)");
+        assert_eq!(expected_title_200.chars().count(), 200);
+
+        let mut input = base_input(&[]);
+        input.check_name = &name_200;
+        input.fault_threshold = 1;
+        input.exit_code = Some(1);
+        let d_title_200 = commit_check_run(&input).unwrap();
+        assert_eq!(d_title_200.tasks_created[0].title, expected_title_200);
+        assert_eq!(d_title_200.tasks_created[0].title.chars().count(), 200);
+
+        let name_201 = "あ".repeat(173);
+        let expected_title_201 = format!("[check-fault] {name_201} (failed_exit");
+        assert_eq!(expected_title_201.chars().count(), 200);
+        input.check_name = &name_201;
+        let d_title_201 = commit_check_run(&input).unwrap();
+        assert_eq!(d_title_201.tasks_created[0].title, expected_title_201);
+        assert_eq!(d_title_201.tasks_created[0].title.chars().count(), 200);
+
+        // "check=c1 outcome=failed_exit exit_code=1\n" is 41 chars.
+        let prefix = "check=c1 outcome=failed_exit exit_code=1\n";
+        assert_eq!(prefix.chars().count(), 41);
+        let stderr_959 = "あ".repeat(959);
+        let expected_req_1000 = format!("{prefix}{stderr_959}");
+        assert_eq!(expected_req_1000.chars().count(), 1000);
+
+        input.check_name = "c1";
+        input.raw_stderr = stderr_959.as_bytes();
+        let d_req_1000 = commit_check_run(&input).unwrap();
+        assert_eq!(d_req_1000.tasks_created[0].request, expected_req_1000);
+        assert_eq!(d_req_1000.tasks_created[0].request.chars().count(), 1000);
+
+        let stderr_960 = format!("{stderr_959}Z");
+        input.raw_stderr = stderr_960.as_bytes();
+        let d_req_1001 = commit_check_run(&input).unwrap();
+        assert_eq!(d_req_1001.tasks_created[0].request, expected_req_1000);
+        assert_eq!(d_req_1001.tasks_created[0].request.chars().count(), 1000);
+    }
+
+    #[test]
     fn commit_check_run_rejects_invalid_inputs_fail_closed() {
         let mut input = base_input(&[]);
         input.check_name = "   ";
+        assert_eq!(commit_check_run(&input).unwrap_err(), CommitError::EmptyCheckName);
+
+        input.check_name = "\u{001c}\u{001d}\u{001e}\u{001f}";
         assert_eq!(commit_check_run(&input).unwrap_err(), CommitError::EmptyCheckName);
 
         let mut input = base_input(&[]);
