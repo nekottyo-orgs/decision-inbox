@@ -188,6 +188,18 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
             detail: "argv must be non-empty",
         });
     }
+    if !is_non_blank_no_nul(&item.argv[0]) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "argv[0] must be non-blank without NUL",
+        });
+    }
+    if item.argv[1..].iter().any(|arg| arg.contains('\0')) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "argv elements must not contain NUL",
+        });
+    }
     if item.command_identity != format_json_string_array(&item.argv) {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
@@ -757,15 +769,62 @@ mod tests {
             "invalid_configured_check"
         );
 
-        // (c) Consistent single-element and multi-element argv configurations succeed.
+        // (c) Consistent single-element and multi-element argv configurations succeed,
+        //     including empty strings in secondary arguments.
         let single_ok = cfg_check("single", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
         let multi_ok = cfg_check("multi", r#"["a.sh", "--flag"]"#, &["/repo/a.sh", "--flag"], 1);
+        let empty_arg_ok = cfg_check("empty_arg", r#"["a.sh", ""]"#, &["/repo/a.sh", ""], 2);
+        let multi_x_ok = cfg_check("multi_x", r#"["a.sh", "x"]"#, &["/repo/a.sh", "x"], 3);
         assert_eq!(multi_ok.command_identity, r#"["/repo/a.sh", "--flag"]"#);
-        let ops = plan_checks_mirror_sync(&[], &[single_ok.clone(), multi_ok.clone()]).unwrap();
+        let ops = plan_checks_mirror_sync(
+            &[],
+            &[
+                single_ok.clone(),
+                multi_ok.clone(),
+                empty_arg_ok.clone(),
+                multi_x_ok.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ops.len(), 4);
+        let rows = apply_ops(&[], &ops);
+        assert_eq!(
+            plan_checks_mirror_sync(&rows, &[single_ok, multi_ok, empty_arg_ok, multi_x_ok])
+                .unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn c1_mirror_sync_validates_argv_content_matching_config_rules() {
+        // Rejected even when command_identity is canonically formatted from the invalid argv.
+        for bad_argv in [
+            vec![""],
+            vec!["  "],
+            vec!["\t\n"],
+            vec!["a\0b"],
+            vec!["/repo/a.sh", "a\0b"],
+        ] {
+            let bad = cfg_check("bad_argv", r#"["a.sh"]"#, &bad_argv, 0);
+            let err = plan_checks_mirror_sync(&[], &[bad]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MirrorError::InvalidConfiguredCheck { ref name, .. } if name == "bad_argv"
+                ),
+                "expected InvalidConfiguredCheck for argv {bad_argv:?}, got {err:?}"
+            );
+        }
+
+        // Accepted when argv[0] is non-blank without NUL and secondary elements are empty or normal.
+        let empty_secondary = cfg_check("ok_empty_arg", r#"["a.sh", ""]"#, &["/repo/a.sh", ""], 0);
+        let normal_secondary = cfg_check("ok_x_arg", r#"["a.sh", "x"]"#, &["/repo/a.sh", "x"], 1);
+        let ops = plan_checks_mirror_sync(&[], &[empty_secondary.clone(), normal_secondary.clone()])
+            .unwrap();
         assert_eq!(ops.len(), 2);
         let rows = apply_ops(&[], &ops);
         assert_eq!(
-            plan_checks_mirror_sync(&rows, &[single_ok, multi_ok]).unwrap(),
+            plan_checks_mirror_sync(&rows, &[empty_secondary, normal_secondary]).unwrap(),
             vec![]
         );
     }
