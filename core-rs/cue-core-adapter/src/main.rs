@@ -786,7 +786,7 @@ fn main() {
             println!("{}", serde_json::to_string(&response).expect("JSON is serialisable"));
         }
         Err(error) => {
-            eprintln!("cue-core-adapter: {}: {}", error.code, error.message);
+            eprintln!("cue-core-adapter: {}", error.code);
             let response = json!({
                 "ok": false,
                 "error": {

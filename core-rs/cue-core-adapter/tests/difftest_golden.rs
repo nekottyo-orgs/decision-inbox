@@ -7,11 +7,11 @@ use std::fs::File;
 #[cfg(not(unix))]
 use std::hash::{BuildHasher, Hasher};
 #[cfg(unix)]
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -562,4 +562,54 @@ fn temp_dir_creates_private_0700_directory() {
     let path = dir.path.clone();
     drop(dir);
     assert!(!path.exists());
+}
+
+#[test]
+fn adapter_error_stderr_omits_message_and_stdout_keeps_structured_json() {
+    let adapter_bin = env!("CARGO_BIN_EXE_cue-core-adapter");
+    let secret_check = "secret-check-name-xyz";
+    let request = serde_json::json!({
+        "schema": 1,
+        "run": {
+            "check_name": secret_check,
+            "started_at": "2023-11-14T22:13:21.000000+00:00",
+            "finished_at": "2023-11-14T22:13:22.000000+00:00",
+            "exit_code": 0,
+            "aborted": false,
+            "stdout_excerpt": "",
+            "stderr_excerpt": "",
+        },
+        "checks": [],
+        "open_tasks": [],
+    })
+    .to_string();
+
+    let mut child = Command::new(adapter_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cue-core-adapter");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(request.as_bytes())
+        .expect("write request");
+    let output = child.wait_with_output().expect("wait cue-core-adapter");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr, "cue-core-adapter: unknown_check\n");
+    assert!(!stderr.contains(secret_check));
+    assert!(!stderr.contains("not found in checks snapshot"));
+
+    let stdout_json: Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    assert_eq!(stdout_json["ok"], false);
+    assert_eq!(stdout_json["error"]["code"], "unknown_check");
+    let msg = stdout_json["error"]["message"]
+        .as_str()
+        .expect("error.message must be a string");
+    assert!(msg.contains(secret_check));
 }
