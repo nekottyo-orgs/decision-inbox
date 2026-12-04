@@ -88,6 +88,7 @@ impl ConfigValue {
     fn as_i64_strict(&self) -> Option<i64> {
         match self {
             ConfigValue::Int(v) => Some(*v),
+            ConfigValue::Uint(v) => i64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -989,7 +990,8 @@ mod tests {
         for bad_ft in [
             ConfigValue::Int(0),
             ConfigValue::Int(-1),
-            ConfigValue::Uint(1u64 << 63), // 9223372036854775808
+            ConfigValue::Uint(0),
+            ConfigValue::Uint(i64::MAX as u64 + 1), // 9223372036854775808
             ConfigValue::Float(3.0),
             ConfigValue::Bool(true),
             ConfigValue::String("3".into()),
@@ -1002,11 +1004,18 @@ mod tests {
             assert_eq!(err.code(), "invalid_fault_threshold", "ft={bad_ft:?}");
         }
 
-        for ok_ft in [1_i64, i64::MAX] {
+        for (raw_ft, expected_ft) in [
+            (ConfigValue::Int(1), 1_i64),
+            (ConfigValue::Int(i64::MAX), i64::MAX),
+            (ConfigValue::Uint(1), 1_i64),
+            (ConfigValue::Uint(3), 3_i64),
+            (ConfigValue::Uint(i64::MAX as u64), i64::MAX),
+        ] {
             let mut c = base_check_table();
-            c.insert("fault_threshold".into(), ConfigValue::Int(ok_ft));
-            let res = validate_checks_config(&base_root(vec![ConfigValue::Table(c)]), &ctx).unwrap();
-            assert_eq!(res.checks[0].fault_threshold, ok_ft);
+            c.insert("fault_threshold".into(), raw_ft.clone());
+            let res = validate_checks_config(&base_root(vec![ConfigValue::Table(c)]), &ctx)
+                .unwrap_or_else(|err| panic!("expected ok for {raw_ft:?}, got {err:?}"));
+            assert_eq!(res.checks[0].fault_threshold, expected_ft);
         }
     }
 
@@ -1094,23 +1103,22 @@ mod tests {
             }
         );
 
-        let mut boundary_min = BTreeMap::new();
-        boundary_min.insert("threshold_seconds".into(), ConfigValue::Int(1));
-        assert_eq!(
-            parse_task_stagnation_config(Some(&ConfigValue::Table(boundary_min)))
-                .unwrap()
-                .threshold_seconds,
-            1
-        );
-
-        let mut boundary_max = BTreeMap::new();
-        boundary_max.insert("threshold_seconds".into(), ConfigValue::Int(i64::MAX));
-        assert_eq!(
-            parse_task_stagnation_config(Some(&ConfigValue::Table(boundary_max)))
-                .unwrap()
-                .threshold_seconds,
-            i64::MAX
-        );
+        for (raw_ts, expected_ts) in [
+            (ConfigValue::Int(1), 1_i64),
+            (ConfigValue::Int(i64::MAX), i64::MAX),
+            (ConfigValue::Uint(1), 1_i64),
+            (ConfigValue::Uint(3), 3_i64),
+            (ConfigValue::Uint(i64::MAX as u64), i64::MAX),
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert("threshold_seconds".into(), raw_ts.clone());
+            assert_eq!(
+                parse_task_stagnation_config(Some(&ConfigValue::Table(m)))
+                    .unwrap_or_else(|err| panic!("expected ok for {raw_ts:?}, got {err:?}"))
+                    .threshold_seconds,
+                expected_ts
+            );
+        }
 
         let bad_cases = [
             ConfigValue::Array(vec![]),
@@ -1147,6 +1155,11 @@ mod tests {
             }),
             ConfigValue::Table({
                 let mut m = BTreeMap::new();
+                m.insert("threshold_seconds".into(), ConfigValue::Uint(0));
+                m
+            }),
+            ConfigValue::Table({
+                let mut m = BTreeMap::new();
                 m.insert("threshold_seconds".into(), ConfigValue::Bool(true));
                 m
             }),
@@ -1157,12 +1170,20 @@ mod tests {
             }),
             ConfigValue::Table({
                 let mut m = BTreeMap::new();
+                m.insert("threshold_seconds".into(), ConfigValue::Float(3.0));
+                m
+            }),
+            ConfigValue::Table({
+                let mut m = BTreeMap::new();
                 m.insert("threshold_seconds".into(), ConfigValue::Float(60.0));
                 m
             }),
             ConfigValue::Table({
                 let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Uint(1u64 << 63));
+                m.insert(
+                    "threshold_seconds".into(),
+                    ConfigValue::Uint(i64::MAX as u64 + 1),
+                );
                 m
             }),
             ConfigValue::Table({

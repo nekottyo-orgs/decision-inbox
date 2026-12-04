@@ -20,8 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::config::{
-    format_json_string_map, is_non_blank_no_nul, is_valid_env_key, ValidatedCheck,
-    CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC,
+    format_json_string_array, format_json_string_map, is_non_blank_no_nul, is_valid_env_key,
+    ValidatedCheck, CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC,
 };
 
 /// Snapshot of an existing row from the SQLite `checks` table.
@@ -182,6 +182,18 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
             detail: "command_identity must be non-empty without NUL",
         });
     }
+    if item.argv.is_empty() {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "argv must be non-empty",
+        });
+    }
+    if item.command_identity != format_json_string_array(&item.argv) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command_identity must match argv",
+        });
+    }
     if item.toml_order < 0 {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
@@ -298,13 +310,15 @@ mod tests {
 
     use super::*;
 
-    fn cfg_check(name: &str, cmd: &str, cmd_id: &str, toml_order: i64) -> ValidatedCheck {
+    fn cfg_check(name: &str, cmd: &str, argv: &[&str], toml_order: i64) -> ValidatedCheck {
+        let argv_vec: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let command_identity = format_json_string_array(&argv_vec);
         ValidatedCheck {
             name: name.into(),
             interval: 60.0,
             command: cmd.into(),
-            command_identity: cmd_id.into(),
-            argv: vec![cmd_id.into()],
+            command_identity,
+            argv: argv_vec,
             timeout: 10.0,
             skill: "s1".into(),
             env: BTreeMap::new(),
@@ -371,8 +385,8 @@ mod tests {
 
     #[test]
     fn c1_mirror_sync_disables_removed_and_disabled_checks_and_is_idempotent() {
-        let keep_cfg = cfg_check("keep", r#"["scripts/fail.sh"]"#, r#"["/repo/scripts/fail.sh"]"#, 0);
-        let drop_cfg = cfg_check("drop", r#"["scripts/fail.sh"]"#, r#"["/repo/scripts/fail.sh"]"#, 1);
+        let keep_cfg = cfg_check("keep", r#"["scripts/fail.sh"]"#, &["/repo/scripts/fail.sh"], 0);
+        let drop_cfg = cfg_check("drop", r#"["scripts/fail.sh"]"#, &["/repo/scripts/fail.sh"], 1);
 
         // Initial insert from zero existing rows.
         let initial_ops = plan_checks_mirror_sync(&[], &[keep_cfg.clone(), drop_cfg.clone()]).unwrap();
@@ -419,7 +433,7 @@ mod tests {
         let mut base_cfg = cfg_check(
             "flaky",
             r#"["scripts/flaky.sh"]"#,
-            r#"["/repo/scripts/flaky.sh"]"#,
+            &["/repo/scripts/flaky.sh"],
             0,
         );
         let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[base_cfg.clone()]).unwrap());
@@ -445,7 +459,8 @@ mod tests {
 
         let mut v2_cfg = base_cfg;
         v2_cfg.command = r#"["scripts/flaky_v2.sh"]"#.into();
-        v2_cfg.command_identity = r#"["/repo/scripts/flaky_v2.sh"]"#.into();
+        v2_cfg.argv = vec!["/repo/scripts/flaky_v2.sh".into()];
+        v2_cfg.command_identity = format_json_string_array(&v2_cfg.argv);
         v2_cfg.env.clear();
         let ops2 = plan_checks_mirror_sync(&rows2, &[v2_cfg.clone()]).unwrap();
         assert_eq!(ops2.len(), 1);
@@ -468,7 +483,7 @@ mod tests {
         let str_cfg = cfg_check(
             "ambig",
             r#"["[\"probe\"]"]"#,
-            r#"["/repo/[\"probe\"]"]"#,
+            &[r#"/repo/["probe"]"#],
             0,
         );
         let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[str_cfg.clone()]).unwrap());
@@ -483,7 +498,7 @@ mod tests {
         // Switch to array form `["probe"]` -> different command_identity -> fault_count resets to 0.
         let mut rows2 = apply_ops(&rows, &ops1);
         rows2[0].fault_count = 2;
-        let mut arr_cfg = cfg_check("ambig", r#"["probe"]"#, r#"["/repo/probe"]"#, 0);
+        let mut arr_cfg = cfg_check("ambig", r#"["probe"]"#, &["/repo/probe"], 0);
         arr_cfg.timeout = 20.0;
         let ops2 = plan_checks_mirror_sync(&rows2, &[arr_cfg]).unwrap();
         assert!(matches!(
@@ -500,7 +515,7 @@ mod tests {
         assert_eq!(plan_checks_mirror_sync(&[], &[]).unwrap(), vec![]);
 
         // All checks disabled in config, starting from zero existing rows -> Insert with enabled=false, fault_count=0.
-        let mut dis = cfg_check("c1", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+        let mut dis = cfg_check("c1", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
         dis.enabled = false;
         let ops = plan_checks_mirror_sync(&[], &[dis.clone()]).unwrap();
         assert!(matches!(&ops[0], MirrorOp::Insert(v) if !v.enabled && v.fault_count == 0));
@@ -563,9 +578,9 @@ mod tests {
         assert_eq!(plan_checks_mirror_sync(&after, &[]).unwrap(), vec![]);
 
         // Reordering checks updates `toml_order` while preserving `fault_count`, and is idempotent.
-        let mut reordered_a = cfg_check("a", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+        let mut reordered_a = cfg_check("a", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
         reordered_a.interval = 60.0;
-        let mut reordered_b = cfg_check("b", r#"["b.sh"]"#, r#"["/repo/b.sh"]"#, 1);
+        let mut reordered_b = cfg_check("b", r#"["b.sh"]"#, &["/repo/b.sh"], 1);
         reordered_b.interval = 60.0;
         let mut reordered_rows = apply_ops(
             &[],
@@ -598,11 +613,11 @@ mod tests {
     #[test]
     fn c1_mirror_sync_handles_re_enable_same_identity_symlink_and_lowered_threshold() {
         // 1. Symlink path change with unchanged `command_identity` preserves `fault_count`.
-        let orig = cfg_check("sym", r#"["scripts/link_a.sh"]"#, r#"["/repo/scripts/real.sh"]"#, 0);
+        let orig = cfg_check("sym", r#"["scripts/link_a.sh"]"#, &["/repo/scripts/real.sh"], 0);
         let mut rows = apply_ops(&[], &plan_checks_mirror_sync(&[], &[orig]).unwrap());
         rows[0].fault_count = 2;
 
-        let mut new_link = cfg_check("sym", r#"["scripts/link_b.sh"]"#, r#"["/repo/scripts/real.sh"]"#, 0);
+        let mut new_link = cfg_check("sym", r#"["scripts/link_b.sh"]"#, &["/repo/scripts/real.sh"], 0);
         new_link.fault_threshold = 1; // Lowered below existing fault_count=2 (C7 boundary)
         let ops_sym = plan_checks_mirror_sync(&rows, &[new_link.clone()]).unwrap();
         assert_eq!(ops_sym.len(), 1);
@@ -640,7 +655,7 @@ mod tests {
 
     #[test]
     fn c1_mirror_sync_rejects_invalid_and_duplicate_inputs_fail_closed() {
-        let valid = cfg_check("c1", r#"["a.sh"]"#, r#"["/repo/a.sh"]"#, 0);
+        let valid = cfg_check("c1", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
 
         // Duplicate configured checks.
         let err = plan_checks_mirror_sync(&[], &[valid.clone(), valid.clone()]).unwrap_err();
@@ -685,6 +700,73 @@ mod tests {
         assert_eq!(
             plan_checks_mirror_sync(&[], &[neg_order]).unwrap_err().code(),
             "invalid_configured_check"
+        );
+    }
+
+    #[test]
+    fn c1_mirror_sync_rejects_empty_argv_and_mismatched_command_identity() {
+        // (a) Empty argv is rejected, both with a non-empty command_identity and with "[]".
+        let mut empty_argv = cfg_check("c1", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
+        empty_argv.argv.clear();
+        let err = plan_checks_mirror_sync(&[], &[empty_argv]).unwrap_err();
+        assert!(matches!(
+            err,
+            MirrorError::InvalidConfiguredCheck { ref name, .. } if name == "c1"
+        ));
+
+        let mut empty_argv_matching_json = cfg_check("c1", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
+        empty_argv_matching_json.argv.clear();
+        empty_argv_matching_json.command_identity = "[]".into();
+        let err = plan_checks_mirror_sync(&[], &[empty_argv_matching_json]).unwrap_err();
+        assert!(matches!(
+            err,
+            MirrorError::InvalidConfiguredCheck { ref name, .. } if name == "c1"
+        ));
+
+        // (b) Changing argv while keeping the old command_identity is rejected before planning
+        //     (prevents inheriting fault_count from the previous command).
+        let existing_rows = vec![ExistingCheckRow {
+            name: "flaky".into(),
+            interval: 60.0,
+            command: r#"["a.sh"]"#.into(),
+            timeout: 10.0,
+            skill: "s1".into(),
+            env: "{}".into(),
+            fault_threshold: 3,
+            enabled: true,
+            toml_order: 0,
+            fault_count: 2,
+            prev_command: r#"["/repo/a.sh"]"#.into(),
+        }];
+        let mut stale_identity = cfg_check("flaky", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
+        stale_identity.command = r#"["b.sh"]"#.into();
+        stale_identity.argv = vec!["/repo/b.sh".into()];
+        let err = plan_checks_mirror_sync(&existing_rows, &[stale_identity]).unwrap_err();
+        assert!(matches!(
+            err,
+            MirrorError::InvalidConfiguredCheck { ref name, .. } if name == "flaky"
+        ));
+
+        // Multi-element argv with non-canonical JSON spacing is also rejected.
+        let mut non_canonical = cfg_check("multi", r#"["a.sh", "--flag"]"#, &["/repo/a.sh", "--flag"], 0);
+        non_canonical.command_identity = r#"["/repo/a.sh","--flag"]"#.into();
+        assert_eq!(
+            plan_checks_mirror_sync(&[], &[non_canonical])
+                .unwrap_err()
+                .code(),
+            "invalid_configured_check"
+        );
+
+        // (c) Consistent single-element and multi-element argv configurations succeed.
+        let single_ok = cfg_check("single", r#"["a.sh"]"#, &["/repo/a.sh"], 0);
+        let multi_ok = cfg_check("multi", r#"["a.sh", "--flag"]"#, &["/repo/a.sh", "--flag"], 1);
+        assert_eq!(multi_ok.command_identity, r#"["/repo/a.sh", "--flag"]"#);
+        let ops = plan_checks_mirror_sync(&[], &[single_ok.clone(), multi_ok.clone()]).unwrap();
+        assert_eq!(ops.len(), 2);
+        let rows = apply_ops(&[], &ops);
+        assert_eq!(
+            plan_checks_mirror_sync(&rows, &[single_ok, multi_ok]).unwrap(),
+            vec![]
         );
     }
 }
