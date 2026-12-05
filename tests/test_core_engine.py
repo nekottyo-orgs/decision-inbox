@@ -1203,17 +1203,17 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         clock_dl = FakeClock(mono=100.0)
 
         def prune_timeout_at_deadline(*a, **kw):
+            self.assertGreater(kw['timeout'], 0.0)
+            self.assertLessEqual(kw['timeout'], 0.15)
             clock_dl.advance(0.20)  # caller deadline (+0.15s) expires during adapter call
             raise app.CoreAdapterTimeoutError('timed out at deadline')
 
-        t0 = time.monotonic()
         with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_at_deadline):
             res_dl = app.prune_check_history(
                 db_dl, 10, cutoff_iso, batch_size=2,
                 deadline=clock_dl.monotonic() + 0.15, mono_fn=clock_dl.monotonic, engine='rust',
             )
         self.assertFalse(res_dl)
-        self.assertLess(time.monotonic() - t0, 1.0)
         with sqlite3.connect(db_dl) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs').fetchone()[0], 8)
 
@@ -2275,6 +2275,8 @@ elif op == 'finalize_tick':
         clock_p = FakeClock(mono=100.0)
 
         def prune_timeout_with_rem(*a, **kw):
+            self.assertGreater(kw['timeout'], 0.0)
+            self.assertLessEqual(kw['timeout'], 5.0)
             clock_p.advance(1.0)
             raise app.CoreAdapterTimeoutError('stalled prune adapter')
 
@@ -2286,6 +2288,8 @@ elif op == 'finalize_tick':
         clock_p2 = FakeClock(mono=100.0)
 
         def prune_timeout_expired(*a, **kw):
+            self.assertGreater(kw['timeout'], 0.0)
+            self.assertLessEqual(kw['timeout'], 5.0)
             clock_p2.advance(5.0)
             raise app.CoreAdapterTimeoutError('expired prune adapter')
 
@@ -2293,6 +2297,50 @@ elif op == 'finalize_tick':
             self.assertFalse(
                 app.prune_check_history(self.db, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_p2.monotonic, engine='rust')
             )
+
+        # 1c. prune_check_history ticks-loop timeout with remaining budget MUST raise CoreAdapterTimeoutError
+        db_ticks = self.root / 'j9_ticks_only.sqlite3'
+        app.ensure_check_schema(db_ticks)
+        with sqlite3.connect(db_ticks) as conn, conn:
+            conn.execute(
+                "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, ?, ?, 'ok', 0, 0, 0, 0)",
+                (app._iso_utc(cutoff_ts - 100), app._iso_utc(cutoff_ts - 99)),
+            )
+        clock_t = FakeClock(mono=100.0)
+        tick_calls = []
+
+        def prune_ticks_timeout_with_rem(payload, **kw):
+            if not payload.get('ticks'):
+                return {'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []}
+            tick_calls.append(kw.get('timeout'))
+            self.assertGreater(kw['timeout'], 0.0)
+            self.assertLessEqual(kw['timeout'], 5.0)
+            clock_t.advance(1.0)
+            raise app.CoreAdapterTimeoutError('stalled prune ticks adapter')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_ticks_timeout_with_rem):
+            with self.assertRaises(app.CoreAdapterTimeoutError):
+                app.prune_check_history(db_ticks, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_t.monotonic, engine='rust')
+        self.assertEqual(len(tick_calls), 1)
+
+        # 1d. Contrast: prune_check_history ticks-loop timeout when deadline HAS expired returns False
+        clock_t2 = FakeClock(mono=100.0)
+        tick_calls2 = []
+
+        def prune_ticks_timeout_expired(payload, **kw):
+            if not payload.get('ticks'):
+                return {'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []}
+            tick_calls2.append(kw.get('timeout'))
+            self.assertGreater(kw['timeout'], 0.0)
+            self.assertLessEqual(kw['timeout'], 5.0)
+            clock_t2.advance(5.0)
+            raise app.CoreAdapterTimeoutError('expired prune ticks adapter')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_ticks_timeout_expired):
+            self.assertFalse(
+                app.prune_check_history(db_ticks, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_t2.monotonic, engine='rust')
+            )
+        self.assertEqual(len(tick_calls2), 1)
 
         # 2. wake_evaluate_pass timeout with 4.0s remaining (eval_rem=5.0 <= 30.0) MUST fail closed
         clock_w = FakeClock(mono=100.0)
@@ -2437,6 +2485,35 @@ elif op == 'finalize_tick':
             with self.assertRaises(app.CoreAdapterError):
                 app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
         with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
+
+    def test_k2_finalize_tick_huge_int_duration_fails_closed(self):
+        self._commit_config(
+            '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        _write_exec(
+            self.stub_bin,
+            """#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+op = req.get('op')
+if op == 'select_prune_targets':
+    print(json.dumps({'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []}))
+elif op == 'finalize_tick':
+    tu = {'tick_id': req['tick_id'], 'finished_at': req['finished_at'], 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    rb = {'tick_id': req['tick_id'], 'status': 'ok', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': tu, 'result_body': rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 10**400}}))
+""",
+        )
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(self.stub_bin)
+        clock = FakeClock()
+        with contextlib.redirect_stderr(io.StringIO()):
+            body, rc = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertEqual((rc, body['status']), (1, 'failed'))
+        self.assertIn('expected finite number', body['error'])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM check_ticks WHERE id=?", (body['tick_id'],)).fetchone()[0], 'failed')
             self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
 
 
@@ -2904,6 +2981,8 @@ if 'build' in sys.argv:
 
         def prune_timeout_at_deadline(payload, **kw):
             if payload.get('op') == 'select_prune_targets':
+                self.assertGreater(kw['timeout'], 0.0)
+                self.assertLessEqual(kw['timeout'], 0.15)
                 clock.advance(0.20)  # caller end_work_deadline expires during prune call
                 raise app.CoreAdapterTimeoutError('prune timed out at deadline')
             return orig_invoke(payload, **kw)

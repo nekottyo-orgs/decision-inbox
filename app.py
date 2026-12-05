@@ -3198,7 +3198,10 @@ def _adapter_require_key(mapping, key, ctx):
 def _adapter_require_num(val, ctx, *, min_value=None, exclusive_min=None):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise CoreAdapterError(f'{ctx}: expected finite number')
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as error:
+        raise CoreAdapterError(f'{ctx}: expected finite number') from error
     if not math.isfinite(fval):
         raise CoreAdapterError(f'{ctx}: expected finite number')
     if min_value is not None and fval < min_value:
