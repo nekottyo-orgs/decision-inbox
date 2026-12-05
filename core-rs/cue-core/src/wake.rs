@@ -9,7 +9,9 @@
 //! - No DB, no clock, no subprocess execution, and no environment lookup.
 //! - DB busy/contention early exit (`stop_on_db_contention`) in `run_wake_pass`
 //!   is a glue concern and is intentionally excluded from the core transition
-//!   rules.
+//!   rules. When glue hits SQLite busy/locked contention after delivering a
+//!   candidate, it persists/returns `(failed_ids, truncated=true, attempted)`
+//!   directly without feeding an incomplete tail to `evaluate_wake_pass`.
 //! - Recovery sets `needs_wake = 0` for `needs_wake = 1` rows lacking a matching
 //!   `(lane == "todo" && pane == "" && run == "")` task, and never touches
 //!   `notified_at` (it stays `NULL`).
@@ -19,6 +21,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::config::is_non_blank_no_nul;
 use crate::events::is_python_whitespace;
 use crate::timestamp::{parse_iso_ts, TimestampError};
 
@@ -251,12 +254,16 @@ pub struct WakePostIssuePlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WakeError {
     InvalidTaskId { detail: &'static str },
+    InvalidCheckName { detail: &'static str },
+    InvalidKind { kind: String },
+    InvalidSkill { detail: &'static str },
     DuplicateTaskId { task_id: String },
     NonFiniteNumber { field: &'static str },
     InvalidItemTimeout { value: String },
     InvalidCbLimit { value: usize },
     InvalidTimestamp(TimestampError),
     MissingAttemptTimestamp { task_id: String },
+    InconsistentDeliveryOutcome { task_id: String, detail: &'static str },
     MissingDeliveryOutcome { task_id: String },
     UnexpectedDeliveryOutcomes { extra_count: usize },
     MismatchedTaskId { expected: String, actual: String },
@@ -281,6 +288,11 @@ impl fmt::Display for WakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WakeError::InvalidTaskId { detail } => write!(f, "invalid task_id: {detail}"),
+            WakeError::InvalidCheckName { detail } => write!(f, "invalid check_name: {detail}"),
+            WakeError::InvalidKind { kind } => {
+                write!(f, "invalid kind {kind:?}; expected event, fault, or stagnation")
+            }
+            WakeError::InvalidSkill { detail } => write!(f, "invalid skill: {detail}"),
             WakeError::DuplicateTaskId { task_id } => {
                 write!(f, "duplicate task_id in snapshot: {task_id:?}")
             }
@@ -296,6 +308,9 @@ impl fmt::Display for WakeError {
             WakeError::InvalidTimestamp(err) => err.fmt(f),
             WakeError::MissingAttemptTimestamp { task_id } => {
                 write!(f, "missing attempt_at for attempted candidate {task_id:?}")
+            }
+            WakeError::InconsistentDeliveryOutcome { task_id, detail } => {
+                write!(f, "inconsistent delivery outcome for {task_id:?}: {detail}")
             }
             WakeError::MissingDeliveryOutcome { task_id } => {
                 write!(f, "missing delivery outcome for candidate {task_id:?}")
@@ -339,6 +354,13 @@ fn validate_wake_rows(rows: &[WakeCheckTaskRow]) -> Result<(), WakeError> {
             return Err(WakeError::DuplicateTaskId {
                 task_id: row.task_id.clone(),
             });
+        }
+        parse_iso_ts(&row.created_at)?;
+        if let Some(ref ts) = row.last_wake_attempt_at {
+            parse_iso_ts(ts)?;
+        }
+        if let Some(ref ts) = row.notified_at {
+            parse_iso_ts(ts)?;
         }
     }
     Ok(())
@@ -388,7 +410,7 @@ pub fn select_wake_candidates(
         return Ok(WakeCandidateSelection::DeliveryDisabled);
     }
     let skip: HashSet<&str> = skip_task_ids.iter().map(String::as_str).collect();
-    let mut eligible: Vec<&WakeCheckTaskRow> = rows
+    let mut eligible: Vec<(f64, &WakeCheckTaskRow)> = rows
         .iter()
         .filter(|row| {
             row.needs_wake
@@ -398,21 +420,28 @@ pub fn select_wake_candidates(
                     .is_some_and(WakeTaskState::is_wake_eligible)
                 && !skip.contains(row.task_id.as_str())
         })
-        .collect();
+        .map(|row| {
+            let order_iso = row
+                .last_wake_attempt_at
+                .as_deref()
+                .unwrap_or(&row.created_at);
+            // Already validated by `validate_wake_rows`.
+            let order_ts = parse_iso_ts(order_iso)?;
+            Ok((order_ts, row))
+        })
+        .collect::<Result<Vec<_>, WakeError>>()?;
 
-    eligible.sort_by(|a, b| {
-        let a_ts = a.last_wake_attempt_at.as_deref().unwrap_or(&a.created_at);
-        let b_ts = b.last_wake_attempt_at.as_deref().unwrap_or(&b.created_at);
+    eligible.sort_by(|(a_ts, a), (b_ts, b)| {
         let a_fault = if a.kind == "fault" { 0u8 } else { 1u8 };
         let b_fault = if b.kind == "fault" { 0u8 } else { 1u8 };
-        a_ts.cmp(b_ts)
+        a_ts.total_cmp(b_ts)
             .then_with(|| a_fault.cmp(&b_fault))
             .then_with(|| a.task_id.cmp(&b.task_id))
     });
 
     let candidates = eligible
         .into_iter()
-        .map(|row| WakeCandidate {
+        .map(|(_, row)| WakeCandidate {
             task_id: row.task_id.clone(),
             check_name: row.check_name.clone(),
             kind: row.kind.clone(),
@@ -445,7 +474,9 @@ pub fn prepare_wake_pass(
 ///
 /// Mirrors the decision rules of `app.py::run_wake_pass`:
 /// - Before attempting a candidate, if `remaining_budget_sec < item_timeout`,
-///   stop with `truncated = true` without attempting that candidate.
+///   stop with `truncated = true` without attempting that candidate. The
+///   budget-truncated outcome slot must have `attempt_at = None` and
+///   `delivered = false`.
 /// - Success: `needs_wake = 0`, `notified_at = attempt_at`,
 ///   `last_wake_attempt_at = attempt_at`, `consecutive_failures = 0`.
 /// - Failure: `needs_wake = 1`, `last_wake_attempt_at = attempt_at` (no
@@ -453,8 +484,15 @@ pub fn prepare_wake_pass(
 ///   `consecutive_failures += 1`.
 /// - Circuit breaker: if `consecutive_failures >= cb_limit`, record the
 ///   candidate's transition first and then stop (`truncated` stays `false`).
+/// - Outcomes completeness contract: `outcomes` must align 1-to-1 with the
+///   inspected prefix of `candidates` (up to completion, budget truncation, or
+///   CB stop). Missing outcomes before a stop or trailing unconsumed outcomes
+///   after a stop are rejected fail-closed.
 /// - DB contention early exit (`stop_on_db_contention`) is a glue concern and
-///   is outside this pure function.
+///   is outside this pure function. If SQLite contention interrupts the
+///   post-delivery `UPDATE check_tasks` step, the glue handles the in-flight
+///   result directly and returns `(failed_ids, truncated = true, attempted)`
+///   without passing an incomplete/uncommitted tail into `evaluate_wake_pass`.
 pub fn evaluate_wake_pass(
     candidates: &[WakeCandidate],
     outcomes: &[WakeDeliveryOutcome],
@@ -483,6 +521,10 @@ pub fn evaluate_wake_pass(
                 task_id: candidate.task_id.clone(),
             });
         }
+        parse_iso_ts(&candidate.created_at)?;
+        if let Some(ref ts) = candidate.last_wake_attempt_at {
+            parse_iso_ts(ts)?;
+        }
     }
 
     if outcomes.len() > candidates.len() {
@@ -508,6 +550,7 @@ pub fn evaluate_wake_pass(
     let mut truncated = false;
     let mut consecutive_failures = 0usize;
     let mut attempted_count = 0usize;
+    let mut consumed_outcomes = 0usize;
 
     for (idx, candidate) in candidates.iter().enumerate() {
         let outcome = outcomes
@@ -521,7 +564,20 @@ pub fn evaluate_wake_pass(
                 actual: outcome.task_id.clone(),
             });
         }
+        consumed_outcomes = idx + 1;
         if outcome.remaining_budget_sec < item_timeout_sec {
+            if outcome.attempt_at.is_some() {
+                return Err(WakeError::InconsistentDeliveryOutcome {
+                    task_id: candidate.task_id.clone(),
+                    detail: "budget-truncated slot must not carry attempt_at",
+                });
+            }
+            if outcome.delivered {
+                return Err(WakeError::InconsistentDeliveryOutcome {
+                    task_id: candidate.task_id.clone(),
+                    detail: "budget-truncated slot must have delivered=false",
+                });
+            }
             truncated = true;
             break;
         }
@@ -556,6 +612,12 @@ pub fn evaluate_wake_pass(
         }
     }
 
+    if outcomes.len() > consumed_outcomes {
+        return Err(WakeError::UnexpectedDeliveryOutcomes {
+            extra_count: outcomes.len() - consumed_outcomes,
+        });
+    }
+
     Ok(WakePassDecision {
         transitions,
         failed_task_ids,
@@ -565,13 +627,41 @@ pub fn evaluate_wake_pass(
 }
 
 /// Build the static metadata wake body without embedding untrusted event title/body.
+///
+/// Rejects NUL and non-printable control characters (`!is_python_printable`) in
+/// all 4 metadata fields so wake payloads passed to `run-inbox` remain
+/// single-line and free of line/escape/bidi injection. `check_name` must be
+/// non-blank (`is_non_blank_no_nul`), `kind` must be one of
+/// `{"event", "fault", "stagnation"}`, `task_id` must be non-empty, and
+/// `skill` may be empty (used by `stagnation` tasks) as long as it contains no
+/// NUL or control characters.
 pub fn build_wake_body(
     check_name: &str,
     kind: &str,
     task_id: &str,
     skill: &str,
 ) -> Result<String, WakeError> {
+    if !is_non_blank_no_nul(check_name) || !check_name.chars().all(is_python_printable) {
+        return Err(WakeError::InvalidCheckName {
+            detail: "check_name must be non-blank without NUL or control characters",
+        });
+    }
+    if !matches!(kind, "event" | "fault" | "stagnation") {
+        return Err(WakeError::InvalidKind {
+            kind: kind.to_string(),
+        });
+    }
     validate_task_id(task_id)?;
+    if !task_id.chars().all(is_python_printable) {
+        return Err(WakeError::InvalidTaskId {
+            detail: "task_id must not contain control characters",
+        });
+    }
+    if skill.contains('\0') || !skill.chars().all(is_python_printable) {
+        return Err(WakeError::InvalidSkill {
+            detail: "skill must not contain NUL or control characters",
+        });
+    }
     Ok(format!(
         "check={check_name} kind={kind} task_id={task_id} skill={skill}"
     ))
@@ -1221,6 +1311,13 @@ mod tests {
         assert_eq!(decision.transitions[0].needs_wake(), 1);
         assert_eq!(decision.transitions[0].notified_at(), None);
         assert_eq!(decision.transitions[0].last_wake_attempt_at(), t1);
+        assert!(matches!(
+            decision.transitions[0],
+            WakeCandidateTransition::Failed {
+                preserves_notified_at: true,
+                ..
+            }
+        ));
         // c2 delivered: needs_wake=0, notified_at=t2, last_wake_attempt_at=t2
         assert_eq!(decision.transitions[1].needs_wake(), 0);
         assert_eq!(decision.transitions[1].notified_at(), Some(t2));
@@ -1230,6 +1327,13 @@ mod tests {
         assert_eq!(decision.transitions[3].needs_wake(), 1);
         assert_eq!(decision.transitions[3].notified_at(), None);
         assert_eq!(decision.transitions[3].last_wake_attempt_at(), t4);
+        assert!(matches!(
+            decision.transitions[3],
+            WakeCandidateTransition::Failed {
+                preserves_notified_at: true,
+                ..
+            }
+        ));
 
         // Budget truncation: remaining < item_timeout (4.0 < 5.0) stops without attempting
         let trunc_outcomes = vec![
@@ -1241,7 +1345,7 @@ mod tests {
             },
             WakeDeliveryOutcome {
                 task_id: "c2".to_string(),
-                delivered: true,
+                delivered: false,
                 attempt_at: None,
                 remaining_budget_sec: 4.0,
             },
@@ -1354,5 +1458,274 @@ mod tests {
             ),
             Err(WakeError::InvalidTimestamp(_))
         ));
+        assert!(matches!(
+            evaluate_wake_pass(
+                &[c.clone()],
+                &[WakeDeliveryOutcome {
+                    task_id: "t1".to_string(),
+                    delivered: false,
+                    attempt_at: Some("not-a-timestamp".to_string()),
+                    remaining_budget_sec: 10.0,
+                }],
+                5.0,
+                2
+            ),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            evaluate_wake_pass(
+                &[c],
+                &[WakeDeliveryOutcome {
+                    task_id: "t1".to_string(),
+                    delivered: false,
+                    attempt_at: None,
+                    remaining_budget_sec: 10.0,
+                }],
+                5.0,
+                2
+            ),
+            Err(WakeError::MissingAttemptTimestamp { .. })
+        ));
+    }
+
+    #[test]
+    fn c11_f2_rejects_trailing_outcomes_after_break_and_contradictory_truncated_slot() {
+        let cand = |id: &str| WakeCandidate {
+            task_id: id.to_string(),
+            check_name: "w".to_string(),
+            kind: "event".to_string(),
+            dedup_key: String::new(),
+            skill: "s".to_string(),
+            created_at: "2023-11-14T22:00:00.000000+00:00".to_string(),
+            last_wake_attempt_at: None,
+        };
+        let t1 = "2023-11-14T22:01:00.000000+00:00";
+        let candidates = vec![cand("c1"), cand("c2"), cand("c3")];
+
+        // Extra outcome after CB break (cb_limit=1 triggers on c1)
+        assert!(matches!(
+            evaluate_wake_pass(
+                &candidates,
+                &[
+                    WakeDeliveryOutcome {
+                        task_id: "c1".to_string(),
+                        delivered: false,
+                        attempt_at: Some(t1.to_string()),
+                        remaining_budget_sec: 10.0,
+                    },
+                    WakeDeliveryOutcome {
+                        task_id: "c2".to_string(),
+                        delivered: true,
+                        attempt_at: Some(t1.to_string()),
+                        remaining_budget_sec: 9.0,
+                    },
+                ],
+                5.0,
+                1
+            ),
+            Err(WakeError::UnexpectedDeliveryOutcomes { extra_count: 1 })
+        ));
+
+        // Extra outcome after budget truncation at c1
+        assert!(matches!(
+            evaluate_wake_pass(
+                &candidates,
+                &[
+                    WakeDeliveryOutcome {
+                        task_id: "c1".to_string(),
+                        delivered: false,
+                        attempt_at: None,
+                        remaining_budget_sec: 4.0,
+                    },
+                    WakeDeliveryOutcome {
+                        task_id: "c2".to_string(),
+                        delivered: false,
+                        attempt_at: None,
+                        remaining_budget_sec: 3.0,
+                    },
+                ],
+                5.0,
+                2
+            ),
+            Err(WakeError::UnexpectedDeliveryOutcomes { extra_count: 1 })
+        ));
+
+        // Budget-truncated slot with attempt_at: Some(...) is rejected
+        assert!(matches!(
+            evaluate_wake_pass(
+                &candidates[..1],
+                &[WakeDeliveryOutcome {
+                    task_id: "c1".to_string(),
+                    delivered: false,
+                    attempt_at: Some(t1.to_string()),
+                    remaining_budget_sec: 4.9,
+                }],
+                5.0,
+                2
+            ),
+            Err(WakeError::InconsistentDeliveryOutcome { .. })
+        ));
+
+        // Budget-truncated slot with delivered: true is rejected
+        assert!(matches!(
+            evaluate_wake_pass(
+                &candidates[..1],
+                &[WakeDeliveryOutcome {
+                    task_id: "c1".to_string(),
+                    delivered: true,
+                    attempt_at: None,
+                    remaining_budget_sec: 4.9,
+                }],
+                5.0,
+                2
+            ),
+            Err(WakeError::InconsistentDeliveryOutcome { .. })
+        ));
+    }
+
+    #[test]
+    fn c11_f3_rejects_invalid_row_and_candidate_timestamps_and_sorts_chronologically() {
+        // Invalid created_at / last_wake_attempt_at / notified_at in rows
+        let mut bad_created = row("t1", "event", true, "", None, Some(("todo", "", "")));
+        assert!(matches!(
+            select_wake_candidates(std::slice::from_ref(&bad_created), &[], true),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            select_wake_recoveries(std::slice::from_ref(&bad_created)),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+        bad_created.created_at = "2023-11-14T22:00:00Z".to_string();
+
+        // Priority hijacking via empty last_wake_attempt_at is blocked
+        let mut bad_attempt = bad_created.clone();
+        bad_attempt.last_wake_attempt_at = Some(String::new());
+        assert!(matches!(
+            select_wake_candidates(std::slice::from_ref(&bad_attempt), &[], true),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            prepare_wake_pass(std::slice::from_ref(&bad_attempt), &[], true),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+
+        let mut bad_notified = bad_created.clone();
+        bad_notified.notified_at = Some("not-iso".to_string());
+        assert!(matches!(
+            select_wake_recoveries(std::slice::from_ref(&bad_notified)),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+
+        // Valid notified_at on recovered row stays untouched (sets_notified_at == false)
+        let mut recovered_with_notified =
+            row("t_rec", "event", true, "2023-11-14T22:00:00Z", None, None);
+        recovered_with_notified.notified_at = Some("2023-11-14T21:59:00Z".to_string());
+        let rec = select_wake_recoveries(&[recovered_with_notified]).unwrap();
+        assert!(!rec.sets_notified_at);
+        assert_eq!(rec.items.len(), 1);
+        assert!(rec.items[0].preserves_notified_at);
+
+        // Equivalent offsets sort chronologically rather than lexicographically (+09:00 22:00 == 13:00Z < 21:00Z)
+        let rows = vec![
+            row(
+                "t_utc_later",
+                "event",
+                true,
+                "2023-11-14T21:00:00Z",
+                None,
+                Some(("todo", "", "")),
+            ),
+            row(
+                "t_jst_earlier",
+                "event",
+                true,
+                "2023-11-14T22:00:00+09:00",
+                None,
+                Some(("todo", "", "")),
+            ),
+        ];
+        let WakeCandidateSelection::Enabled { candidates } =
+            select_wake_candidates(&rows, &[], true).unwrap()
+        else {
+            panic!("expected enabled");
+        };
+        assert_eq!(
+            candidates.iter().map(|c| c.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["t_jst_earlier", "t_utc_later"]
+        );
+
+        // evaluate_wake_pass also validates candidate created_at and last_wake_attempt_at
+        let bad_cand_created = WakeCandidate {
+            task_id: "c1".to_string(),
+            check_name: "w".to_string(),
+            kind: "event".to_string(),
+            dedup_key: String::new(),
+            skill: "s".to_string(),
+            created_at: "bad".to_string(),
+            last_wake_attempt_at: None,
+        };
+        assert!(matches!(
+            evaluate_wake_pass(&[bad_cand_created], &[], 5.0, 2),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+        let bad_cand_attempt = WakeCandidate {
+            task_id: "c1".to_string(),
+            check_name: "w".to_string(),
+            kind: "event".to_string(),
+            dedup_key: String::new(),
+            skill: "s".to_string(),
+            created_at: "2023-11-14T22:00:00Z".to_string(),
+            last_wake_attempt_at: Some(String::new()),
+        };
+        assert!(matches!(
+            evaluate_wake_pass(&[bad_cand_attempt], &[], 5.0, 2),
+            Err(WakeError::InvalidTimestamp(_))
+        ));
+    }
+
+    #[test]
+    fn c11_f5_build_wake_body_and_plan_delivery_input_validation() {
+        // Valid kinds including stagnation with empty skill
+        assert_eq!(
+            build_wake_body("task-stagnation", "stagnation", "t1", "").unwrap(),
+            "check=task-stagnation kind=stagnation task_id=t1 skill="
+        );
+        assert!(build_wake_body("c1", "fault", "t1", "check-fault").is_ok());
+
+        // Blank / NUL / control check_name
+        for bad in ["", "   ", "\t", "a\0b", "a\nb", "a\x1bb"] {
+            assert!(matches!(
+                build_wake_body(bad, "event", "t1", "s1"),
+                Err(WakeError::InvalidCheckName { .. })
+            ));
+            assert!(matches!(
+                plan_wake_delivery(bad, "event", "t1", "s1", None),
+                Err(WakeError::InvalidCheckName { .. })
+            ));
+        }
+
+        // Invalid kind (including NUL, uppercase, unknown)
+        for bad_kind in ["", "other", "EVENT", "event\0"] {
+            assert!(matches!(
+                build_wake_body("c1", bad_kind, "t1", "s1"),
+                Err(WakeError::InvalidKind { .. })
+            ));
+        }
+
+        // Invalid task_id (empty, NUL, control)
+        for bad_id in ["", "t\0 1", "t1\nline", "t1\x1b"] {
+            assert!(matches!(
+                build_wake_body("c1", "event", bad_id, "s1"),
+                Err(WakeError::InvalidTaskId { .. })
+            ));
+        }
+
+        // Invalid skill (NUL, control/newline/bidi)
+        for bad_skill in ["s\0k", "s\nk", "s\rk", "s\x1bk", "s\u{202e}k"] {
+            assert!(matches!(
+                build_wake_body("c1", "event", "t1", bad_skill),
+                Err(WakeError::InvalidSkill { .. })
+            ));
+        }
     }
 }

@@ -20,8 +20,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use crate::config::is_non_blank_no_nul;
 use crate::due::CHECK_SUCCESS_OUTCOMES;
-use crate::events::is_python_whitespace;
 use crate::stagnation::{MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, MIN_UTC_TIMESTAMP_SECONDS};
 use crate::timestamp::{parse_iso_ts, TimestampError};
 
@@ -131,17 +131,20 @@ pub struct TickOtelPoint {
 /// Complete output of `plan_finalize_tick`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalizeTickDecision {
-    pub tick_update: TickFinalizeUpdate,
+    /// Values to write to `check_ticks`, or `None` when `db_error` is `Some`
+    /// (DB update failed and must not be applied).
+    pub tick_update: Option<TickFinalizeUpdate>,
     pub result_body: FinalizeResultBody,
     pub exit_code: i64,
     pub end_wake_truncated: bool,
     pub otel: TickOtelPoint,
 }
 
-/// Snapshot row from `check_runs` for prune selection (`id`, `started_at`).
+/// Snapshot row from `check_runs` for prune selection (`id`, `tick_id`, `started_at`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneRunRow {
     pub id: i64,
+    pub tick_id: i64,
     pub started_at: String,
 }
 
@@ -320,9 +323,11 @@ pub enum FinalizeError {
     NonFiniteNumber { field: &'static str },
     TimestampOutOfRange { field: &'static str },
     InconsistentFinalizeState { detail: &'static str },
+    InconsistentPruneState { tick_id: i64, detail: &'static str },
     InvalidBatchSize { value: usize },
     InvalidCheckName { detail: &'static str },
     InvalidCheckRow { name: String, detail: &'static str },
+    InvalidTickRow { id: i64, detail: &'static str },
     DuplicateId { entity: &'static str, id: i64 },
     DuplicateCheckName { name: String },
 }
@@ -355,6 +360,9 @@ impl fmt::Display for FinalizeError {
             FinalizeError::InconsistentFinalizeState { detail } => {
                 write!(f, "inconsistent finalize state: {detail}")
             }
+            FinalizeError::InconsistentPruneState { tick_id, detail } => {
+                write!(f, "inconsistent prune state for tick_id {tick_id}: {detail}")
+            }
             FinalizeError::InvalidBatchSize { value } => {
                 write!(f, "batch_size must be >= 1, got {value}")
             }
@@ -363,6 +371,9 @@ impl fmt::Display for FinalizeError {
             }
             FinalizeError::InvalidCheckRow { name, detail } => {
                 write!(f, "invalid check row {name:?}: {detail}")
+            }
+            FinalizeError::InvalidTickRow { id, detail } => {
+                write!(f, "invalid tick row {id}: {detail}")
             }
             FinalizeError::DuplicateId { entity, id } => {
                 write!(f, "duplicate {entity} id {id}")
@@ -400,10 +411,24 @@ pub fn otel_duration_bucket_index(duration_sec: f64) -> Option<usize> {
 
 /// Plan tick finalization (`_finalize_tick` in `app.py`), including DB-error
 /// fallback, `end_wake_truncated`, and the X1 OTel recording point.
+///
+/// Enforces `(proposed_status, proposed_exit_code)` consistency (`ok`/`aborted`
+/// require `0`; `config_error`/`failed` require `1`). When `db_error` is
+/// `Some`, `tick_update` is `None` (no DB update may be applied) while
+/// `result_body`, `exit_code`, and `otel` reflect the post-fallback outcome.
 pub fn plan_finalize_tick(input: &FinalizeTickInput) -> Result<FinalizeTickDecision, FinalizeError> {
     if !input.elapsed_sec.is_finite() {
         return Err(FinalizeError::NonFiniteNumber {
             field: "elapsed_sec",
+        });
+    }
+    let expected_exit_code = match input.proposed_status {
+        FinalizeTickStatus::Ok | FinalizeTickStatus::Aborted => 0,
+        FinalizeTickStatus::ConfigError | FinalizeTickStatus::Failed => 1,
+    };
+    if input.proposed_exit_code != expected_exit_code {
+        return Err(FinalizeError::InconsistentFinalizeState {
+            detail: "proposed_exit_code does not match proposed_status (ok/aborted require 0; config_error/failed require 1)",
         });
     }
     parse_iso_ts(&input.started_at)?;
@@ -428,19 +453,25 @@ pub fn plan_finalize_tick(input: &FinalizeTickInput) -> Result<FinalizeTickDecis
         }
     }
 
-    let end_wake_truncated =
-        input.end_wake_skipped && input.unnotified_tasks.is_none_or(|count| count > 0);
-    let duration_sec = input.elapsed_sec.max(0.0);
-
-    Ok(FinalizeTickDecision {
-        tick_update: TickFinalizeUpdate {
+    let tick_update = if input.db_error.is_none() {
+        Some(TickFinalizeUpdate {
             tick_id: input.tick_id,
             finished_at: input.finished_at.clone(),
             status: input.proposed_status,
             wake_failed: input.wake_failed,
             unnotified_tasks: input.unnotified_tasks,
             checks_deferred: input.checks_deferred,
-        },
+        })
+    } else {
+        None
+    };
+
+    let end_wake_truncated =
+        input.end_wake_skipped && input.unnotified_tasks.is_none_or(|count| count > 0);
+    let duration_sec = input.elapsed_sec.max(0.0);
+
+    Ok(FinalizeTickDecision {
+        tick_update,
         result_body: FinalizeResultBody {
             tick_id: input.tick_id,
             status: result_status,
@@ -463,9 +494,25 @@ pub fn plan_finalize_tick(input: &FinalizeTickInput) -> Result<FinalizeTickDecis
 /// Select one batch of expired `check_runs` and `check_ticks` IDs to prune.
 ///
 /// Mirrors `app.py::prune_check_history`:
-/// - `runs`: `started_at < cutoff_at` ordered by `id ASC` up to `batch_size`.
-/// - `ticks`: `started_at < cutoff_at && id != current_tick_id && !has_runs`
+/// - Phase 1 (`runs`): `started_at < cutoff_at` ordered by `id ASC` up to
+///   `batch_size`. Glue drains all expired `check_runs` batches first.
+/// - Phase 2 (`ticks`): `started_at < cutoff_at && id != current_tick_id && !has_runs`
 ///   ordered by `id ASC` up to `batch_size`.
+///
+/// Two-phase snapshot contract:
+/// - `PruneTickRow::has_runs` must be sampled **after** expired `check_runs`
+///   are deleted (Phase 2), or reflect the DB state once `run_ids` in this
+///   batch are deleted.
+/// - Any run in `runs` **not** selected into `run_ids` (either non-expired
+///   `started_at >= cutoff_at`, or expired beyond `batch_size`) will remain
+///   in `check_runs` after this batch; if its parent `tick_id` appears in
+///   `ticks` with `has_runs == false`, this function fails closed with
+///   `FinalizeError::InconsistentPruneState`.
+/// - Parents of runs included in this batch's `run_ids` are only permitted to
+///   have `has_runs == false` under the precondition that glue deletes
+///   `run_ids` (and `check_run_events`) before deleting `tick_ids`, matching
+///   Python's "drain all `check_runs` batches -> select `check_ticks`"
+///   semantics.
 pub fn select_prune_targets(
     cutoff_at: &str,
     current_tick_id: i64,
@@ -479,6 +526,7 @@ pub fn select_prune_targets(
     let cutoff_ts = parse_iso_ts(cutoff_at)?;
 
     let mut seen_run_ids = HashSet::with_capacity(runs.len());
+    let mut parsed_runs: Vec<(i64, i64, bool)> = Vec::with_capacity(runs.len());
     let mut expired_run_ids = Vec::new();
     for run in runs {
         if !seen_run_ids.insert(run.id) {
@@ -488,12 +536,21 @@ pub fn select_prune_targets(
             });
         }
         let started_ts = parse_iso_ts(&run.started_at)?;
-        if started_ts < cutoff_ts {
+        let is_expired = started_ts < cutoff_ts;
+        if is_expired {
             expired_run_ids.push(run.id);
         }
+        parsed_runs.push((run.id, run.tick_id, is_expired));
     }
     expired_run_ids.sort_unstable();
     expired_run_ids.truncate(batch_size);
+
+    let selected_run_ids: HashSet<i64> = expired_run_ids.iter().copied().collect();
+    let remaining_run_tick_ids: HashSet<i64> = parsed_runs
+        .iter()
+        .filter(|(id, _, _)| !selected_run_ids.contains(id))
+        .map(|(_, tick_id, _)| *tick_id)
+        .collect();
 
     let mut seen_tick_ids = HashSet::with_capacity(ticks.len());
     let mut expired_tick_ids = Vec::new();
@@ -505,6 +562,12 @@ pub fn select_prune_targets(
             });
         }
         let started_ts = parse_iso_ts(&tick.started_at)?;
+        if remaining_run_tick_ids.contains(&tick.id) && !tick.has_runs {
+            return Err(FinalizeError::InconsistentPruneState {
+                tick_id: tick.id,
+                detail: "tick has remaining runs not deleted in this batch but has_runs is false",
+            });
+        }
         if started_ts < cutoff_ts && tick.id != current_tick_id && !tick.has_runs {
             expired_tick_ids.push(tick.id);
         }
@@ -528,7 +591,7 @@ pub fn aggregate_event_keys(
     keys: &[String],
     check_tasks: Option<&[EventKeyTaskRow]>,
 ) -> Result<EventKeysResult, FinalizeError> {
-    if check_name.chars().all(is_python_whitespace) || check_name.contains('\0') {
+    if !is_non_blank_no_nul(check_name) {
         return Err(FinalizeError::InvalidCheckName {
             detail: "check_name must contain non-whitespace characters without NUL",
         });
@@ -571,13 +634,6 @@ pub fn aggregate_check_list(
     check_runs: Option<&[CheckRunSummaryRow]>,
     include_diagnostics: bool,
 ) -> Result<CheckListData, FinalizeError> {
-    let Some(check_rows) = checks else {
-        return Ok(CheckListData {
-            table_present: false,
-            checks: Vec::new(),
-        });
-    };
-
     let mut latest_runs: HashMap<&str, &CheckRunSummaryRow> = HashMap::new();
     if let Some(runs) = check_runs {
         let mut seen_run_ids = HashSet::with_capacity(runs.len());
@@ -588,6 +644,8 @@ pub fn aggregate_check_list(
                     id: run.id,
                 });
             }
+            parse_iso_ts(&run.started_at)?;
+            parse_iso_ts(&run.finished_at)?;
             match latest_runs.get(run.check_name.as_str()) {
                 Some(current) if current.id >= run.id => {}
                 _ => {
@@ -597,9 +655,21 @@ pub fn aggregate_check_list(
         }
     }
 
+    let Some(check_rows) = checks else {
+        return Ok(CheckListData {
+            table_present: false,
+            checks: Vec::new(),
+        });
+    };
+
     let mut seen_names = HashSet::with_capacity(check_rows.len());
     let mut sorted_checks: Vec<&CheckListRow> = Vec::with_capacity(check_rows.len());
     for row in check_rows {
+        if !is_non_blank_no_nul(&row.name) {
+            return Err(FinalizeError::InvalidCheckName {
+                detail: "check name must contain non-whitespace characters without NUL",
+            });
+        }
         if !seen_names.insert(row.name.as_str()) {
             return Err(FinalizeError::DuplicateCheckName {
                 name: row.name.clone(),
@@ -608,8 +678,26 @@ pub fn aggregate_check_list(
         if !row.interval.is_finite() {
             return Err(FinalizeError::NonFiniteNumber { field: "interval" });
         }
+        if row.interval <= 0.0 {
+            return Err(FinalizeError::InvalidCheckRow {
+                name: row.name.clone(),
+                detail: "interval must be > 0",
+            });
+        }
         if !row.timeout.is_finite() {
             return Err(FinalizeError::NonFiniteNumber { field: "timeout" });
+        }
+        if row.timeout <= 0.0 {
+            return Err(FinalizeError::InvalidCheckRow {
+                name: row.name.clone(),
+                detail: "timeout must be > 0",
+            });
+        }
+        if row.toml_order < 0 {
+            return Err(FinalizeError::InvalidCheckRow {
+                name: row.name.clone(),
+                detail: "toml_order must be >= 0",
+            });
         }
         if row.fault_threshold < 1 {
             return Err(FinalizeError::InvalidCheckRow {
@@ -666,8 +754,26 @@ pub fn aggregate_check_list(
     })
 }
 
+/// Round `value` to 3 decimal places with round-half-to-even, matching Python
+/// `round(value, 3)` without binary intermediate `* 1000.0` double rounding.
 fn round_3_ties_even(value: f64) -> f64 {
-    ((value * 1000.0).round_ties_even() / 1000.0) + 0.0
+    if !value.is_finite() || value.abs() >= 9_007_199_254_740_992.0 {
+        return value + 0.0;
+    }
+    format!("{value:.3}")
+        .parse::<f64>()
+        .expect("formatted finite f64 parses back as f64")
+        + 0.0
+}
+
+/// Round an epoch-second timestamp to microsecond precision using ties-to-even,
+/// matching CPython's `datetime.fromtimestamp(ts, timezone.utc)` in `_iso_utc`.
+fn round_ts_micros_ties_even(ts: f64) -> f64 {
+    let int_part = ts.trunc();
+    let frac_part = ts - int_part;
+    let micros = (frac_part * 1_000_000.0).round_ties_even();
+    let total_micros = (int_part as i64) * 1_000_000 + (micros as i64);
+    total_micros as f64 / 1_000_000.0
 }
 
 /// Aggregate check tick/run/task/check snapshots into `CheckStatusData`,
@@ -682,7 +788,7 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
         return Err(FinalizeError::TimestampOutOfRange { field: "now_ts" });
     }
 
-    let cutoff_ts = input.now_ts - STATUS_RECENT_WINDOW_SECONDS;
+    let cutoff_ts = round_ts_micros_ties_even(input.now_ts - STATUS_RECENT_WINDOW_SECONDS);
     let effective_limit = input.limit.max(1) as usize;
 
     let mut out = CheckStatusData {
@@ -707,6 +813,23 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
                     entity: "check_ticks",
                     id: tick.id,
                 });
+            }
+            if !matches!(
+                tick.status.as_str(),
+                "running" | "skipped" | "ok" | "aborted" | "config_error" | "failed"
+            ) {
+                return Err(FinalizeError::InvalidTickRow {
+                    id: tick.id,
+                    detail: "status must be one of running, skipped, ok, aborted, config_error, failed",
+                });
+            }
+            if let Some(wake_disabled) = tick.wake_disabled {
+                if wake_disabled != 0 && wake_disabled != 1 {
+                    return Err(FinalizeError::InvalidTickRow {
+                        id: tick.id,
+                        detail: "wake_disabled must be 0 or 1",
+                    });
+                }
             }
             let started_ts = parse_iso_ts(&tick.started_at)?;
             if let Some(ref finished_at) = tick.finished_at {
@@ -807,6 +930,11 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
         let mut max_name: Option<String> = None;
 
         for chk in checks {
+            if !is_non_blank_no_nul(&chk.name) {
+                return Err(FinalizeError::InvalidCheckName {
+                    detail: "check name must contain non-whitespace characters without NUL",
+                });
+            }
             if !seen_names.insert(chk.name.as_str()) {
                 return Err(FinalizeError::DuplicateCheckName {
                     name: chk.name.clone(),
@@ -814,6 +942,12 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
             }
             if !chk.interval.is_finite() {
                 return Err(FinalizeError::NonFiniteNumber { field: "interval" });
+            }
+            if chk.interval <= 0.0 {
+                return Err(FinalizeError::InvalidCheckRow {
+                    name: chk.name.clone(),
+                    detail: "interval must be > 0",
+                });
             }
             if !chk.enabled {
                 continue;
@@ -892,6 +1026,17 @@ mod tests {
             end_wake_skipped: true,
         })
         .unwrap();
+        assert_eq!(
+            ok.tick_update,
+            Some(TickFinalizeUpdate {
+                tick_id: 10,
+                finished_at: t1.clone(),
+                status: FinalizeTickStatus::Ok,
+                wake_failed: 0,
+                unnotified_tasks: Some(0),
+                checks_deferred: Some(1),
+            })
+        );
         assert_eq!(ok.exit_code, 0);
         assert_eq!(ok.result_body.status, FinalizeTickStatus::Ok);
         assert_eq!(ok.result_body.error, None);
@@ -937,6 +1082,7 @@ mod tests {
             end_wake_skipped: true,
         })
         .unwrap();
+        assert_eq!(db_fail.tick_update, None);
         assert_eq!(db_fail.result_body.status, FinalizeTickStatus::Failed);
         assert_eq!(db_fail.exit_code, 1);
         assert_eq!(db_fail.result_body.unnotified_tasks, None);
@@ -963,6 +1109,7 @@ mod tests {
             end_wake_skipped: false,
         })
         .unwrap();
+        assert_eq!(cfg_db_fail.tick_update, None);
         assert_eq!(
             cfg_db_fail.result_body.status,
             FinalizeTickStatus::ConfigError
@@ -998,6 +1145,7 @@ mod tests {
         // 1) Cutoff between tick (t_tick) and its run (t_run): run is retained, so parent tick MUST NOT be pruned.
         let runs = vec![PruneRunRow {
             id: 50,
+            tick_id: 10,
             started_at: iso(t_run),
         }];
         let ticks = vec![
@@ -1058,11 +1206,12 @@ mod tests {
         .unwrap();
         assert_eq!(after_ticks.tick_ids, vec![10]);
 
-        // 3) Batch size exactly 200 (and 205 rows -> 200 lowest IDs selected)
+        // 3) Batch size exactly 200 (and 205 rows -> 200 lowest IDs selected) for both runs and ticks
         let many_runs: Vec<PruneRunRow> = (1..=205)
             .rev()
             .map(|id| PruneRunRow {
                 id,
+                tick_id: 1,
                 started_at: iso(t_tick),
             })
             .collect();
@@ -1077,6 +1226,37 @@ mod tests {
         assert_eq!(batched.run_ids.len(), 200);
         assert_eq!(batched.run_ids[0], 1);
         assert_eq!(batched.run_ids[199], 200);
+
+        let many_ticks: Vec<PruneTickRow> = (1..=205)
+            .rev()
+            .map(|id| PruneTickRow {
+                id,
+                started_at: iso(t_tick),
+                has_runs: false,
+            })
+            .collect();
+        let batched_ticks = select_prune_targets(
+            &iso(t_cutoff_after),
+            999_999,
+            CHECK_PRUNE_BATCH,
+            &[],
+            &many_ticks,
+        )
+        .unwrap();
+        assert_eq!(batched_ticks.tick_ids.len(), 200);
+        assert_eq!(batched_ticks.tick_ids[0], 1);
+        assert_eq!(batched_ticks.tick_ids[199], 200);
+
+        // Unsorted tick IDs with smaller batch_size also sort ascending and truncate
+        let small_ticks = vec![
+            PruneTickRow { id: 30, started_at: iso(t_tick), has_runs: false },
+            PruneTickRow { id: 10, started_at: iso(t_tick), has_runs: false },
+            PruneTickRow { id: 40, started_at: iso(t_tick), has_runs: false },
+            PruneTickRow { id: 20, started_at: iso(t_tick), has_runs: false },
+        ];
+        let small_batched =
+            select_prune_targets(&iso(t_cutoff_after), 999_999, 3, &[], &small_ticks).unwrap();
+        assert_eq!(small_batched.tick_ids, vec![10, 20, 30]);
     }
 
     // Source: tests/test_checks.py :: test_event_key_lookup_returns_only_confirmed_keys_in_order (L1310-1321)
@@ -1157,6 +1337,17 @@ mod tests {
                 fault_count: 0,
                 toml_order: 1,
             },
+            CheckListRow {
+                name: "z_early".to_string(),
+                enabled: true,
+                interval: 60.0,
+                command: "[\"scripts/ok.sh\"]".to_string(),
+                skill: "s1".to_string(),
+                timeout: 10.0,
+                fault_threshold: 3,
+                fault_count: 0,
+                toml_order: 0,
+            },
         ];
         let runs = vec![
             CheckRunSummaryRow {
@@ -1175,21 +1366,30 @@ mod tests {
                 exit_code: Some(0),
                 outcome: "fired".to_string(),
             },
+            CheckRunSummaryRow {
+                id: 2,
+                check_name: "a_chk".to_string(),
+                started_at: iso(1_700_000_050),
+                finished_at: iso(1_700_000_051),
+                exit_code: Some(0),
+                outcome: "suppressed".to_string(),
+            },
         ];
 
         let public = aggregate_check_list(Some(&checks), Some(&runs), false).unwrap();
         assert!(public.table_present);
         let names: Vec<&str> = public.checks.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["a_chk", "b_chk", "disabled_chk"]);
+        assert_eq!(names, vec!["z_early", "a_chk", "b_chk", "disabled_chk"]);
         assert_eq!(
-            public.checks[0].last_run.as_ref().unwrap().outcome,
+            public.checks[1].last_run.as_ref().unwrap().outcome,
             "fired"
         );
         assert!(public.checks.iter().all(|c| c.fault_count.is_none()));
 
         let diag = aggregate_check_list(Some(&checks), None, true).unwrap();
         assert_eq!(diag.checks[0].fault_count, Some(0));
-        assert_eq!(diag.checks[1].fault_count, Some(1));
+        assert_eq!(diag.checks[1].fault_count, Some(0));
+        assert_eq!(diag.checks[2].fault_count, Some(1));
         assert!(diag.checks[0].last_run.is_none());
 
         let missing_tbl = aggregate_check_list(None, Some(&runs), false).unwrap();
@@ -1402,6 +1602,17 @@ mod tests {
                 end_wake_skipped: false,
             })
             .unwrap();
+            assert_eq!(
+                dec.tick_update,
+                Some(TickFinalizeUpdate {
+                    tick_id: 1,
+                    finished_at: t1.clone(),
+                    status,
+                    wake_failed: 0,
+                    unnotified_tasks: Some(0),
+                    checks_deferred: Some(0),
+                })
+            );
             assert_eq!(dec.otel.status, status);
             assert_eq!(dec.otel.duration_sec, 1.25);
         }
@@ -1551,6 +1762,51 @@ mod tests {
         assert_eq!(rounded.max_overdue_sec, 1.002);
         assert_eq!(round_3_ties_even(1.0005), 1.0);
         assert_eq!(round_3_ties_even(1.0015), 1.002);
+        // F8(a): half-way values that previously failed due to binary intermediate `* 1000.0`
+        assert_eq!(round_3_ties_even(0.0005), 0.001);
+        assert_eq!(round_3_ties_even(0.0025), 0.003);
+        assert_eq!(round_3_ties_even(0.0015), 0.002);
+        assert_eq!(round_3_ties_even(0.0035), 0.004);
+        assert_eq!(round_3_ties_even(1.0025), 1.002);
+        assert_eq!(round_3_ties_even(2.675), 2.675);
+        assert_eq!(round_3_ties_even(0.0004999999999999999), 0.0);
+
+        // End-to-end via aggregate_check_status: overdue = 0.0005 -> 0.001, overdue = 0.0025 -> 0.003
+        let half_0005 = aggregate_check_status(&CheckStatusInput {
+            now_ts: 0.001,
+            limit: 20,
+            check_ticks: None,
+            unnotified_tasks: None,
+            check_runs: None,
+            checks: Some(&[StatusCheckRow {
+                name: "h1".to_string(),
+                enabled: true,
+                interval: 0.0005,
+                last_started: Some("1970-01-01T00:00:00.000000+00:00".to_string()),
+                last_actual_started_at: Some("1970-01-01T00:00:00.000000+00:00".to_string()),
+                last_outcome: Some("ok_silent".to_string()),
+            }]),
+        })
+        .unwrap();
+        assert_eq!(half_0005.max_overdue_sec, 0.001);
+
+        let half_0025 = aggregate_check_status(&CheckStatusInput {
+            now_ts: 0.0035,
+            limit: 20,
+            check_ticks: None,
+            unnotified_tasks: None,
+            check_runs: None,
+            checks: Some(&[StatusCheckRow {
+                name: "h2".to_string(),
+                enabled: true,
+                interval: 0.001,
+                last_started: Some("1970-01-01T00:00:00.000000+00:00".to_string()),
+                last_actual_started_at: Some("1970-01-01T00:00:00.000000+00:00".to_string()),
+                last_outcome: Some("ok_silent".to_string()),
+            }]),
+        })
+        .unwrap();
+        assert_eq!(half_0025.max_overdue_sec, 0.003);
     }
 
     #[test]
@@ -1560,6 +1816,7 @@ mod tests {
         let runs: Vec<PruneRunRow> = (1..=200)
             .map(|id| PruneRunRow {
                 id,
+                tick_id: 1,
                 started_at: if id == 200 {
                     cutoff.to_string()
                 } else {
@@ -1574,6 +1831,7 @@ mod tests {
         let exact_200: Vec<PruneRunRow> = (1..=200)
             .map(|id| PruneRunRow {
                 id,
+                tick_id: 1,
                 started_at: before_1us.to_string(),
             })
             .collect();
@@ -1647,5 +1905,439 @@ mod tests {
             }),
             Err(FinalizeError::TimestampOutOfRange { field: "now_ts" })
         ));
+    }
+
+    #[test]
+    fn c12_f1_f7_rejects_invalid_check_tick_and_run_rows_fail_closed() {
+        let now = 1_700_000_500.0;
+        let t0 = iso(1_700_000_000);
+
+        // F1: aggregate_check_status rejects interval <= 0.0 (including -1e306 overflow) and blank/NUL names,
+        // even when enabled == false.
+        for bad_interval in [-1e306, -1.0, 0.0, -0.0] {
+            for enabled in [true, false] {
+                assert!(matches!(
+                    aggregate_check_status(&CheckStatusInput {
+                        now_ts: now,
+                        limit: 20,
+                        check_ticks: None,
+                        unnotified_tasks: None,
+                        check_runs: None,
+                        checks: Some(&[StatusCheckRow {
+                            name: "c1".to_string(),
+                            enabled,
+                            interval: bad_interval,
+                            last_started: Some(t0.clone()),
+                            last_actual_started_at: Some(t0.clone()),
+                            last_outcome: Some("ok_silent".to_string()),
+                        }]),
+                    }),
+                    Err(FinalizeError::InvalidCheckRow { .. })
+                ));
+            }
+        }
+        for bad_name in ["", "   ", "a\0b"] {
+            assert!(matches!(
+                aggregate_check_status(&CheckStatusInput {
+                    now_ts: now,
+                    limit: 20,
+                    check_ticks: None,
+                    unnotified_tasks: None,
+                    check_runs: None,
+                    checks: Some(&[StatusCheckRow {
+                        name: bad_name.to_string(),
+                        enabled: false,
+                        interval: 60.0,
+                        last_started: None,
+                        last_actual_started_at: None,
+                        last_outcome: None,
+                    }]),
+                }),
+                Err(FinalizeError::InvalidCheckName { .. })
+            ));
+        }
+
+        // F1: CheckListRow validation (interval <= 0, timeout <= 0, toml_order < 0, blank/NUL name)
+        let valid_list_row = CheckListRow {
+            name: "c1".to_string(),
+            enabled: true,
+            interval: 60.0,
+            command: "[]".to_string(),
+            skill: "s1".to_string(),
+            timeout: 10.0,
+            fault_threshold: 3,
+            fault_count: 0,
+            toml_order: 0,
+        };
+        for bad_name in ["", " \t ", "c\01"] {
+            let mut r = valid_list_row.clone();
+            r.name = bad_name.to_string();
+            assert!(matches!(
+                aggregate_check_list(Some(&[r]), None, false),
+                Err(FinalizeError::InvalidCheckName { .. })
+            ));
+        }
+        for bad_interval in [0.0, -5.0] {
+            let mut r = valid_list_row.clone();
+            r.interval = bad_interval;
+            assert!(matches!(
+                aggregate_check_list(Some(&[r]), None, false),
+                Err(FinalizeError::InvalidCheckRow { .. })
+            ));
+        }
+        for bad_timeout in [0.0, -1.0] {
+            let mut r = valid_list_row.clone();
+            r.timeout = bad_timeout;
+            assert!(matches!(
+                aggregate_check_list(Some(&[r]), None, false),
+                Err(FinalizeError::InvalidCheckRow { .. })
+            ));
+        }
+        {
+            let mut r = valid_list_row;
+            r.toml_order = -1;
+            assert!(matches!(
+                aggregate_check_list(Some(&[r]), None, false),
+                Err(FinalizeError::InvalidCheckRow { .. })
+            ));
+        }
+
+        // F7: check_list validates duplicate run ids and timestamps even when checks is None
+        let dup_runs = vec![
+            CheckRunSummaryRow {
+                id: 1,
+                check_name: "c1".to_string(),
+                started_at: t0.clone(),
+                finished_at: t0.clone(),
+                exit_code: Some(0),
+                outcome: "ok_silent".to_string(),
+            },
+            CheckRunSummaryRow {
+                id: 1,
+                check_name: "c1".to_string(),
+                started_at: t0.clone(),
+                finished_at: t0.clone(),
+                exit_code: Some(0),
+                outcome: "ok_silent".to_string(),
+            },
+        ];
+        assert!(matches!(
+            aggregate_check_list(None, Some(&dup_runs), false),
+            Err(FinalizeError::DuplicateId { entity: "check_runs", id: 1 })
+        ));
+        let bad_run_ts = vec![CheckRunSummaryRow {
+            id: 1,
+            check_name: "c1".to_string(),
+            started_at: "not-ts".to_string(),
+            finished_at: t0.clone(),
+            exit_code: Some(0),
+            outcome: "ok_silent".to_string(),
+        }];
+        assert!(matches!(
+            aggregate_check_list(None, Some(&bad_run_ts), false),
+            Err(FinalizeError::InvalidTimestamp(_))
+        ));
+        let bad_run_fin = vec![CheckRunSummaryRow {
+            id: 1,
+            check_name: "c1".to_string(),
+            started_at: t0.clone(),
+            finished_at: "not-ts".to_string(),
+            exit_code: Some(0),
+            outcome: "ok_silent".to_string(),
+        }];
+        assert!(matches!(
+            aggregate_check_list(None, Some(&bad_run_fin), false),
+            Err(FinalizeError::InvalidTimestamp(_))
+        ));
+
+        // F7: StatusTickRow.status restricted to 6 values; wake_disabled restricted to 0/1/None
+        for bad_status in ["", "unknown", "OK"] {
+            assert!(matches!(
+                aggregate_check_status(&CheckStatusInput {
+                    now_ts: now,
+                    limit: 20,
+                    check_ticks: Some(&[StatusTickRow {
+                        id: 1,
+                        started_at: t0.clone(),
+                        finished_at: None,
+                        status: bad_status.to_string(),
+                        wake_failed: 0,
+                        unnotified_tasks: 0,
+                        checks_deferred: None,
+                        wake_disabled: Some(0),
+                    }]),
+                    unnotified_tasks: None,
+                    check_runs: None,
+                    checks: None,
+                }),
+                Err(FinalizeError::InvalidTickRow { .. })
+            ));
+        }
+        for bad_wd in [-1, 2, 99] {
+            assert!(matches!(
+                aggregate_check_status(&CheckStatusInput {
+                    now_ts: now,
+                    limit: 20,
+                    check_ticks: Some(&[StatusTickRow {
+                        id: 1,
+                        started_at: t0.clone(),
+                        finished_at: None,
+                        status: "ok".to_string(),
+                        wake_failed: 0,
+                        unnotified_tasks: 0,
+                        checks_deferred: None,
+                        wake_disabled: Some(bad_wd),
+                    }]),
+                    unnotified_tasks: None,
+                    check_runs: None,
+                    checks: None,
+                }),
+                Err(FinalizeError::InvalidTickRow { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn c12_f4_f6_f8_f9_prune_consistency_finalize_exit_cutoff_rounding_and_status_mutations() {
+        let t_old = iso(1_690_000_000);
+        let t_cutoff = iso(1_690_000_100);
+        let t_retained = iso(1_690_000_200);
+
+        // F4: retained run (not expired) with parent tick has_runs=false -> rejected
+        assert!(matches!(
+            select_prune_targets(
+                &t_cutoff,
+                999,
+                200,
+                &[PruneRunRow {
+                    id: 1,
+                    tick_id: 10,
+                    started_at: t_retained,
+                }],
+                &[PruneTickRow {
+                    id: 10,
+                    started_at: t_old.clone(),
+                    has_runs: false,
+                }],
+            ),
+            Err(FinalizeError::InconsistentPruneState { tick_id: 10, .. })
+        ));
+
+        // F4: expired run NOT selected in this batch (batch_size=1) with parent tick has_runs=false -> rejected
+        assert!(matches!(
+            select_prune_targets(
+                &t_cutoff,
+                999,
+                1,
+                &[
+                    PruneRunRow {
+                        id: 1,
+                        tick_id: 10,
+                        started_at: t_old.clone(),
+                    },
+                    PruneRunRow {
+                        id: 2,
+                        tick_id: 20,
+                        started_at: t_old.clone(),
+                    },
+                ],
+                &[PruneTickRow {
+                    id: 20,
+                    started_at: t_old.clone(),
+                    has_runs: false,
+                }],
+            ),
+            Err(FinalizeError::InconsistentPruneState { tick_id: 20, .. })
+        ));
+
+        // F4: expired run IS in run_ids -> parent tick with has_runs=false is allowed under batch deletion order
+        let single_batch = select_prune_targets(
+            &t_cutoff,
+            999,
+            10,
+            &[PruneRunRow {
+                id: 1,
+                tick_id: 10,
+                started_at: t_old.clone(),
+            }],
+            &[PruneTickRow {
+                id: 10,
+                started_at: t_old.clone(),
+                has_runs: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(single_batch.run_ids, vec![1]);
+        assert_eq!(single_batch.tick_ids, vec![10]);
+
+        // F6: (proposed_status, proposed_exit_code) mismatch rejected for all 4 statuses
+        for (status, bad_exit) in [
+            (FinalizeTickStatus::Ok, 1),
+            (FinalizeTickStatus::Aborted, 1),
+            (FinalizeTickStatus::ConfigError, 0),
+            (FinalizeTickStatus::Failed, 0),
+        ] {
+            assert!(matches!(
+                plan_finalize_tick(&FinalizeTickInput {
+                    tick_id: 1,
+                    proposed_status: status,
+                    proposed_exit_code: bad_exit,
+                    started_at: t_old.clone(),
+                    finished_at: t_cutoff.clone(),
+                    checks_deferred: Some(0),
+                    wake_failed: 0,
+                    unnotified_tasks: Some(0),
+                    elapsed_sec: 1.0,
+                    error_msg: None,
+                    db_error: None,
+                    end_wake_skipped: false,
+                }),
+                Err(FinalizeError::InconsistentFinalizeState { .. })
+            ));
+        }
+
+        // F8(b): 24h cutoff rounds to microsecond precision like Python `_iso_utc`
+        let boundary_iso = "2023-11-14T22:13:20.000000+00:00".to_string(); // 1_700_000_000.0
+        let tick_boundary = StatusTickRow {
+            id: 1,
+            started_at: boundary_iso.clone(),
+            finished_at: Some(boundary_iso.clone()),
+            status: "ok".to_string(),
+            wake_failed: 0,
+            unnotified_tasks: 0,
+            checks_deferred: Some(4),
+            wake_disabled: Some(0),
+        };
+        let run_boundary = StatusRunRow {
+            started_at: boundary_iso,
+            events_deferred: Some(5),
+        };
+        // +0.0000004 rounds DOWN to .000000 -> boundary row included
+        let st_down = aggregate_check_status(&CheckStatusInput {
+            now_ts: 1_700_000_000.0 + 86_400.0 + 0.000_000_4,
+            limit: 20,
+            check_ticks: Some(std::slice::from_ref(&tick_boundary)),
+            unnotified_tasks: Some(0),
+            check_runs: Some(std::slice::from_ref(&run_boundary)),
+            checks: None,
+        })
+        .unwrap();
+        assert_eq!(st_down.checks_deferred_24h, ChecksDeferredSummary { total: 4, ticks: 1 });
+        assert_eq!(st_down.events_deferred_24h, 5);
+
+        // +0.0000007 rounds UP to .000001 -> boundary row excluded
+        let st_up = aggregate_check_status(&CheckStatusInput {
+            now_ts: 1_700_000_000.0 + 86_400.0 + 0.000_000_7,
+            limit: 20,
+            check_ticks: Some(&[tick_boundary]),
+            unnotified_tasks: Some(0),
+            check_runs: Some(&[run_boundary]),
+            checks: None,
+        })
+        .unwrap();
+        assert_eq!(st_up.checks_deferred_24h, ChecksDeferredSummary { total: 0, ticks: 0 });
+        assert_eq!(st_up.events_deferred_24h, 0);
+
+        // F9: last_ok_tick_at finished_at vs started_at fallback, and all 4 completed statuses in last_completed_wake_failed
+        let st_ok_fallback = aggregate_check_status(&CheckStatusInput {
+            now_ts: 1_700_000_500.0,
+            limit: 20,
+            check_ticks: Some(&[
+                StatusTickRow {
+                    id: 1,
+                    started_at: iso(1_700_000_100),
+                    finished_at: Some(iso(1_700_000_110)),
+                    status: "ok".to_string(),
+                    wake_failed: 1,
+                    unnotified_tasks: 0,
+                    checks_deferred: None,
+                    wake_disabled: Some(0),
+                },
+                StatusTickRow {
+                    id: 2,
+                    started_at: iso(1_700_000_200),
+                    finished_at: None, // falls back to started_at
+                    status: "ok".to_string(),
+                    wake_failed: 2,
+                    unnotified_tasks: 0,
+                    checks_deferred: None,
+                    wake_disabled: Some(0),
+                },
+            ]),
+            unnotified_tasks: Some(0),
+            check_runs: None,
+            checks: None,
+        })
+        .unwrap();
+        assert_eq!(st_ok_fallback.last_ok_tick_at, Some(iso(1_700_000_200)));
+
+        let st_ok_finished = aggregate_check_status(&CheckStatusInput {
+            now_ts: 1_700_000_500.0,
+            limit: 20,
+            check_ticks: Some(&[StatusTickRow {
+                id: 1,
+                started_at: iso(1_700_000_100),
+                finished_at: Some(iso(1_700_000_155)),
+                status: "ok".to_string(),
+                wake_failed: 3,
+                unnotified_tasks: 0,
+                checks_deferred: None,
+                wake_disabled: Some(0),
+            }]),
+            unnotified_tasks: Some(0),
+            check_runs: None,
+            checks: None,
+        })
+        .unwrap();
+        assert_eq!(st_ok_finished.last_ok_tick_at, Some(iso(1_700_000_155)));
+
+        for (idx, completed_status) in ["ok", "aborted", "config_error", "failed"].iter().enumerate() {
+            let wf = (idx as u64) + 10;
+            let st = aggregate_check_status(&CheckStatusInput {
+                now_ts: 1_700_000_500.0,
+                limit: 20,
+                check_ticks: Some(&[
+                    StatusTickRow {
+                        id: 1,
+                        started_at: iso(1_700_000_100),
+                        finished_at: Some(iso(1_700_000_101)),
+                        status: (*completed_status).to_string(),
+                        wake_failed: wf,
+                        unnotified_tasks: 0,
+                        checks_deferred: None,
+                        wake_disabled: Some(0),
+                    },
+                    StatusTickRow {
+                        id: 2,
+                        started_at: iso(1_700_000_200),
+                        finished_at: None,
+                        status: "running".to_string(),
+                        wake_failed: 99,
+                        unnotified_tasks: 0,
+                        checks_deferred: None,
+                        wake_disabled: Some(0),
+                    },
+                    StatusTickRow {
+                        id: 3,
+                        started_at: iso(1_700_000_300),
+                        finished_at: Some(iso(1_700_000_300)),
+                        status: "skipped".to_string(),
+                        wake_failed: 88,
+                        unnotified_tasks: 0,
+                        checks_deferred: None,
+                        wake_disabled: Some(0),
+                    },
+                ]),
+                unnotified_tasks: Some(0),
+                check_runs: None,
+                checks: None,
+            })
+            .unwrap();
+            assert_eq!(
+                st.last_completed_wake_failed,
+                Some(wf),
+                "completed_status={completed_status}"
+            );
+        }
     }
 }

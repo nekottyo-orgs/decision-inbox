@@ -1149,11 +1149,13 @@ impl_map_deserialize!(FinalizeTickRequest, "a finalize_tick request object" {
 #[derive(Debug)]
 struct PruneRunRowInput {
     id: i64,
+    tick_id: i64,
     started_at: String,
 }
 
 impl_map_deserialize!(deny_unknown_fields PruneRunRowInput, "a prune run row object" {
     id: i64 = required,
+    tick_id: i64 = required,
     started_at: String = required,
 });
 
@@ -1279,7 +1281,7 @@ struct StatusTickRowInput {
     wake_failed: u64,
     unnotified_tasks: u64,
     checks_deferred: Option<u64>,
-    wake_disabled: Option<i64>,
+    wake_disabled: i64,
 }
 
 impl_map_deserialize!(deny_unknown_fields StatusTickRowInput, "a status tick row object" {
@@ -1290,7 +1292,7 @@ impl_map_deserialize!(deny_unknown_fields StatusTickRowInput, "a status tick row
     wake_failed: u64 = required,
     unnotified_tasks: u64 = required,
     checks_deferred: Option<u64> = required,
-    wake_disabled: Option<i64> = optional,
+    wake_disabled: i64 = default (0),
 });
 
 #[derive(Debug)]
@@ -2085,17 +2087,21 @@ fn handle_finalize_tick(input: &str) -> Result<Value, AdapterError> {
         result_body.insert("error".to_string(), json!(err));
     }
 
+    let tick_update = decision.tick_update.map(|u| {
+        json!({
+            "tick_id": u.tick_id,
+            "finished_at": u.finished_at,
+            "status": u.status.as_str(),
+            "wake_failed": u.wake_failed,
+            "unnotified_tasks": u.unnotified_tasks,
+            "checks_deferred": u.checks_deferred,
+        })
+    });
+
     Ok(json!({
         "ok": true,
         "op": "finalize_tick",
-        "tick_update": {
-            "tick_id": decision.tick_update.tick_id,
-            "finished_at": decision.tick_update.finished_at,
-            "status": decision.tick_update.status.as_str(),
-            "wake_failed": decision.tick_update.wake_failed,
-            "unnotified_tasks": decision.tick_update.unnotified_tasks,
-            "checks_deferred": decision.tick_update.checks_deferred,
-        },
+        "tick_update": tick_update,
         "result_body": Value::Object(result_body),
         "exit_code": decision.exit_code,
         "end_wake_truncated": decision.end_wake_truncated,
@@ -2115,6 +2121,7 @@ fn handle_select_prune_targets(input: &str) -> Result<Value, AdapterError> {
         .into_iter()
         .map(|r| PruneRunRow {
             id: r.id,
+            tick_id: r.tick_id,
             started_at: r.started_at,
         })
         .collect();
@@ -2256,7 +2263,7 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
                 wake_failed: r.wake_failed,
                 unnotified_tasks: r.unnotified_tasks,
                 checks_deferred: r.checks_deferred,
-                wake_disabled: r.wake_disabled,
+                wake_disabled: Some(r.wake_disabled),
             })
             .collect()
     });
@@ -3856,6 +3863,70 @@ mod tests {
                 .code,
             "invalid_request"
         );
+
+        // F2/F3/F5 adapter fail-closed checks
+        let mut bad_attempt_ts = prep_req.clone();
+        bad_attempt_ts["rows"][0]["last_wake_attempt_at"] = json!("");
+        assert_eq!(
+            run_str(&bad_attempt_ts.to_string()).unwrap_err().code,
+            "invalid_timestamp"
+        );
+
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "wake_evaluate_pass",
+                    "candidates": prep["candidates"],
+                    "outcomes": [
+                        {
+                            "task_id": "t_ok",
+                            "delivered": false,
+                            "attempt_at": null,
+                            "remaining_budget_sec": 4.0
+                        },
+                        {
+                            "task_id": "t_extra",
+                            "delivered": false,
+                            "attempt_at": null,
+                            "remaining_budget_sec": 3.0
+                        }
+                    ],
+                    "item_timeout_sec": 5.0,
+                    "cb_limit": 2
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "wake_plan_delivery",
+                    "candidate": {"task_id": "t1", "check_name": " ", "kind": "event", "skill": "s1"},
+                    "issue_result": null
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "wake_plan_delivery",
+                    "candidate": {"task_id": "t1", "check_name": "w", "kind": "unknown", "skill": "s1"},
+                    "issue_result": null
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
     }
 
     #[test]
@@ -3879,6 +3950,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        assert_eq!(fin["tick_update"], Value::Null);
         assert_eq!(fin["result_body"]["status"], "failed");
         assert_eq!(fin["exit_code"], 1);
         assert_eq!(fin["result_body"]["unnotified_tasks"], Value::Null);
@@ -3888,13 +3960,35 @@ mod tests {
         assert_eq!(fin["otel"]["duration_sec"], 2.0);
         assert_eq!(fin["otel"]["duration_buckets"].as_array().unwrap().len(), 10);
 
+        let fin_ok = run_str(
+            &json!({
+                "op": "finalize_tick",
+                "tick_id": 8,
+                "proposed_status": "ok",
+                "proposed_exit_code": 0,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": "2023-11-14T22:13:22.000000+00:00",
+                "checks_deferred": 1,
+                "wake_failed": 0,
+                "unnotified_tasks": 0,
+                "elapsed_sec": 2.0,
+                "error_msg": null,
+                "db_error": null,
+                "end_wake_skipped": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fin_ok["tick_update"]["tick_id"], 8);
+        assert_eq!(fin_ok["tick_update"]["status"], "ok");
+
         let prune = run_str(
             &json!({
                 "op": "select_prune_targets",
                 "cutoff_at": "2023-11-14T22:13:20.000000+00:00",
                 "current_tick_id": 10,
                 "batch_size": 200,
-                "runs": [{"id": 2, "started_at": "2023-10-01T00:00:00.000000+00:00"}],
+                "runs": [{"id": 2, "tick_id": 1, "started_at": "2023-10-01T00:00:00.000000+00:00"}],
                 "ticks": [
                     {"id": 1, "started_at": "2023-10-01T00:00:00.000000+00:00", "has_runs": true},
                     {"id": 2, "started_at": "2023-10-01T00:00:00.000000+00:00", "has_runs": false}
@@ -3986,6 +4080,110 @@ mod tests {
             run_str(r#"{"op":"select_prune_targets","cutoff_at":"2023-11-14T22:13:20Z","current_tick_id":1,"batch_size":200,"runs":[[1,"2023-11-14T22:13:20Z"]],"ticks":[]}"#)
                 .unwrap_err()
                 .code,
+            "invalid_request"
+        );
+
+        // F1/F4/F6/F7 adapter fail-closed checks
+        // F1: negative interval (-1e306) in check_status_data rejected fail-closed (no max_overdue_sec: null)
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "check_status_data",
+                    "now_ts": 1700000500.0,
+                    "limit": 20,
+                    "check_ticks": null,
+                    "unnotified_tasks": null,
+                    "check_runs": null,
+                    "checks": [{
+                        "name": "c1",
+                        "enabled": 1,
+                        "interval": -1e306,
+                        "last_started": "2023-11-14T22:13:20.000000+00:00",
+                        "last_actual_started_at": "2023-11-14T22:13:20.000000+00:00",
+                        "last_outcome": "ok_silent"
+                    }]
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        // F7: explicit null or out-of-set wake_disabled / invalid tick status rejected
+        for bad_tick in [
+            json!({
+                "id": 1,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": null,
+                "status": "ok",
+                "wake_failed": 0,
+                "unnotified_tasks": 0,
+                "checks_deferred": null,
+                "wake_disabled": null
+            }),
+            json!({
+                "id": 1,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": null,
+                "status": "ok",
+                "wake_failed": 0,
+                "unnotified_tasks": 0,
+                "checks_deferred": null,
+                "wake_disabled": 2
+            }),
+            json!({
+                "id": 1,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": null,
+                "status": "bogus",
+                "wake_failed": 0,
+                "unnotified_tasks": 0,
+                "checks_deferred": null
+            }),
+        ] {
+            assert_eq!(
+                run_str(
+                    &json!({
+                        "op": "check_status_data",
+                        "now_ts": 1700000500.0,
+                        "limit": 20,
+                        "check_ticks": [bad_tick],
+                        "unnotified_tasks": 0,
+                        "check_runs": null,
+                        "checks": null
+                    })
+                    .to_string()
+                )
+                .unwrap_err()
+                .code,
+                "invalid_request"
+            );
+        }
+
+        // F6: mismatched (proposed_status, proposed_exit_code) rejected
+        assert_eq!(
+            run_str(r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":1,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":0,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+
+        // F4: retained run with tick has_runs=false rejected
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "select_prune_targets",
+                    "cutoff_at": "2023-11-14T22:13:20.000000+00:00",
+                    "current_tick_id": 10,
+                    "batch_size": 200,
+                    "runs": [{"id": 2, "tick_id": 1, "started_at": "2023-11-14T22:13:21.000000+00:00"}],
+                    "ticks": [{"id": 1, "started_at": "2023-10-01T00:00:00.000000+00:00", "has_runs": false}]
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
             "invalid_request"
         );
     }

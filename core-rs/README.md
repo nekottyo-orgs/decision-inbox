@@ -406,15 +406,15 @@ UTC 日時範囲外 (`-62_135_596_800.0 <= now_ts < 253_402_300_800.0` 外) の 
 
 ### C11 / C12 op 群
 
-- `wake_prepare`: 回収 (`select_wake_recoveries`) と候補選択 (`select_wake_candidates`) を実行する。`delivery_enabled=false` では `selection_skipped: true`, `candidates: null` を返す。
-- `wake_evaluate_pass`: 順序付き候補と配送結果から状態遷移・`failed_task_ids`・`truncated`・`attempted_count` を返す (`evaluate_wake_pass`)。
-- `wake_plan_delivery`: `check=... kind=... task_id=... skill=...` 本文構築と `issue-periodic` の fallback (`[check] --periodic check` / `[info]`) 判断を返す (`plan_wake_delivery`)。
+- `wake_prepare`: 回収 (`select_wake_recoveries`) と候補選択 (`select_wake_candidates`) を実行する。`delivery_enabled=false` では `selection_skipped: true`, `candidates: null` を返す。各行の `created_at` / `last_wake_attempt_at` / `notified_at` を `parse_iso_ts` で fail-closed 検証し、不正時刻による候補順序乗っ取りを防ぐ。
+- `wake_evaluate_pass`: 順序付き候補と配送結果から状態遷移・`failed_task_ids`・`truncated`・`attempted_count` を返す (`evaluate_wake_pass`)。候補の `created_at` / `last_wake_attempt_at` を `parse_iso_ts` で検証し、`outcomes` 完全性契約 (完了・予算打ち切り・CB 停止までの接頭辞と 1 対 1 一致、予算打ち切りスロットは `attempt_at=null` かつ `delivered=false` 必須、break 後の余剰 `outcomes` 拒否) を課す。
+- `wake_plan_delivery`: `check=... kind=... task_id=... skill=...` 本文構築と `issue-periodic` の fallback (`[check] --periodic check` / `[info]`) 判断を返す (`plan_wake_delivery`)。`build_wake_body` / `plan_wake_delivery` は全 4 欄の NUL と非印字制御文字 (`!is_python_printable`: `\n`/`\r`/ESC/bidi 制御等) を拒否し、`check_name` 非空白 (`is_non_blank_no_nul`)・`kind ∈ {event, fault, stagnation}`・`task_id` 非空を検証する (`skill` は `stagnation` 用の空文字のみ許容)。根拠: `run-inbox` へ渡す単一行メタデータ本文での改行・制御文字インジェクションを境界で遮断するため。
 - `wake_format_reasons`: 失敗理由のサニタイズと ` reasons=[...]` 整形を返す (`sanitize_wake_failure_reason` / `format_wake_failure_reasons`)。
-- `finalize_tick`: `tick_update`, `result_body`, `exit_code`, `end_wake_truncated`, および X1 (`otel.status`, `otel.duration_sec`, `otel.duration_buckets`) を返す (`plan_finalize_tick`)。
-- `select_prune_targets`: cutoff と batch 上限から 1 バッチ分の削除対象 `run_ids` / `tick_ids` を返す (`select_prune_targets`)。
+- `finalize_tick`: `tick_update`, `result_body`, `exit_code`, `end_wake_truncated`, および X1 (`otel.status`, `otel.duration_sec`, `otel.duration_buckets`) を返す (`plan_finalize_tick`)。`(proposed_status, proposed_exit_code)` の整合 (`ok`/`aborted` は `0`、`config_error`/`failed` は `1`) を検証し、`db_error` がある場合は DB 更新を適用禁止とするため `tick_update` を `null` (`None`) で返す (一方 `result_body` / `exit_code` / `otel` はフォールバック後の値を維持する)。
+- `select_prune_targets`: cutoff と batch 上限から 1 バッチ分の削除対象 `run_ids` / `tick_ids` を返す (`select_prune_targets`)。`runs` 各行に `tick_id` を必須とし、2 段階契約 (`has_runs` は期限切れ runs の削除後に採取する) を前提に、当該 batch の `run_ids` に含まれない残存 run (非期限切れ、または `batch_size` 超過で残る期限切れ run) の親 tick に `has_runs: false` が渡された場合は矛盾として拒否する。
 - `check_event_keys`: `check_tasks` 欠落を `table_present: false` で区別し確定済みキーを初出順で返す (`aggregate_event_keys`)。
-- `check_list_data`: `checks` / `check_runs` から一覧を返す (`include_diagnostics=false` では `fault_count` を出力しない)。
-- `check_status_data`: `check_ticks` / `check_runs` / `checks` / 未通知数から状態集計を返す (`wake_disabled` 欠落時は `0`)。
+- `check_list_data`: `checks` / `check_runs` から一覧を返す (`include_diagnostics=false` では `fault_count` を出力しない)。`checks` の `name` 非空白・NUL 拒否、`interval > 0`、`timeout > 0`、`toml_order >= 0` を検証し、`checks: null` の場合も `check_runs` の重複 `id` と `started_at` / `finished_at` を検証する。
+- `check_status_data`: `check_ticks` / `check_runs` / `checks` / 未通知数から状態集計を返す。`check_ticks[].status` は 6 値 (`running` / `skipped` / `ok` / `aborted` / `config_error` / `failed`)、`wake_disabled` は欠落時のみ `0` (明示 `null` 拒否、値 `0`/`1` のみ)、`checks[].name` 非空白・NUL 拒否、`checks[].interval > 0` を fail-closed 検証する。
 
 いずれも必須項目の欠落・null 混同・型違い・位置配列を拒否し、ネストしたスナップショットオブジェクトは `deny_unknown_fields` で未知フィールドを `invalid_request` として拒否する。
 
@@ -574,6 +574,10 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 
 - C11 現行実装: `app.py::run_wake_pass`、`app.py::_deliver_wake_run_inbox`、`app.py::_sanitize_wake_failure_reason`、`app.py::_format_wake_failure_reasons`。
   形式モデル: `proofs/CheckRunner.lean` の `shouldSendWake` / `wakeDelivered` (`wake_requires_send`, `wake_stops_when_issue_fails_or_time_expires` → `wake::tests::c11_lean_should_send_wake_and_wake_delivered`)。
-  回収 (`(lane='todo' AND pane='' AND run='')` を満たさない全タスク・`notified_at` 不変)、候補順 (`COALESCE(last_wake_attempt_at, created_at)`, `fault` 先, `task_id`)、CB、予算打ち切りにはモデルがないため `docs/core-boundary.md` §5.3・§6 #4 および `app.py` を正とする。`stop_on_db_contention` による早期終了はグルー境界に留める。
+  回収 (`(lane='todo' AND pane='' AND run='')` を満たさない全タスク・`notified_at` 不変)、候補順 (`COALESCE(last_wake_attempt_at, created_at)` の `parse_iso_ts` 昇順, `fault` 先, `task_id`)、CB、予算打ち切りにはモデルがないため `docs/core-boundary.md` §5.3・§6 #4 および `app.py` を正とする。
+  - `evaluate_wake_pass` の outcomes 完全性契約と `stop_on_db_contention`: `evaluate_wake_pass` は候補列の先頭から実際に検査されたスロット (全件完了、予算打ち切り、または CB 停止) と 1 対 1 対応する完全な `outcomes` 接頭辞だけを許し、余剰 `outcomes` や打ち切りスロットでの `attempt_at` / `delivered=true` を拒否する。SQLite `busy`/`locked` 競合 (`stop_on_db_contention`) は純粋コア外であり、配送後の `UPDATE check_tasks` で競合中断した場合は不完全・未コミットの末尾を `evaluate_wake_pass` へ渡さず、グルーが途中結果 (`failed_ids`, `truncated=true`, `attempted`) を直接扱う (既に完了した接頭辞がある場合はその分だけを評価または適用し、競合打ち切り分の戻り値を合成する)。
+  - `build_wake_body` / `plan_wake_delivery` の制御文字拒否: `config.rs::is_non_blank_no_nul` は `checks.toml` の `name` / `skill` で NUL のみ拒否するが、wake 配送境界 (`run-inbox` へ渡す単一行メッセージ) では全 4 欄 (`check_name` / `kind` / `task_id` / `skill`) で `!is_python_printable` な改行・制御文字・bidi 文字も fail-closed で拒否する。
 - C12 現行実装: `app.py::run_check_tick::_finalize_tick`、`app.py::prune_check_history`、`app.py::check_event_keys`、`app.py::check_list_data`、`app.py::check_status_data`。
   形式モデルなし (`docs/core-boundary.md` §5.3)。X1 要件として `plan_finalize_tick` はフォールバック後の最終 `status` と `max(0.0, elapsed_sec)` を `otel` フィールドで返し、OTLP export 本体はグルーに残す。
+  - `select_prune_targets` の 2 段階契約: Python の `prune_check_history` は (1) 期限切れ `check_runs` を全バッチ削除完了後に (2) `NOT EXISTS (SELECT 1 FROM check_runs WHERE tick_id = check_ticks.id)` で `check_ticks` を選択・削除する。`select_prune_targets` では `PruneTickRow.has_runs` を「期限切れ `check_runs` 削除後に採取する」ことを基本契約とし、同一バッチ `run_ids` に含まれない残存 run (非期限切れ、または `batch_size` 超過の未削除期限切れ run) の親 tick に `has_runs: false` が渡された場合は `InconsistentPruneState` で拒否する。同一バッチ `run_ids` に含まれる期限切れ run の親 tick は、グルーが `run_ids` (と `check_run_events`) を削除してから `tick_ids` を削除する前提でのみ `has_runs: false` を許容するため、Python の「runs 全バッチ削除 → ticks 選択」と同等の参照整合性を保つ。
+  - `aggregate_check_status` の丸め・カットオフ・時刻検証差分: `max_overdue_sec` は 2 進中間値 `* 1000.0` の二重丸めを行わず Python `round(x, 3)` と同じ 10 進 ties-to-even で丸め、24 時間カットオフ (`now_ts - 86400`) も Python `_iso_utc` と同じマイクロ秒精度へ丸めてから比較する。なお Python の SQLite クエリ (`started_at >= cutoff_24h`) は不正な時刻文字列をエラーにせず辞書順比較するのに対し、Rust コアは `parse_iso_ts` で fail-closed に拒否する (安全側・妥当な差分)。
