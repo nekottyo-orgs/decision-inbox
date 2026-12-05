@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local decision inbox, using only the Python standard library."""
 import argparse
+import atexit
+from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import errno
@@ -444,6 +446,9 @@ class Store:
     def __init__(self, path, readonly=False):
         self.path = str(path)
         self.readonly = readonly
+        # demo seed は合成タスクを大量に作るため、その間だけ tasks.created の送出を止める。
+        # 通常の add_task 経路では False のままで、挙動は変えない。
+        self.suppress_task_created_otel = False
         if readonly:
             return
         parent = Path(path).parent
@@ -779,7 +784,8 @@ class Store:
             connection.execute(f'INSERT INTO tasks({names}) VALUES({",".join("?" * (len(TASK_FIELDS) + 4))})',
                                (item['id'], *(item[key] for key in TASK_FIELDS), 'todo', now, now))
             created = dict(connection.execute('SELECT * FROM tasks WHERE id=?', (item['id'],)).fetchone())
-        _emit_task_created(created['kind'], source='add_task')
+        if not self.suppress_task_created_otel:
+            _emit_task_created(created['kind'], source='add_task')
         return created
 
     @staticmethod
@@ -1404,6 +1410,16 @@ class Store:
         return self.get(identifier)
 
 def seed_demo(store):
+    # seed が作る合成タスクは実利用の判断ではないため、tasks.created の OTel 送出を抑止する。
+    # 起動時に export deadline 分待たされるのを避ける (通常の add_task では送出する)。
+    store.suppress_task_created_otel = True
+    try:
+        _seed_demo(store)
+    finally:
+        store.suppress_task_created_otel = False
+
+
+def _seed_demo(store):
     names = [
         ('レビュー指摘にどう対応するか', '開発チーム', 'urgent', '共通化を今回の修正に含めるか決めてください。', 'レビューで 3 か所の重複が指摘されました。明日のリリースへの影響を抑えたい状況です。'),
         ('段階的な公開の範囲を決める', 'プロダクトチーム', 'normal', '最初に公開する利用者の範囲を決めてください。', '基本動作の確認は完了しています。大量データの操作感は未確認です。'),
@@ -2060,20 +2076,155 @@ OTEL_DURATION_BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0
 OTEL_SCOPE_NAME = 'cue'
 
 
+# OTel の warning は本体処理 (check tick など) を stderr の backpressure で止めないよう、
+# 上限付きキュー + daemon thread で非同期に書く。キューがあふれたら警告は落とす (fail-open)。
+_OTEL_WARN_MAX_QUEUE = 64
+_OTEL_WARN_QUEUE = deque()
+_OTEL_WARN_COND = threading.Condition()
+_OTEL_WARN_THREAD = None
+_OTEL_WARN_PENDING = 0
+
+
+def _otel_warn_fd(stream):
+    fileno = getattr(stream, 'fileno', None)
+    if not callable(fileno):
+        return None
+    try:
+        fd = fileno()
+    except (OSError, ValueError):
+        return None
+    if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
+        return fd
+    return None
+
+
+def _write_otel_warn(stream, message):
+    fd = _otel_warn_fd(stream)
+    if fd is not None:
+        if getattr(stream, 'closed', False):
+            return
+        encoding = getattr(stream, 'encoding', None) or 'utf-8'
+        errors = getattr(stream, 'errors', None) or 'backslashreplace'
+        data = f'warning: {message}\n'.encode(encoding, errors)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                break
+            view = view[written:]
+        return
+    print(f'warning: {message}', file=stream)
+
+
+def _otel_warn_worker():
+    global _OTEL_WARN_PENDING
+    while True:
+        with _OTEL_WARN_COND:
+            while not _OTEL_WARN_QUEUE:
+                _OTEL_WARN_COND.wait()
+            stream, message = _OTEL_WARN_QUEUE.popleft()
+        try:
+            with suppress(Exception):
+                _write_otel_warn(stream, message)
+        finally:
+            with _OTEL_WARN_COND:
+                _OTEL_WARN_PENDING -= 1
+                _OTEL_WARN_COND.notify_all()
+
+
 def _otel_warn(message):
-    with suppress(OSError, ValueError):
-        print(f'warning: {message}', file=sys.stderr)
+    """OTel 警告をキューに積む。呼び出し側は stderr の書き込み完了を待たない。"""
+    global _OTEL_WARN_THREAD, _OTEL_WARN_PENDING
+    stream = sys.stderr
+    if stream is None:
+        return
+    with _OTEL_WARN_COND:
+        # キュー満杯判定より先にワーカー生存を確認・起動し、死亡時に満杯で復旧不能になるのを防ぐ。
+        # キュー積込・保留加算より前に起動するため、BaseException でも状態が汚れない。
+        thread = _OTEL_WARN_THREAD
+        if thread is None or not thread.is_alive():
+            try:
+                thread = threading.Thread(target=_otel_warn_worker, name='otel-warn', daemon=True)
+                thread.start()
+            except Exception:
+                # 警告経路の失敗で本体を止めない。
+                return
+            _OTEL_WARN_THREAD = thread
+        if len(_OTEL_WARN_QUEUE) >= _OTEL_WARN_MAX_QUEUE:
+            return
+        _OTEL_WARN_QUEUE.append((stream, message))
+        _OTEL_WARN_PENDING += 1
+        _OTEL_WARN_COND.notify()
 
 
-def _format_otel_export_error(error):
+def _otel_warn_drain(timeout=2.0):
+    """テストと終了処理用。未完了の警告が書き終わるまで待つ (timeout で打ち切る)。"""
+    global _OTEL_WARN_PENDING
+    end = time.monotonic() + timeout
+    with _OTEL_WARN_COND:
+        while _OTEL_WARN_PENDING:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            _OTEL_WARN_COND.wait(remaining)
+
+
+atexit.register(_otel_warn_drain)
+
+
+def _otel_endpoint_scrub_candidates(endpoint):
+    if not endpoint:
+        return ()
+    raw_urls = {endpoint}
+    parsed = urlsplit(endpoint)
+    if parsed.scheme or parsed.netloc:
+        raw_urls.add(parsed.geturl())
+        raw_urls.add(parsed._replace(netloc=parsed.netloc.lower()).geturl())
+    metrics_suffix = '/v1/metrics'
+    for value in list(raw_urls):
+        if value.endswith(metrics_suffix) and len(value) > len(metrics_suffix):
+            raw_urls.add(value[:-len(metrics_suffix)])
+    path = parsed.path
+    for path_candidate in (
+        path,
+        path[:-len(metrics_suffix)] if path.endswith(metrics_suffix) else None,
+    ):
+        if path_candidate and path_candidate not in ('', '/', metrics_suffix):
+            raw_urls.add(path_candidate)
+
+    candidates = set()
+    for value in raw_urls:
+        if not value:
+            continue
+        candidates.add(value)
+        candidates.add(repr(value)[1:-1])
+        # 外側の repr がシングルクォートを選択した場合のエスケープ形 (' -> \') も含める
+        candidates.add(repr(value + '"')[1:-1][:-1])
+    return tuple(sorted((c for c in candidates if c), key=len, reverse=True))
+
+
+def _scrub_otel_endpoint(text, endpoint):
+    if not text or not endpoint:
+        return text
+    # endpoint の path にトークンを埋める運用がありうる。例外の repr や partialSuccess の
+    # errorMessage に URL / path が混ざっても warning に残さないよう伏せる。
+    for value in _otel_endpoint_scrub_candidates(endpoint):
+        text = text.replace(value, '<endpoint>')
+    return text
+
+
+def _format_otel_export_error(error, endpoint=None):
     if isinstance(error, urllib.error.HTTPError):
-        return f'failed to export OTel metrics: HTTP {error.code}: {error.reason!r}'
-    return f'failed to export OTel metrics: {error!r}'
+        message = f'HTTP {error.code}: {error.reason!r}'
+    else:
+        message = repr(error)
+    message = _scrub_otel_endpoint(message, endpoint)
+    return f'failed to export OTel metrics: {message}'
 
 
 def _otel_config_from_env():
     """OTEL_EXPORTER_OTLP_* 環境変数から OTLP/HTTP JSON 設定を読む。未設定・不正時は無効化する。"""
-    endpoint = (os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT') or '').strip()
+    endpoint = os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT') or ''
     if not endpoint:
         return None
     protocol = os.environ.get('OTEL_EXPORTER_OTLP_PROTOCOL')
@@ -2083,13 +2234,22 @@ def _otel_config_from_env():
         )
         return None
     try:
+        if any(ord(c) <= 0x20 or ord(c) >= 0x7f for c in endpoint):
+            raise ValueError('control, whitespace, or non-ASCII characters are not allowed')
         parsed = urlsplit(endpoint)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             raise ValueError('invalid scheme or host')
         if parsed.username is not None or parsed.password is not None:
             raise ValueError('userinfo is not allowed')
-        if parsed.query or parsed.fragment or '?' in endpoint or '#' in endpoint:
+        # urlsplit は '?' / '#' を query / fragment に切り出すが、末尾の裸の '?' / '#' は
+        # 空の query / fragment になり parsed.query / parsed.fragment では検出できない。
+        # 生文字列に区切りが含まれる時点で endpoint として不正なので、生文字列で弾く。
+        # この検査は parsed.query / parsed.fragment の検査を包含する (どちらかが非空なら
+        # 元の文字列に区切りがある) ため、二重の条件は置かない。
+        if '?' in endpoint or '#' in endpoint:
             raise ValueError('query and fragment are not allowed')
+        # 不正なポート (非数値・範囲外) は parsed.port へのアクセスで ValueError になる。
+        # 値自体は使わず、この式で検証だけ行う。
         parsed.port
     except ValueError:
         # endpoint の値は warning に出さない。scheme 欠落のような malformed な値では
@@ -2125,7 +2285,7 @@ class _OTelNoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_300 = http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _parse_otlp_partial_success_warning(raw_body):
+def _parse_otlp_partial_success_warning(raw_body, endpoint=None):
     if not raw_body:
         return None
     try:
@@ -2148,8 +2308,10 @@ def _parse_otlp_partial_success_warning(raw_body):
         return None
     err_msg = partial.get('errorMessage')
     if err_msg is not None and err_msg != '':
-        return f'OTel partial success: rejectedDataPoints={rejected}, errorMessage={err_msg!r}'
-    return f'OTel partial success: rejectedDataPoints={rejected}'
+        warning = f'OTel partial success: rejectedDataPoints={rejected}, errorMessage={err_msg!r}'
+    else:
+        warning = f'OTel partial success: rejectedDataPoints={rejected}'
+    return _scrub_otel_endpoint(warning, endpoint)
 
 
 def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
@@ -2167,7 +2329,7 @@ def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
             if response.status == 200:
                 # 200 の場合のみ partialSuccess 検出のため上限付きで読み取る
                 raw_body = response.read(OTEL_RESPONSE_MAX_BYTES)
-                return _parse_otlp_partial_success_warning(raw_body)
+                return _parse_otlp_partial_success_warning(raw_body, endpoint=metrics_url)
             return None
     except urllib.error.HTTPError as error:
         with suppress(Exception):
@@ -2178,22 +2340,53 @@ def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
 _OTEL_EXPORT_LOCK = threading.Lock()
 _OTEL_EXPORT_IN_FLIGHT = False
 _OTEL_EXPORT_SKIPPED = 0
+_OTEL_EXPORT_STARTED_AT = None
+_OTEL_EXPORT_DEADLINE = OTEL_EXPORT_DEADLINE_SEC
+_OTEL_EXPORT_GENERATION = 0
+_OTEL_EXPORT_LIVE_THREADS = 0
+# export 用スレッドが DNS 解決などで永久に戻らない場合に備え、開始から先行 export 自身の
+# deadline のこの倍数を超えたら stale とみなしてフラグを強制解放する。通常の deadline 超過
+# (thread.join が戻るケース) では stale 扱いにしない十分大きな値にする。
+OTEL_EXPORT_STALE_DEADLINE_FACTOR = 10
+# stale 解放を繰り返しても滞留 export スレッドが無制限に増えないよう、同時生存数に上限を置く。
+OTEL_EXPORT_MAX_LIVE_THREADS = 4
 
 
 def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC, deadline=OTEL_EXPORT_DEADLINE_SEC):
-    global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_SKIPPED
+    global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_SKIPPED, _OTEL_EXPORT_STARTED_AT
+    global _OTEL_EXPORT_DEADLINE, _OTEL_EXPORT_GENERATION, _OTEL_EXPORT_LIVE_THREADS
+    stale_released = False
     with _OTEL_EXPORT_LOCK:
+        skipped = 0
         if _OTEL_EXPORT_IN_FLIGHT:
-            # 前の export がまだ終わっていない間は新しい export を開始せず skip として数える。
-            # deadline 超過後も daemon thread が残りうるため、live な export thread は最大 1 に制限される
-            _OTEL_EXPORT_SKIPPED += 1
-            skipped = _OTEL_EXPORT_SKIPPED
-        else:
+            # stale 判定は先行 export 自身の deadline のみから決める (非正値で即 stale 化しない)。
+            stale_deadline = _OTEL_EXPORT_DEADLINE if _OTEL_EXPORT_DEADLINE > 0 else OTEL_EXPORT_DEADLINE_SEC
+            stale_after = stale_deadline * OTEL_EXPORT_STALE_DEADLINE_FACTOR
+            started_at = _OTEL_EXPORT_STARTED_AT
+            if (
+                _OTEL_EXPORT_LIVE_THREADS < OTEL_EXPORT_MAX_LIVE_THREADS
+                and started_at is not None
+                and time.monotonic() - started_at > stale_after
+            ):
+                # in-flight のまま戻らない旧スレッドを諦め、新しい export を開始できるようにする。
+                _OTEL_EXPORT_IN_FLIGHT = False
+                stale_released = True
+            else:
+                # 前の export がまだ終わっていない間、または stale 滞留スレッドが上限に達している間は
+                # 新しい export を開始せず skip として数える。
+                # stale 解放を含めても同時生存する export thread は最大 OTEL_EXPORT_MAX_LIVE_THREADS に制限される。
+                _OTEL_EXPORT_SKIPPED += 1
+                skipped = _OTEL_EXPORT_SKIPPED
+        if not _OTEL_EXPORT_IN_FLIGHT:
             _OTEL_EXPORT_IN_FLIGHT = True
             # skip カウンタは export のエピソードごとに数え直す (新しい export が
             # 開始できたら、次に固まったときの「初回 skip」で改めて warning を出すため)
             _OTEL_EXPORT_SKIPPED = 0
-            skipped = 0
+            _OTEL_EXPORT_GENERATION += 1
+            generation = _OTEL_EXPORT_GENERATION
+            _OTEL_EXPORT_STARTED_AT = time.monotonic()
+            _OTEL_EXPORT_DEADLINE = deadline
+            _OTEL_EXPORT_LIVE_THREADS += 1
     if skipped:
         # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す
         if skipped == 1 or skipped % 100 == 0:
@@ -2203,21 +2396,29 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
     result = {}
 
     def _run():
-        global _OTEL_EXPORT_IN_FLIGHT
+        global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_LIVE_THREADS
         try:
             result['partial_warning'] = _post_otlp_json(metrics_url, body_bytes, timeout=timeout)
         except Exception as exc:
             result['error'] = exc
         finally:
             with _OTEL_EXPORT_LOCK:
-                _OTEL_EXPORT_IN_FLIGHT = False
+                _OTEL_EXPORT_LIVE_THREADS = max(0, _OTEL_EXPORT_LIVE_THREADS - 1)
+                # 旧世代のスレッドが遅れて終了しても、stale 解放後に始まった新しい
+                # export のフラグを消さない。
+                if _OTEL_EXPORT_GENERATION == generation:
+                    _OTEL_EXPORT_IN_FLIGHT = False
 
     try:
+        if stale_released:
+            _otel_warn('OTel export in-flight flag was stale; releasing it and starting a new export')
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
-    except Exception:
+    except BaseException:
         with _OTEL_EXPORT_LOCK:
-            _OTEL_EXPORT_IN_FLIGHT = False
+            _OTEL_EXPORT_LIVE_THREADS = max(0, _OTEL_EXPORT_LIVE_THREADS - 1)
+            if _OTEL_EXPORT_GENERATION == generation:
+                _OTEL_EXPORT_IN_FLIGHT = False
         raise
     thread.join(timeout=deadline)
     if thread.is_alive():
@@ -2371,9 +2572,9 @@ class _OTelMetricsBatch:
                 deadline=self.deadline,
             )
             if partial_warning:
-                _otel_warn(partial_warning)
+                _otel_warn(_scrub_otel_endpoint(partial_warning, self.url))
         except Exception as error:
-            _otel_warn(_format_otel_export_error(error))
+            _otel_warn(_format_otel_export_error(error, endpoint=self.url))
 
 
 def _otel_metrics_from_env():

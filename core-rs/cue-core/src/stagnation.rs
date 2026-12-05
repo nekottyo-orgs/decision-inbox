@@ -14,10 +14,27 @@
 //! - When `last_done_at` is `None`, empty, or unparseable, `detect_task_stagnation`
 //!   maps it to `since_done = None` (no done notice) so notifications are never
 //!   silently dropped on corrupted `done` timestamps, matching `app.py`.
-//! - When an open notice exists and `age > threshold`, `Updated` returns the new
-//!   `request` and `request_changed` (never `remaining`). The glue layer must only
-//!   update `tasks.request` and `tasks.updated_at` (via `timestamp_after`) when
-//!   `request_changed` is `true`, and must never overwrite `tasks.remaining`.
+//! - When an open notice exists and `age > threshold`, `Updated` returns
+//!   `task_id`, `oldest_task_id`, `request`, and `request_changed` (never
+//!   `remaining`). The glue layer must only update `tasks.request` and
+//!   `tasks.updated_at` (via `timestamp_after`) when `request_changed` is
+//!   `true`, and must never overwrite `tasks.remaining`.
+//!
+//! Out-of-model specifications (enforced here and in `app.py`, beyond `proofs/TaskStagnation.lean`):
+//! - ISO-8601 parsing of `created_at` / `last_done_at` (`parse_iso_ts`), UTC
+//!   `0001..9999` range bounds on `now_ts`, and IEEE-754 `f64` boundary/rounding
+//!   semantics (`age <= 0.0`, `elapsed < 0.0`, `TWO_POW_63` handling).
+//! - SQLite candidate selection order (`created_at ASC, task_id ASC` over
+//!   `kind != 'stagnation' && lane == 'todo'`) and short-circuiting on
+//!   `invalid_created_at` of the oldest row rather than falling back to later rows.
+//! - Fallback of absent, empty, or unparseable `last_done_at` to `since_done = None`.
+//! - Notice payload construction (`build_stagnation_request` 5-line format with
+//!   NUL stripping and 1000-codepoint limit, `build_stagnation_remaining`
+//!   preserving NUL with 2000-codepoint limit, `request_changed`, and
+//!   `StagnationTaskSpec` metadata fields).
+//! - Snapshot consistency and fail-closed input validation (`validate_snapshot`:
+//!   `threshold_seconds >= 1`, finite/bounded `now_ts`, duplicate `task_id`, and
+//!   `open_notice` vs `candidates` invariants).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -467,16 +484,24 @@ pub fn detect_task_stagnation(
     };
 
     let age = input.now_ts - created_ts;
+    // Defensive guard (practically unreachable): `now_ts` is bounded to
+    // `[MIN_UTC_TIMESTAMP_SECONDS, MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE)` and
+    // `parse_iso_ts` only returns finite timestamps in UTC years `0001..9999`,
+    // so `|age| <= ~3.2e11 << f64::MAX` and cannot overflow to `±inf` or `NaN`.
     if !age.is_finite() {
         return Err(StagnationError::NonFiniteNumber { field: "age" });
     }
 
-    // Only parse `last_done_at` if we may need the renotify interval check;
-    // an unparseable `last_done_at` maps to `since_done = None` (do not suppress).
+    // Parse `last_done_at` unconditionally before `decide` rather than lazily
+    // inside the `Create`/`Suppress` branch. Because `decide` only inspects
+    // `since_done` when `!has_open_notice && is_exceeded` and an absent, empty,
+    // or unparseable `last_done_at` maps to `since_done = None` without failing,
+    // this produces the same result as `app.py`'s conditional check.
     let since_done = match input.last_done_at {
         Some(done_at) if !done_at.is_empty() => match parse_iso_ts(done_at) {
             Ok(done_ts) => {
                 let elapsed = input.now_ts - done_ts;
+                // Same UTC `0001..9999` bound as `age` above makes non-finite `elapsed` unreachable.
                 if elapsed.is_finite() {
                     Some(elapsed)
                 } else {
@@ -916,6 +941,10 @@ mod tests {
                 assert_eq!(task.skill, "");
                 assert_eq!(task.needs_wake, 1);
                 assert!(task.request.contains("oldest_task_id=old-event"));
+                let expected_created = iso_utc_from_epoch(created_ts);
+                assert!(task
+                    .request
+                    .contains(&format!("oldest_created_at={expected_created}\n")));
                 assert!(task.request.contains("threshold_seconds=7200"));
                 assert!(task.request.contains("age_seconds=7201"));
                 assert!(task.request.contains("todo_check_tasks=1"));
@@ -946,6 +975,8 @@ mod tests {
             } => {
                 assert_eq!(task_id, "notice-1");
                 assert_eq!(oldest_task_id, "old-event");
+                let expected_created = iso_utc_from_epoch(created_ts);
+                assert!(request.contains(&format!("oldest_created_at={expected_created}\n")));
                 assert!(request.contains("age_seconds=7202"));
                 assert!(request_changed);
             }
@@ -1487,7 +1518,9 @@ mod tests {
             StagnationDecision::Created { task, .. } => {
                 assert!(!task.request.contains('\0'));
                 assert_eq!(task.request.chars().count(), TASK_LIMIT_REQUEST);
-                assert!(task.remaining.chars().count() <= TASK_LIMIT_REMAINING);
+                // `remaining` preserves NUL bytes (unlike `request`), matching `app.py`.
+                assert!(task.remaining.contains('\0'));
+                assert_eq!(task.remaining.chars().count(), 1227);
             }
             other => panic!("expected Created, got {other:?}"),
         }
@@ -1512,6 +1545,19 @@ mod tests {
         assert_eq!(rem_2001.chars().count(), 2000);
         assert!(rem_2000.ends_with("todo=1"));
         assert!(rem_2001.ends_with("todo="));
+
+        // Multibyte 2000-codepoint boundary on `remaining` (1999 / 2000 / 2001 code points;
+        // byte length > 2000 while truncation counts Unicode code points, matching Python).
+        let mb_1999 = build_stagnation_remaining(&"あ".repeat(1999 - rem_base), "2", 1);
+        let mb_2000 = build_stagnation_remaining(&"あ".repeat(2000 - rem_base), "2", 1);
+        let mb_2001 = build_stagnation_remaining(&"あ".repeat(2001 - rem_base), "2", 1);
+        assert_eq!(mb_1999.chars().count(), 1999);
+        assert_eq!(mb_2000.chars().count(), 2000);
+        assert_eq!(mb_2001.chars().count(), 2000);
+        assert!(mb_2000.len() > 2000);
+        assert!(mb_1999.ends_with("todo=1"));
+        assert!(mb_2000.ends_with("todo=1"));
+        assert!(mb_2001.ends_with("todo="));
     }
 
     #[test]

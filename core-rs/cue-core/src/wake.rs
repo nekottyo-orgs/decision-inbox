@@ -245,6 +245,11 @@ pub struct WakeDeliveryPlan {
 pub struct WakePostIssuePlan {
     pub issue_status: WakeIssue,
     pub should_send: bool,
+    /// CLI flags determined from the `issue-periodic` step (`["--periodic", "check"]`
+    /// on `Issued`, `[]` otherwise). Intentionally populated from `issue_status` even
+    /// when `should_send` is `false` (e.g., `remaining_after_issue <= 0.0` after
+    /// `Issued`), matching `app.py::_deliver_wake_run_inbox` where `periodic` is
+    /// selected prior to the send-timeout check.
     pub send_periodic_args: Vec<&'static str>,
     pub send_message: Option<String>,
     pub error: Option<String>,
@@ -316,7 +321,10 @@ impl fmt::Display for WakeError {
                 write!(f, "missing delivery outcome for candidate {task_id:?}")
             }
             WakeError::UnexpectedDeliveryOutcomes { extra_count } => {
-                write!(f, "received {extra_count} more delivery outcomes than candidates")
+                write!(
+                    f,
+                    "received {extra_count} unexpected trailing delivery outcome(s) beyond inspected candidates"
+                )
             }
             WakeError::MismatchedTaskId { expected, actual } => {
                 write!(
@@ -346,6 +354,12 @@ fn validate_task_id(task_id: &str) -> Result<(), WakeError> {
     Ok(())
 }
 
+/// Validate snapshot rows for `task_id` (non-empty, no NUL, unique) and
+/// ISO-8601 timestamps (`created_at`, `last_wake_attempt_at`, `notified_at`).
+///
+/// Intentionally does not validate `check_name`, `kind`, or `skill` here
+/// (metadata validation runs at delivery time in `build_wake_body` /
+/// `plan_wake_delivery`), matching `app.py::run_wake_pass`.
 fn validate_wake_rows(rows: &[WakeCheckTaskRow]) -> Result<(), WakeError> {
     let mut seen = HashSet::with_capacity(rows.len());
     for row in rows {
@@ -400,6 +414,11 @@ pub fn select_wake_recoveries(rows: &[WakeCheckTaskRow]) -> Result<WakeRecoveryP
 /// `COALESCE(last_wake_attempt_at, created_at) ASC`,
 /// `CASE WHEN kind = 'fault' THEN 0 ELSE 1 END ASC`,
 /// `task_id ASC`.
+///
+/// Validation scope: only `row.task_id` and timestamps (via `validate_wake_rows`)
+/// are checked. `skip_task_ids` is a glue-supplied ID filter matched by
+/// `task_id` alone (unknown, duplicate, or empty entries are accepted), and
+/// `kind` / `skill` / `check_name` are not validated during selection.
 pub fn select_wake_candidates(
     rows: &[WakeCheckTaskRow],
     skip_task_ids: &[String],
@@ -633,8 +652,8 @@ pub fn evaluate_wake_pass(
 /// single-line and free of line/escape/bidi injection. `check_name` must be
 /// non-blank (`is_non_blank_no_nul`), `kind` must be one of
 /// `{"event", "fault", "stagnation"}`, `task_id` must be non-empty, and
-/// `skill` may be empty (used by `stagnation` tasks) as long as it contains no
-/// NUL or control characters.
+/// `skill` may be empty regardless of `kind` (e.g., for `stagnation` tasks) as
+/// long as it contains no NUL or control characters.
 pub fn build_wake_body(
     check_name: &str,
     kind: &str,
@@ -681,6 +700,11 @@ fn format_py_opt_i64(val: Option<i64>) -> String {
 /// Evaluate `run-inbox issue-periodic` output and decide whether to send with
 /// `--periodic check` (`[check] `), fall back to no `--periodic` (`[info] `),
 /// or fail.
+///
+/// Note: `post_issue.send_periodic_args` reflects the `issue-periodic` outcome
+/// (`["--periodic", "check"]` for `Issued`, `[]` otherwise) even when
+/// `should_send` is `false` due to `remaining_after_issue <= 0.0`, preserving
+/// exact parity with `app.py::_deliver_wake_run_inbox`.
 pub fn plan_wake_delivery(
     check_name: &str,
     kind: &str,
@@ -774,6 +798,10 @@ pub fn sanitize_wake_failure_reason(reason: &str, limit: usize) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    // Equivalent to Python `text[:max(0, limit - 3)] + '...'` when
+    // `len(text) > limit`: for `limit < 3`, both `limit.saturating_sub(3)` and
+    // Python's `max(0, limit - 3)` evaluate to `0`, yielding `"..."`, while
+    // strings with `chars().count() <= limit` are returned unchanged.
     if collapsed.chars().count() > limit {
         let keep = limit.saturating_sub(3);
         let mut out: String = collapsed.chars().take(keep).collect();
@@ -1727,5 +1755,112 @@ mod tests {
                 Err(WakeError::InvalidSkill { .. })
             ));
         }
+
+        // Empty skill is accepted regardless of kind (event / fault / stagnation)
+        for kind in ["event", "fault", "stagnation"] {
+            assert_eq!(
+                build_wake_body("c1", kind, "t1", "").unwrap(),
+                format!("check=c1 kind={kind} task_id=t1 skill=")
+            );
+        }
+    }
+
+    #[test]
+    fn c11_skip_task_ids_and_row_metadata_acceptance_scope() {
+        // `skip_task_ids` is matched by `task_id` only: unknown, duplicate, or empty
+        // entries are accepted without error, and `kind`/`skill`/`check_name` on
+        // rows are not validated by recovery or candidate selection.
+        let mut custom_row = row(
+            "t_keep",
+            "custom-kind",
+            true,
+            "2023-11-14T22:00:00Z",
+            None,
+            Some(("todo", "", "")),
+        );
+        custom_row.check_name = " ".to_string();
+        custom_row.skill = String::new();
+
+        let mut skipped_row = row(
+            "t_skip",
+            "event",
+            true,
+            "2023-11-14T21:59:00Z",
+            None,
+            Some(("todo", "", "")),
+        );
+        skipped_row.skill = "bad\nskill".to_string();
+
+        let skipped_recovery_row = row(
+            "t_skip_recover",
+            "event",
+            true,
+            "2023-11-14T21:58:00Z",
+            None,
+            Some(("done", "", "")),
+        );
+
+        let skip_ids = vec![
+            "".to_string(),
+            "nonexistent-id".to_string(),
+            "t_skip".to_string(),
+            "t_skip".to_string(),
+            "t_skip_recover".to_string(),
+        ];
+
+        let plan = prepare_wake_pass(
+            &[custom_row, skipped_row, skipped_recovery_row],
+            &skip_ids,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.recovery.items.len(), 1);
+        assert_eq!(plan.recovery.items[0].task_id, "t_skip_recover");
+        let WakeCandidateSelection::Enabled { candidates } = plan.selection else {
+            panic!("expected enabled selection");
+        };
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].task_id, "t_keep");
+        assert_eq!(candidates[0].kind, "custom-kind");
+        assert_eq!(candidates[0].skill, "");
+    }
+
+    #[test]
+    fn c11_unexpected_trailing_outcomes_error_message_matches_early_stop() {
+        let cand = WakeCandidate {
+            task_id: "c1".to_string(),
+            check_name: "w".to_string(),
+            kind: "event".to_string(),
+            dedup_key: String::new(),
+            skill: "s".to_string(),
+            created_at: "2023-11-14T22:00:00.000000+00:00".to_string(),
+            last_wake_attempt_at: None,
+        };
+        let mut c2 = cand.clone();
+        c2.task_id = "c2".to_string();
+        let err = evaluate_wake_pass(
+            &[cand, c2],
+            &[
+                WakeDeliveryOutcome {
+                    task_id: "c1".to_string(),
+                    delivered: false,
+                    attempt_at: None,
+                    remaining_budget_sec: 4.0,
+                },
+                WakeDeliveryOutcome {
+                    task_id: "c2".to_string(),
+                    delivered: false,
+                    attempt_at: None,
+                    remaining_budget_sec: 3.0,
+                },
+            ],
+            5.0,
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "received 1 unexpected trailing delivery outcome(s) beyond inspected candidates"
+        );
     }
 }

@@ -97,7 +97,12 @@ pub struct FinalizeTickInput {
     pub end_wake_skipped: bool,
 }
 
-/// Values written to `check_ticks` on finalize.
+/// Values written to the active `check_ticks` row (`WHERE id = tick_id`) on finalize.
+///
+/// Each `run_check_tick` invocation inserts an in-progress row (`status = 'running'`)
+/// at tick start and updates that same row via `_finalize_tick` at tick end.
+/// Lock-skipped ticks (`status = 'skipped'`) are recorded separately by glue
+/// without passing through `plan_finalize_tick`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickFinalizeUpdate {
     pub tick_id: i64,
@@ -131,8 +136,10 @@ pub struct TickOtelPoint {
 /// Complete output of `plan_finalize_tick`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalizeTickDecision {
-    /// Values to write to `check_ticks`, or `None` when `db_error` is `Some`
-    /// (DB update failed and must not be applied).
+    /// Finalization update to apply (`WHERE id = tick_id`) to the active
+    /// `check_ticks` row started (`status = 'running'`) at the beginning of this
+    /// `run_check_tick` invocation, or `None` when `db_error` is `Some` (DB
+    /// update failed and must not be applied).
     pub tick_update: Option<TickFinalizeUpdate>,
     pub result_body: FinalizeResultBody,
     pub exit_code: i64,
@@ -526,7 +533,6 @@ pub fn select_prune_targets(
     let cutoff_ts = parse_iso_ts(cutoff_at)?;
 
     let mut seen_run_ids = HashSet::with_capacity(runs.len());
-    let mut parsed_runs: Vec<(i64, i64, bool)> = Vec::with_capacity(runs.len());
     let mut expired_run_ids = Vec::new();
     for run in runs {
         if !seen_run_ids.insert(run.id) {
@@ -536,20 +542,18 @@ pub fn select_prune_targets(
             });
         }
         let started_ts = parse_iso_ts(&run.started_at)?;
-        let is_expired = started_ts < cutoff_ts;
-        if is_expired {
+        if started_ts < cutoff_ts {
             expired_run_ids.push(run.id);
         }
-        parsed_runs.push((run.id, run.tick_id, is_expired));
     }
     expired_run_ids.sort_unstable();
     expired_run_ids.truncate(batch_size);
 
     let selected_run_ids: HashSet<i64> = expired_run_ids.iter().copied().collect();
-    let remaining_run_tick_ids: HashSet<i64> = parsed_runs
+    let remaining_run_tick_ids: HashSet<i64> = runs
         .iter()
-        .filter(|(id, _, _)| !selected_run_ids.contains(id))
-        .map(|(_, tick_id, _)| *tick_id)
+        .filter(|run| !selected_run_ids.contains(&run.id))
+        .map(|run| run.tick_id)
         .collect();
 
     let mut seen_tick_ids = HashSet::with_capacity(ticks.len());
@@ -789,6 +793,8 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
     }
 
     let cutoff_ts = round_ts_micros_ties_even(input.now_ts - STATUS_RECENT_WINDOW_SECONDS);
+    // Assumes a 64-bit target (`usize::BITS >= 64`) so `input.limit.max(1)`
+    // (`1..=i64::MAX`) converts losslessly to `usize` without wrapping.
     let effective_limit = input.limit.max(1) as usize;
 
     let mut out = CheckStatusData {
