@@ -107,7 +107,7 @@
 **入力**
 
 - `checks.toml` の実ファイル (`app.py:2490-2494`)。
-- checkout の状態。`git rev-parse --show-toplevel`、現在ブランチ、`git status --porcelain=v2 -z --untracked-files=no --no-renames` を合計 5 秒以内で読む。台帳の変更は設定やコマンドの実体と照合する。
+- checkout の状態。`git rev-parse --show-toplevel`、現在ブランチ、`git status --porcelain=v2 -z --untracked-files=no --no-renames --no-show-stash` を合計 5 秒以内で読む。台帳の変更は設定やコマンドの実体と照合する。
 - `checks` テーブルの既存行 (`app.py:2714`)。
 - `[task_stagnation]` の `enabled` / `threshold_seconds` (`app.py:2092-2114`)。
 

@@ -161,6 +161,8 @@ reconciler が lane・pane・machine を同時に更新するときは、`--lane
 
 checkout 検査の tracked clean 判定では、ルートの `handovers/` と `kanban/` にある実行権限のない通常の Markdown ファイル (`*.md`) の追加・編集・削除を許容する。ステージ済みと未ステージの両方に適用し、移動は移動元と移動先を別々に検査する。削除扱いのパスに未追跡ファイルがあれば拒否する。設定ファイルまたはコマンドの実体と同じファイルの変更、symlink・実行ファイルの変更、未解決の競合、台帳以外の tracked 変更は `config_error` になる。
 
+チェックは台帳の Markdown をデータとしてのみ扱う。インタープリターに渡すスクリプトやチェックが読み込む設定は台帳の外に置く。
+
 チェック通知は `run-inbox issue-periodic --periodic check` で発行し、同じ run・タスク ID・本文で `run-inbox send --periodic check` を呼ぶ。両コマンドは 1 件の配送期限を共有し、送信に成功した時点で通知済みになる。旧 run-inbox が発行コマンドまたは `check` 種別の未対応を明示した場合は、従来の `[info]` で送信する。発行失敗・期限切れは未通知のまま次の wake に持ち越す。
 
 滞留検出は `checks.toml` の任意の `[task_stagnation]` で切り替える (`enabled` は既定 `false`、`threshold_seconds` は既定 7200)。`enabled = true` のとき、check が起票した `todo` タスク (通知を除く) を横断し、最古の `check_tasks.created_at` から tick 開始時刻までが `threshold_seconds` を厳密に超えたら、`[task-stagnation]` の通知タスクを 1 件だけ起票する。未完了の通知があれば新規起票せず `request` / `updated_at` を更新し (処理者が書く `remaining` は保持)、候補が減って閾値以下に戻ったら何もしない。通知を `done` にした後も滞留が続く場合、直近に `done` になった通知の `tasks.updated_at` (= `done` への遷移時刻) から `threshold_seconds` 未満の間は新しい通知を起票しない (候補の顔ぶれが変わっても同じ)。経過が `threshold_seconds` 以上になると改めて 1 件起票し、以後の `done` も同じ起点になる。再通知の間隔は専用の設定や列を持たず `threshold_seconds` をそのまま使う (滞留とみなす窓と同じ長さだけ待つ。列を足さないので旧 release と `PRAGMA user_version = 2` の制約に触れない)。`done` 通知の時刻が読めないときは起票する側に倒し、時刻が未来 (時計巻き戻り) なら間隔内として抑止する。通知の `request` は閾値・最古タスクの ID・起票時刻・age・候補件数の固定行だけで、check 名や種別は含めない。通知そのもの (`check_tasks.kind='stagnation'`) は候補にせず、manual のタスクも対象外。`tasks` / `check_tasks` へ行を足すだけで列や `PRAGMA user_version` は変えず、通知は終了時 wake の前に作るので同じ tick で `run-inbox` へ流れる。旧 release へ戻す前に `[task_stagnation]` を削除する (旧 release は未知の最上位キーとして config_error にする)。

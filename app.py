@@ -3029,7 +3029,8 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
         raise CheckConfigError(f'checkout のブランチが main ではありません: {branch or "(detached)"}')
 
     status = _run_git_checked(
-        ['status', '--porcelain=v2', '-z', '--untracked-files=no', '--no-renames'], checkout_root, git_deadline, mono_fn,
+        ['status', '--porcelain=v2', '-z', '--untracked-files=no', '--no-renames', '--no-show-stash'],
+        checkout_root, git_deadline, mono_fn,
     )
     dirty_error = 'checkout の tracked ファイルに未コミットの変更があります'
     records = status.split(b'\0')
