@@ -602,13 +602,17 @@ pub(crate) fn is_valid_env_key(k: &str) -> bool {
     !k.is_empty() && !k.contains('\0') && !k.contains('=')
 }
 
-/// Pure check that a path string is absolute, NUL-free, and free of `.` / `..` segments.
+/// Pure check that a path string is absolute, NUL-free, free of `.` / `..` segments,
+/// and (when `path != "/"`) free of `//` and trailing `/`.
 pub fn is_clean_absolute_path(path: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return false;
     }
     let p = Path::new(path);
     if !p.is_absolute() {
+        return false;
+    }
+    if path != "/" && (path.ends_with('/') || path.contains("//")) {
         return false;
     }
     if cfg!(windows) {
@@ -1353,5 +1357,35 @@ mod tests {
             formatted,
             r#"{"A": "quote\"slash\\end", "B": "x\ny\tz\u0001\u001fあ😀"}"#
         );
+    }
+
+    #[test]
+    fn c1_is_clean_absolute_path_rejects_double_and_trailing_slashes() {
+        assert!(is_clean_absolute_path("/"));
+        assert!(is_clean_absolute_path("/repo"));
+        assert!(is_clean_absolute_path("/repo/scripts/ok.sh"));
+
+        for bad in [
+            "",
+            "relative/path",
+            "//",
+            "//repo/scripts/ok.sh",
+            "/repo//scripts/ok.sh",
+            "/repo/",
+            "/repo/scripts/",
+            "/repo/./ok.sh",
+            "/repo/../ok.sh",
+            "/repo/a\0b",
+        ] {
+            assert!(
+                !is_clean_absolute_path(bad),
+                "expected is_clean_absolute_path({bad:?}) to be false"
+            );
+        }
+
+        // Root `/` remains valid as checkout_root when comparing containment.
+        assert!(is_strictly_inside_checkout("/", "/repo/ok.sh"));
+        assert!(!is_strictly_inside_checkout("/repo/", "/repo/ok.sh"));
+        assert!(!is_strictly_inside_checkout("/repo", "/repo//ok.sh"));
     }
 }

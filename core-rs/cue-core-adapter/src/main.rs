@@ -16,10 +16,10 @@ use cue_core::{
     CHECK_STDOUT_LIMIT,
 };
 use serde::{
-    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{self, IgnoredAny, MapAccess, Visitor},
     Deserialize,
 };
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 
 /// Maximum request size accepted on stdin (1 MiB).
 ///
@@ -84,10 +84,29 @@ fn set_field<T, E: de::Error>(
 
 /// Implement `Deserialize` accepting JSON objects (`visit_map`) only, rejecting
 /// positional JSON arrays (struct-from-sequence) and unknown-type primitives.
+/// Prefix the type with `deny_unknown_fields` to reject unknown keys as `invalid_request`.
 macro_rules! impl_map_deserialize {
+    (
+        deny_unknown_fields $ty:ident, $expecting:literal {
+            $( $field:ident : $fty:ty $( => $parse_ty:ty )? = $mode:ident $( ( $default:expr ) )? ),* $(,)?
+        }
+    ) => {
+        impl_map_deserialize!(@impl true, $ty, $expecting {
+            $( $field : $fty $( => $parse_ty )? = $mode $( ( $default ) )? ),*
+        });
+    };
     (
         $ty:ident, $expecting:literal {
             $( $field:ident : $fty:ty $( => $parse_ty:ty )? = $mode:ident $( ( $default:expr ) )? ),* $(,)?
+        }
+    ) => {
+        impl_map_deserialize!(@impl false, $ty, $expecting {
+            $( $field : $fty $( => $parse_ty )? = $mode $( ( $default ) )? ),*
+        });
+    };
+    (
+        @impl $deny_unknown:tt, $ty:ident, $expecting:literal {
+            $( $field:ident : $fty:ty $( => $parse_ty:ty )? = $mode:ident $( ( $default:expr ) )? ),*
         }
     ) => {
         impl<'de> Deserialize<'de> for $ty {
@@ -120,7 +139,7 @@ macro_rules! impl_map_deserialize {
                                     }
                                 )*
                                 _ => {
-                                    map.next_value::<IgnoredAny>()?;
+                                    impl_map_deserialize!(@unknown $deny_unknown, map, key, &[$(stringify!($field)),*]);
                                 }
                             }
                         }
@@ -135,6 +154,12 @@ macro_rules! impl_map_deserialize {
                 deserializer.deserialize_map(StructVisitor)
             }
         }
+    };
+    (@unknown true, $map:ident, $key:ident, $expected:expr) => {
+        return Err(de::Error::unknown_field($key.as_str(), $expected));
+    };
+    (@unknown false, $map:ident, $key:ident, $expected:expr) => {
+        $map.next_value::<IgnoredAny>()?;
     };
     (@slot $fty:ty => $parse_ty:ty, required) => { Option<$parse_ty> };
     (@slot $fty:ty, required) => { Option<$fty> };
@@ -206,109 +231,259 @@ impl<'de> Deserialize<'de> for TimedOut {
     }
 }
 
-struct StrictConfigValue(ConfigValue);
+const MAX_CONFIG_JSON_DEPTH: usize = 128;
 
-impl From<StrictConfigValue> for ConfigValue {
-    fn from(value: StrictConfigValue) -> Self {
-        value.0
+/// Classify a raw JSON number token strictly per RFC 8259 without `deserialize_any`.
+fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+
+    match bytes.get(i) {
+        Some(b'0') => {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                return Err("leading zero in JSON number".into());
+            }
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return Err("invalid JSON number".into()),
+    }
+
+    let mut is_float = false;
+    if bytes.get(i) == Some(&b'.') {
+        is_float = true;
+        i += 1;
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return Err("missing fractional digits in JSON number".into());
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        is_float = true;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return Err("missing exponent digits in JSON number".into());
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+
+    if i != bytes.len() {
+        return Err("trailing characters in JSON number".into());
+    }
+
+    if is_float {
+        let parsed: f64 = token
+            .parse()
+            .map_err(|_| "invalid float literal".to_string())?;
+        if !parsed.is_finite() {
+            return Err("number must be finite".into());
+        }
+        Ok(ConfigValue::Float(parsed))
+    } else if token == "-0" || token == "0" {
+        Ok(ConfigValue::Int(0))
+    } else if let Ok(v) = token.parse::<i64>() {
+        Ok(ConfigValue::Int(v))
+    } else if let Ok(v) = token.parse::<u64>() {
+        Ok(ConfigValue::Uint(v))
+    } else {
+        // Integers outside `i64::MIN..=u64::MAX` behave like Python `float(n)`:
+        // rejected as non-int for integer fields and finite-checked for float fields.
+        let parsed: f64 = token
+            .parse()
+            .map_err(|_| "invalid integer literal".to_string())?;
+        if !parsed.is_finite() {
+            return Err("number must be finite".into());
+        }
+        Ok(ConfigValue::Float(parsed))
     }
 }
 
-impl<'de> Deserialize<'de> for StrictConfigValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct ConfigValueVisitor;
+struct JsonConfigParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
 
-        impl<'de> Visitor<'de> for ConfigValueVisitor {
-            type Value = StrictConfigValue;
+impl<'a> JsonConfigParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("any JSON value")
+    fn skip_ws(&mut self) {
+        while matches!(
+            self.bytes.get(self.pos),
+            Some(b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<ConfigValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(ConfigValue::String),
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(ConfigValue::Bool(true))
             }
-
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(StrictConfigValue(ConfigValue::Bool(v)))
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(ConfigValue::Bool(false))
             }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(StrictConfigValue(ConfigValue::Int(v)))
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(ConfigValue::Null)
             }
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err("unexpected token in config JSON".into()),
+        }
+    }
 
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                match i64::try_from(v) {
-                    Ok(signed) => Ok(StrictConfigValue(ConfigValue::Int(signed))),
-                    Err(_) => Ok(StrictConfigValue(ConfigValue::Uint(v))),
-                }
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if !v.is_finite() {
-                    return Err(E::custom("number must be finite"));
-                }
-                Ok(StrictConfigValue(ConfigValue::Float(v)))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(StrictConfigValue(ConfigValue::String(v.to_string())))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(StrictConfigValue(ConfigValue::String(v)))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictConfigValue(ConfigValue::Null))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(elem) = seq.next_element::<StrictConfigValue>()? {
-                    items.push(elem.0);
-                }
-                Ok(StrictConfigValue(ConfigValue::Array(items)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut table = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, StrictConfigValue>()? {
-                    if key == "$serde_json::private::Number" {
-                        if !table.is_empty() || map.next_key::<String>()?.is_some() {
-                            return Err(de::Error::custom(
-                                "reserved key \"$serde_json::private::Number\" in object",
-                            ));
-                        }
-                        let ConfigValue::String(raw_num) = value.0 else {
-                            return Err(de::Error::custom(
-                                "invalid \"$serde_json::private::Number\" value",
-                            ));
-                        };
-                        let is_float_or_huge = raw_num.contains(['.', 'e', 'E'])
-                            || (raw_num.parse::<i64>().is_err() && raw_num.parse::<u64>().is_err());
-                        if !is_float_or_huge {
-                            return Err(de::Error::custom(
-                                "reserved key \"$serde_json::private::Number\" for integer",
-                            ));
-                        }
-                        let parsed: f64 = raw_num
-                            .parse()
-                            .map_err(|_| de::Error::custom("invalid number literal"))?;
-                        if !parsed.is_finite() {
-                            return Err(de::Error::custom("number must be finite"));
-                        }
-                        return Ok(StrictConfigValue(ConfigValue::Float(parsed)));
-                    }
-                    if table.insert(key.clone(), value.0).is_some() {
-                        return Err(de::Error::custom(format!("duplicate key {key:?}")));
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected string".into());
+        }
+        let start = self.pos;
+        let mut i = start + 1;
+        while i < self.bytes.len() {
+            match self.bytes[i] {
+                b'\\' => {
+                    i += 2;
+                    if i > self.bytes.len() {
+                        return Err("unterminated escape in JSON string".into());
                     }
                 }
-                Ok(StrictConfigValue(ConfigValue::Table(table)))
+                b'"' => {
+                    let slice = std::str::from_utf8(&self.bytes[start..=i])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    self.pos = i + 1;
+                    return serde_json::from_str::<String>(slice).map_err(|e| e.to_string());
+                }
+                _ => i += 1,
             }
         }
-
-        deserializer.deserialize_any(ConfigValueVisitor)
+        Err("unterminated JSON string".into())
     }
+
+    fn parse_number(&mut self) -> Result<ConfigValue, String> {
+        let start = self.pos;
+        while matches!(
+            self.peek(),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
+            self.pos += 1;
+        }
+        let token = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        parse_config_number(token)
+    }
+
+    fn parse_array(&mut self) -> Result<ConfigValue, String> {
+        if self.depth >= MAX_CONFIG_JSON_DEPTH {
+            return Err("recursion limit exceeded".into());
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(ConfigValue::Array(items));
+        }
+        let result = loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break Ok(ConfigValue::Array(items));
+                }
+                _ => break Err("expected ',' or ']' in JSON array".into()),
+            }
+        };
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_object(&mut self) -> Result<ConfigValue, String> {
+        if self.depth >= MAX_CONFIG_JSON_DEPTH {
+            return Err("recursion limit exceeded".into());
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut table = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(ConfigValue::Table(table));
+        }
+        let result = loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                break Err("expected ':' in JSON object".into());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if table.insert(key.clone(), val).is_some() {
+                break Err(format!("duplicate key {key:?}"));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break Ok(ConfigValue::Table(table));
+                }
+                _ => break Err("expected ',' or '}' in JSON object".into()),
+            }
+        };
+        self.depth -= 1;
+        result
+    }
+}
+
+/// Parse a validated raw JSON slice into `ConfigValue` without `arbitrary_precision`'s
+/// `deserialize_any` `$serde_json::private::Number` coercion.
+fn parse_raw_config_value(raw: &str) -> Result<ConfigValue, String> {
+    let mut parser = JsonConfigParser::new(raw);
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters in config JSON".into());
+    }
+    Ok(value)
 }
 
 struct StrictMap<V>(BTreeMap<String, V>);
@@ -607,7 +782,7 @@ struct ResolvedCommandTargetInput {
     is_file: bool,
 }
 
-impl_map_deserialize!(ResolvedCommandTargetInput, "a resolved command target object" {
+impl_map_deserialize!(deny_unknown_fields ResolvedCommandTargetInput, "a resolved command target object" {
     real_path: String = required,
     is_file: bool = required,
 });
@@ -618,19 +793,19 @@ struct CommandContextInput {
     resolved_commands: BTreeMap<String, ResolvedCommandTargetInput>,
 }
 
-impl_map_deserialize!(CommandContextInput, "a command_context object" {
+impl_map_deserialize!(deny_unknown_fields CommandContextInput, "a command_context object" {
     checkout_root: String = required,
     resolved_commands: BTreeMap<String, ResolvedCommandTargetInput> => StrictMap<ResolvedCommandTargetInput> = required,
 });
 
 #[derive(Debug)]
 struct ValidateConfigRequest {
-    config: ConfigValue,
+    config: Box<RawValue>,
     command_context: CommandContextInput,
 }
 
 impl_map_deserialize!(ValidateConfigRequest, "a validate_config request object" {
-    config: ConfigValue => StrictConfigValue = required,
+    config: Box<RawValue> = required,
     command_context: CommandContextInput = required,
 });
 
@@ -678,12 +853,12 @@ struct ValidatedCheckInput {
     toml_order: i64,
 }
 
-impl_map_deserialize!(ValidatedCheckInput, "a validated check object" {
+impl_map_deserialize!(deny_unknown_fields ValidatedCheckInput, "a validated check object" {
     name: String = required,
     interval: f64 => FiniteF64 = required,
     command: String = required,
     command_identity: String = required,
-    argv: Vec<String> = default(Vec::new()),
+    argv: Vec<String> = required,
     timeout: f64 => FiniteF64 = required,
     skill: String = required,
     env: BTreeMap<String, String> => StrictMap<String> = required,
@@ -892,6 +1067,8 @@ fn map_commit_error(error: CommitError) -> AdapterError {
 fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
     let request: ValidateConfigRequest =
         serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let config = parse_raw_config_value(request.config.get())
+        .map_err(|message| AdapterError::new("invalid_request", message))?;
     let ctx = CommandResolutionContext {
         checkout_root: request.command_context.checkout_root,
         resolved_commands: request
@@ -910,7 +1087,7 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
             .collect(),
     };
 
-    match validate_checks_config(&request.config, &ctx) {
+    match validate_checks_config(&config, &ctx) {
         Ok(validated) => Ok(json!({
             "ok": true,
             "op": "validate_config",
@@ -1662,9 +1839,13 @@ mod tests {
         assert_eq!(max_resp["checks"][0]["fault_threshold"], 9223372036854775807_i64);
         assert_eq!(max_resp["checks"][0]["timeout"], 10.5);
 
-        // $serde_json::private::Number inside config is rejected fail-closed as invalid_request.
+        // $serde_json::private::Number inside config is parsed as a normal JSON object (dict),
+        // so numeric fields reject it as a policy error (valid=false), matching Python.
         let priv_num = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":{"$serde_json::private::Number":"10"},"skill":"s1"}]},"command_context":{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}}"#;
-        assert_eq!(run_str(priv_num).unwrap_err().code, "invalid_request");
+        let priv_resp = run_str(priv_num).unwrap();
+        assert_eq!(priv_resp["ok"], true);
+        assert_eq!(priv_resp["valid"], false);
+        assert_eq!(priv_resp["error"]["code"], "invalid_timeout");
 
         // Duplicate keys in config object or resolved_commands are rejected as invalid_request.
         let dup_key = r#"{"op":"validate_config","config":{"checks":[],"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
@@ -1840,5 +2021,197 @@ mod tests {
             .code,
             "invalid_configured_check"
         );
+    }
+
+    #[test]
+    fn adapter_validate_config_f1_private_number_object_and_rfc8259_number_grammar() {
+        let ctx_json = r#"{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}"#;
+
+        // 1. Object form with `$serde_json::private::Number` (literal and \u0024-escaped)
+        //    is rejected as a dict policy error (`valid: false`), never coerced to Float.
+        for key in [r#"$serde_json::private::Number"#, r#"\u0024serde_json::private::Number"#] {
+            for val in ["10.5", "10", "+10.5", ".5", "10.", "1e2", "18446744073709551616"] {
+                let req = format!(
+                    r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":{{"{key}":"{val}"}},"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+                );
+                let resp = run_str(&req).unwrap();
+                assert_eq!(resp["valid"], false, "timeout object {{{key:?}: {val:?}}} must be rejected");
+                assert_eq!(resp["error"]["code"], "invalid_timeout");
+
+                let req_int = format!(
+                    r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":{{"{key}":"{val}"}},"command":"scripts/ok.sh","timeout":10,"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+                );
+                let resp_int = run_str(&req_int).unwrap();
+                assert_eq!(resp_int["valid"], false, "interval object {{{key:?}: {val:?}}} must be rejected");
+                assert_eq!(resp_int["error"]["code"], "invalid_interval");
+            }
+        }
+
+        // 2. Non-RFC-8259 number strings are rejected by strict number parser and JSON parser.
+        for bad_num in ["+10.5", ".5", "10.", "01", "-01", "-", "1e", "1e+"] {
+            assert!(
+                parse_config_number(bad_num).is_err(),
+                "expected parse_config_number({bad_num:?}) to fail"
+            );
+            let raw_req = format!(
+                r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":{bad_num},"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+            );
+            assert!(
+                handle_json(&raw_req).is_err(),
+                "expected invalid JSON syntax error for timeout={bad_num}"
+            );
+        }
+
+        // 3. RFC 8259 exponent number `1e2` is Float(100.0): valid for timeout, rejected for integer fault_threshold.
+        assert_eq!(parse_config_number("1e2").unwrap(), ConfigValue::Float(100.0));
+        let exp_timeout = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":1e2,"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+        );
+        let exp_timeout_resp = run_str(&exp_timeout).unwrap();
+        assert_eq!(exp_timeout_resp["valid"], true);
+        assert_eq!(exp_timeout_resp["checks"][0]["timeout"], 100.0);
+
+        let exp_ft = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10,"skill":"s1","fault_threshold":1e2}}]}},"command_context":{ctx_json}}}"#
+        );
+        let exp_ft_resp = run_str(&exp_ft).unwrap();
+        assert_eq!(exp_ft_resp["valid"], false);
+        assert_eq!(exp_ft_resp["error"]["code"], "invalid_fault_threshold");
+
+        // 4. u64 boundaries and > u64::MAX integer tokens.
+        assert_eq!(
+            parse_config_number("18446744073709551615").unwrap(),
+            ConfigValue::Uint(u64::MAX)
+        );
+        assert!(matches!(
+            parse_config_number("18446744073709551616").unwrap(),
+            ConfigValue::Float(_)
+        ));
+        assert!(parse_config_number("1e400").is_err());
+
+        let huge_ft = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10,"skill":"s1","fault_threshold":18446744073709551616}}]}},"command_context":{ctx_json}}}"#
+        );
+        let huge_ft_resp = run_str(&huge_ft).unwrap();
+        assert_eq!(huge_ft_resp["valid"], false);
+        assert_eq!(huge_ft_resp["error"]["code"], "invalid_fault_threshold");
+
+        // 5. `-0` is classified as Int(0) and handed to policy validation (`valid: false`, not `invalid_request`).
+        assert_eq!(parse_config_number("-0").unwrap(), ConfigValue::Int(0));
+        let neg_zero_timeout = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":-0,"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+        );
+        let neg_zero_to_resp = run_str(&neg_zero_timeout).unwrap();
+        assert_eq!(neg_zero_to_resp["valid"], false);
+        assert_eq!(neg_zero_to_resp["error"]["code"], "invalid_timeout");
+
+        let neg_zero_ft = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10,"skill":"s1","fault_threshold":-0}}]}},"command_context":{ctx_json}}}"#
+        );
+        let neg_zero_ft_resp = run_str(&neg_zero_ft).unwrap();
+        assert_eq!(neg_zero_ft_resp["valid"], false);
+        assert_eq!(neg_zero_ft_resp["error"]["code"], "invalid_fault_threshold");
+
+        // 6. Legitimate `env` key `"$serde_json::private::Number"` is accepted like Python.
+        let env_priv_key = format!(
+            r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":10,"skill":"s1","env":{{"$serde_json::private::Number":"10.5"}}}}]}},"command_context":{ctx_json}}}"#
+        );
+        let env_resp = run_str(&env_priv_key).unwrap();
+        assert_eq!(env_resp["valid"], true);
+        assert_eq!(
+            env_resp["checks"][0]["env"]["$serde_json::private::Number"],
+            "10.5"
+        );
+    }
+
+    #[test]
+    fn adapter_rejects_unknown_fields_on_strict_inputs_and_missing_argv() {
+        // F4: CommandContextInput rejects unknown fields.
+        let unknown_ctx = r#"{"op":"validate_config","config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{},"extra":1}}"#;
+        assert_eq!(run_str(unknown_ctx).unwrap_err().code, "invalid_request");
+
+        // F4: ResolvedCommandTargetInput rejects unknown fields.
+        let unknown_target = r#"{"op":"validate_config","config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{"a":{"real_path":"/repo/a","is_file":true,"extra":1}}}}"#;
+        assert_eq!(run_str(unknown_target).unwrap_err().code, "invalid_request");
+
+        // F4: ValidatedCheckInput rejects unknown fields.
+        let base_check = json!({
+            "name": "c1",
+            "interval": 60.0,
+            "command": "[\"scripts/ok.sh\"]",
+            "command_identity": "[\"/repo/scripts/ok.sh\"]",
+            "argv": ["/repo/scripts/ok.sh"],
+            "timeout": 10.0,
+            "skill": "s1",
+            "env": {},
+            "fault_threshold": 3,
+            "enabled": true,
+            "toml_order": 0
+        });
+        let mut unknown_vc = base_check.clone();
+        unknown_vc["extra"] = json!(1);
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "plan_mirror_sync",
+                    "existing": [],
+                    "checks": [unknown_vc]
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        // F6: ValidatedCheckInput.argv is required (missing -> invalid_request).
+        let mut missing_argv = base_check;
+        missing_argv.as_object_mut().unwrap().remove("argv");
+        assert_eq!(
+            run_str(
+                &json!({
+                    "op": "plan_mirror_sync",
+                    "existing": [],
+                    "checks": [missing_argv]
+                })
+                .to_string()
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        // F4: Top-level envelopes and ExistingCheckRowInput (SELECT * history columns) still ignore unknown fields.
+        let envelope_and_existing = json!({
+            "op": "plan_mirror_sync",
+            "extra_top_level": true,
+            "existing": [
+                {
+                    "name": "c1",
+                    "interval": 60.0,
+                    "command": "[\"scripts/ok.sh\"]",
+                    "timeout": 10.0,
+                    "skill": "s1",
+                    "env": "{}",
+                    "fault_threshold": 3,
+                    "enabled": 1,
+                    "toml_order": 0,
+                    "fault_count": 0,
+                    "prev_command": "[\"/repo/scripts/ok.sh\"]",
+                    "last_started": null,
+                    "last_actual_started_at": null,
+                    "last_outcome": null,
+                    "updated_at": "2023-11-14T22:13:20.000000+00:00"
+                }
+            ],
+            "checks": []
+        });
+        let resp = run_str(&envelope_and_existing.to_string()).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["count"], 1);
+        assert_eq!(resp["ops"][0]["action"], "disable");
+
+        let validate_top_extra = r#"{"op":"validate_config","extra_top_level":1,"config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        assert_eq!(run_str(validate_top_extra).unwrap()["valid"], true);
     }
 }

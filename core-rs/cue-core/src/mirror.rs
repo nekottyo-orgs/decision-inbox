@@ -20,8 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::config::{
-    format_json_string_array, format_json_string_map, is_non_blank_no_nul, is_valid_env_key,
-    ValidatedCheck, CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC,
+    format_json_string_array, format_json_string_map, is_clean_absolute_path,
+    is_non_blank_no_nul, is_valid_env_key, ValidatedCheck, CHECK_MAX_FAULT_THRESHOLD,
+    CHECK_MAX_TIMEOUT_SEC,
 };
 
 /// Snapshot of an existing row from the SQLite `checks` table.
@@ -106,22 +107,22 @@ impl fmt::Display for MirrorError {
 impl std::error::Error for MirrorError {}
 
 fn validate_existing_row(row: &ExistingCheckRow) -> Result<(), MirrorError> {
-    if row.name.is_empty() || row.name.contains('\0') {
+    if !is_non_blank_no_nul(&row.name) {
         return Err(MirrorError::InvalidExistingCheck {
             name: row.name.clone(),
-            detail: "name must be non-empty without NUL",
+            detail: "name must be non-blank without NUL",
         });
     }
-    if !row.interval.is_finite() {
+    if !row.interval.is_finite() || row.interval <= 0.0 {
         return Err(MirrorError::InvalidExistingCheck {
             name: row.name.clone(),
-            detail: "interval must be finite",
+            detail: "interval must be finite and > 0",
         });
     }
-    if !row.timeout.is_finite() {
+    if !row.timeout.is_finite() || row.timeout <= 0.0 || row.timeout > CHECK_MAX_TIMEOUT_SEC {
         return Err(MirrorError::InvalidExistingCheck {
             name: row.name.clone(),
-            detail: "timeout must be finite",
+            detail: "timeout must satisfy 0 < timeout <= 180",
         });
     }
     if row.fault_threshold < 1 {
@@ -134,6 +135,24 @@ fn validate_existing_row(row: &ExistingCheckRow) -> Result<(), MirrorError> {
         return Err(MirrorError::InvalidExistingCheck {
             name: row.name.clone(),
             detail: "fault_count must be >= 0",
+        });
+    }
+    if row.toml_order < 0 {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "toml_order must be >= 0",
+        });
+    }
+    if row.command.contains('\0') {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "command must not contain NUL",
+        });
+    }
+    if row.prev_command.contains('\0') {
+        return Err(MirrorError::InvalidExistingCheck {
+            name: row.name.clone(),
+            detail: "prev_command must not contain NUL",
         });
     }
     Ok(())
@@ -170,12 +189,6 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
             detail: "skill must be non-empty without NUL",
         });
     }
-    if item.command.is_empty() || item.command.contains('\0') {
-        return Err(MirrorError::InvalidConfiguredCheck {
-            name: item.name.clone(),
-            detail: "command must be non-empty without NUL",
-        });
-    }
     if item.command_identity.is_empty() || item.command_identity.contains('\0') {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
@@ -188,10 +201,10 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
             detail: "argv must be non-empty",
         });
     }
-    if !is_non_blank_no_nul(&item.argv[0]) {
+    if !is_clean_absolute_path(&item.argv[0]) {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
-            detail: "argv[0] must be non-blank without NUL",
+            detail: "argv[0] must be a clean absolute path",
         });
     }
     if item.argv[1..].iter().any(|arg| arg.contains('\0')) {
@@ -204,6 +217,35 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
             detail: "command_identity must match argv",
+        });
+    }
+    let cmd_parts: Vec<String> =
+        serde_json::from_str(&item.command).map_err(|_| MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command must be a valid JSON string array",
+        })?;
+    if cmd_parts.len() != item.argv.len() {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command length must match argv",
+        });
+    }
+    if !is_non_blank_no_nul(&cmd_parts[0]) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command[0] must be non-blank without NUL",
+        });
+    }
+    if cmd_parts[1..] != item.argv[1..] {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command arguments must match argv",
+        });
+    }
+    if item.command != format_json_string_array(&cmd_parts) {
+        return Err(MirrorError::InvalidConfiguredCheck {
+            name: item.name.clone(),
+            detail: "command must be canonically formatted JSON string array",
         });
     }
     if item.toml_order < 0 {
@@ -827,5 +869,118 @@ mod tests {
             plan_checks_mirror_sync(&rows, &[empty_secondary, normal_secondary]).unwrap(),
             vec![]
         );
+    }
+
+    #[test]
+    fn c1_mirror_sync_enforces_command_format_and_clean_absolute_argv0() {
+        // F2: invalid command forms (whitespace, non-JSON, JSON-escaped NUL, non-canonical spacing, arg mismatch).
+        let bad_commands = [
+            ("", vec!["/repo/a.sh"]),
+            ("   ", vec!["/repo/a.sh"]),
+            ("not json", vec!["/repo/a.sh"]),
+            (r#"["   "]"#, vec!["/repo/a.sh"]),
+            (r#"["a\u0000b"]"#, vec!["/repo/a.sh"]),
+            (r#"["a.sh", "x\u0000y"]"#, vec!["/repo/a.sh", "xy"]),
+            (r#"["a.sh","--flag"]"#, vec!["/repo/a.sh", "--flag"]),
+            (r#"["a.sh", "--other"]"#, vec!["/repo/a.sh", "--flag"]),
+            (r#"["a.sh"]"#, vec!["/repo/a.sh", "--flag"]),
+            (r#"["a.sh", "--flag"]"#, vec!["/repo/a.sh"]),
+        ];
+        for (cmd, argv) in bad_commands {
+            let bad = cfg_check("bad_cmd", cmd, &argv, 0);
+            let err = plan_checks_mirror_sync(&[], &[bad]).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "invalid_configured_check",
+                "expected invalid_configured_check for command={cmd:?}, argv={argv:?}"
+            );
+        }
+
+        // F2: argv[0] must be a clean absolute path (single-element and multi-element).
+        for bad_argv in [
+            vec!["scripts/a.sh"],
+            vec!["scripts/a.sh", "--flag"],
+            vec!["/repo/../a.sh"],
+            vec!["/repo/./a.sh", "--flag"],
+            vec!["/repo//a.sh"],
+            vec!["/repo/a.sh/"],
+        ] {
+            let mut cmd_parts = vec!["scripts/a.sh"];
+            cmd_parts.extend_from_slice(&bad_argv[1..]);
+            let cmd = format_json_string_array(
+                &cmd_parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+            );
+            let bad = cfg_check("bad_argv0", &cmd, &bad_argv, 0);
+            let err = plan_checks_mirror_sync(&[], &[bad]).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "invalid_configured_check",
+                "expected invalid_configured_check for argv={bad_argv:?}"
+            );
+        }
+
+        // Boundary: valid 1-element and multi-element argv with clean absolute argv[0] pass.
+        let one = cfg_check("one", r#"["scripts/a.sh"]"#, &["/repo/scripts/a.sh"], 0);
+        let multi = cfg_check(
+            "multi",
+            r#"["scripts/a.sh", "--flag"]"#,
+            &["/repo/scripts/a.sh", "--flag"],
+            1,
+        );
+        let ops = plan_checks_mirror_sync(&[], &[one, multi]).unwrap();
+        assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn c1_mirror_sync_rejects_corrupted_existing_rows_fail_closed() {
+        let base = ExistingCheckRow {
+            name: "c1".into(),
+            interval: 60.0,
+            command: r#"["a.sh"]"#.into(),
+            timeout: 10.0,
+            skill: "s".into(),
+            env: "{}".into(),
+            fault_threshold: 3,
+            enabled: true,
+            toml_order: 0,
+            fault_count: 0,
+            prev_command: r#"["/repo/a.sh"]"#.into(),
+        };
+
+        let mut cases: Vec<(&str, ExistingCheckRow)> = Vec::new();
+        for (label, mutate) in [
+            ("blank name", Box::new(|r: &mut ExistingCheckRow| r.name = "   \t".into()) as Box<dyn Fn(&mut ExistingCheckRow)>),
+            ("nul name", Box::new(|r: &mut ExistingCheckRow| r.name = "a\0b".into())),
+            ("zero interval", Box::new(|r: &mut ExistingCheckRow| r.interval = 0.0)),
+            ("negative interval", Box::new(|r: &mut ExistingCheckRow| r.interval = -1.0)),
+            ("zero timeout", Box::new(|r: &mut ExistingCheckRow| r.timeout = 0.0)),
+            ("negative timeout", Box::new(|r: &mut ExistingCheckRow| r.timeout = -5.0)),
+            ("overmax timeout", Box::new(|r: &mut ExistingCheckRow| r.timeout = 180.1)),
+            ("zero fault_threshold", Box::new(|r: &mut ExistingCheckRow| r.fault_threshold = 0)),
+            ("negative fault_count", Box::new(|r: &mut ExistingCheckRow| r.fault_count = -1)),
+            ("negative toml_order", Box::new(|r: &mut ExistingCheckRow| r.toml_order = -1)),
+            ("nul command", Box::new(|r: &mut ExistingCheckRow| r.command = "[\"a\0b\"]".into())),
+            ("nul prev_command", Box::new(|r: &mut ExistingCheckRow| r.prev_command = "[\"/repo/a\0b\"]".into())),
+        ] {
+            let mut row = base.clone();
+            mutate(&mut row);
+            cases.push((label, row));
+        }
+
+        for (label, row) in cases {
+            let err = plan_checks_mirror_sync(&[row], &[]).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "invalid_existing_check",
+                "expected invalid_existing_check for {label}"
+            );
+        }
+
+        // Empty prev_command (SQLite DEFAULT '') and boundary timeout == 180.0 remain valid.
+        let mut boundary_ok = base;
+        boundary_ok.timeout = 180.0;
+        boundary_ok.prev_command = String::new();
+        let ops = plan_checks_mirror_sync(&[boundary_ok], &[]).unwrap();
+        assert_eq!(ops, vec![MirrorOp::Disable { name: "c1".into() }]);
     }
 }

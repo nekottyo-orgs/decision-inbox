@@ -330,11 +330,13 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 
 `config` (TOML をパースしたスナップショット) と `command_context` (グルーが
 解決した `checkout_root` と `resolved_commands`) を検証する。整数フィールドへの
-小数 (`3.0`) や重複キー、整数型・複数キー等の不正な
-`$serde_json::private::Number` オブジェクト、非有限数 (`1e400`) は fail-closed で
-拒否する (`invalid_request` または `valid: false`)。検証成功時は `"valid": true` と
-`checks` / `task_stagnation` を返し、ポリシー拒否時は
-`"ok": true, "valid": false, "error": {...}` を返す。
+小数 (`3.0`) や重複キー、非有限数 (`1e400`) は fail-closed で拒否する
+(`invalid_request` または `valid: false`)。`config` は `RawValue` から直接
+`ConfigValue` に変換するため、`{"$serde_json::private::Number": ...}` 形式の
+オブジェクトも通常の JSON オブジェクトとして扱われ、数値フィールドでは
+`valid: false`、`env` キーでは通常文字列キーとして Python と一致して処理される。
+検証成功時は `"valid": true` と `checks` / `task_stagnation` を返し、
+ポリシー拒否時は `"ok": true, "valid": false, "error": {...}` を返す。
 
 ### `plan_mirror_sync`
 
@@ -398,14 +400,17 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   のみを抽出・再生対象としており、C1 (`validate_config` / `plan_mirror_sync`) の
   ゴールデン生成・再生経路は持たない (`docs/difftest.md` §4 のとおり設定変更履歴は
   台帳に保存されない)。
-- `cue-core-adapter` の `validate_config` (`StrictConfigValue`) は、workspace 共通の
-  `serde_json` (`arbitrary_precision`) の仕様上、`deserialize_any` 経由で浮動小数
-  (`3.0` や `10.5`) を内部表現 `$serde_json::private::Number` として受け取る。
-  そのため整数・複数キー・不正文字列の `$serde_json::private::Number` オブジェクトは
-  `invalid_request` として拒否できる一方、単一キーで小数表記の
-  `{"$serde_json::private::Number": "10.5"}` は浮動小数 `10.5` と区別できない
-  (ただし `fault_threshold` や `threshold_seconds` 等の整数専用項目に渡した場合は
-  `Float` としてポリシー拒否される)。
+- `cue-core-adapter` の `validate_config` は `config` を `serde_json::value::RawValue`
+  として受け取り、RFC 8259 数値文法に基づく専用パーサ (`parse_raw_config_value`) で
+  `ConfigValue` へ変換することで、`serde_json` (`arbitrary_precision`) の
+  `deserialize_any` による `$serde_json::private::Number` 誤認を解消している。
+  これにより `{"$serde_json::private::Number": "10.5"}` 等のオブジェクト
+  (Unicode エスケープ鍵を含む) は数値フィールドで `valid: false` として拒否され、
+  `env` のキー名 `"$serde_json::private::Number"` や数値 `-0` (`Int(0)` として
+  ポリシー判定へ委譲) も Python と一致する。なお非有限数値リテラル (`1e400`) は
+  デコード段階で `invalid_request` として拒否する。
+- adapter の `f64` 出力テキスト表現は `[1e-9, 1e-4)` の範囲で Python `json.dumps`
+  と異なる (値はビット一致) ため、将来の shadow 比較はパース済み JSON 値で行う前提とする。
 - C2 / C4–C8 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
   Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
 - C4–C8 のタスク本文 (`title` / `request` / `done_when`) と `dedup_key` 規則、および
