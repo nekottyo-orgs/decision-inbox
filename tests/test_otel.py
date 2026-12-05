@@ -1336,16 +1336,39 @@ class OTelMetricsTests(unittest.TestCase):
         base_endpoint = f'http://127.0.0.1:4318/ingest/{token}'
         metrics_url = f'{base_endpoint}/v1/metrics'
 
-        # _format_otel_export_error 単体: URLError / RuntimeError / HTTPError のいずれでも URL と token を残さない
+        # _format_otel_export_error 単体: URLError / RuntimeError / HTTPError / InvalidURL / UnicodeEncodeError のいずれでも URL と token を残さない
         for err in (
             urllib.error.URLError(f'connect error to {metrics_url}'),
             RuntimeError(f'request failed for {base_endpoint}'),
             urllib.error.HTTPError(metrics_url, 502, f'bad gateway at {metrics_url}', {}, None),
+            urllib.error.HTTPError(metrics_url, 403, f'forbidden path /ingest/{token}/v1/metrics', {}, None),
+            urllib.error.HTTPError(metrics_url, 403, f'forbidden base /ingest/{token}', {}, None),
+            http.client.InvalidURL(f"URL can't contain control characters. {metrics_url!r} (found at least ' ')"),
+            UnicodeEncodeError('ascii', metrics_url, 0, 1, 'ordinal not in range(128)'),
         ):
             formatted = _format_otel_export_error(err, endpoint=metrics_url)
             self.assertNotIn(token, formatted)
             self.assertNotIn(base_endpoint, formatted)
             self.assertNotIn(metrics_url, formatted)
+            self.assertIn('<endpoint>', formatted)
+
+        # path が自明な /v1/metrics のみのとき、独立した /v1/metrics 文言まで過剰置換しない
+        plain_err = urllib.error.HTTPError('http://127.0.0.1:4318/v1/metrics', 404, 'missing /v1/metrics route', {}, None)
+        self.assertIn('missing /v1/metrics route', _format_otel_export_error(plain_err, endpoint='http://127.0.0.1:4318/v1/metrics'))
+
+        # repr エスケープ (バックスラッシュ・クォート) とスキーム/ホストの大文字小文字差でも伏字化されること
+        special_token = "tok'quote\\slash"
+        upper_endpoint = f'HTTP://Collector.Example.COM:4318/ingest/{special_token}/v1/metrics'
+        lower_url = f'http://collector.example.com:4318/ingest/{special_token}/v1/metrics'
+        for err in (
+            RuntimeError(f'failed "with quote" at {lower_url}'),
+            RuntimeError(f'bad "path" /ingest/{special_token}/v1/metrics'),
+            urllib.error.HTTPError(upper_endpoint, 403, f'denied /ingest/{special_token}', {}, None),
+        ):
+            formatted = _format_otel_export_error(err, endpoint=upper_endpoint)
+            self.assertNotIn(special_token, formatted)
+            self.assertNotIn("tok'quote", formatted)
+            self.assertNotIn("tok\\'quote", formatted)
             self.assertIn('<endpoint>', formatted)
 
         # flush / add_task 経路でもトークン入り URL が警告に出ないこと
@@ -1361,12 +1384,47 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertNotIn(token, warn_text)
         self.assertNotIn(base_endpoint, warn_text)
 
+        # partialSuccess.errorMessage 由来の partial_warning でも URL / パストークンが伏字化されること
+        token_path = f'/ingest/{token}'
+        partial_srv = _RecordingOTLPServer(status=200, response_body=b'{}')
+        self.addCleanup(partial_srv.close)
+        partial_metrics_url = f'{partial_srv.endpoint}{token_path}/v1/metrics'
+        upper_srv_url = partial_metrics_url.replace('http://', 'HTTP://', 1)
+        partial_srv.response_body = json.dumps({
+            'partialSuccess': {
+                'rejectedDataPoints': 2,
+                'errorMessage': f'rejected "x" at {partial_metrics_url} and {token_path}',
+            },
+        }).encode('utf-8')
+        err_partial = io.StringIO()
+        with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': f'{partial_srv.endpoint}{token_path}'}), \
+                _capture_stderr(err_partial):
+            t_partial = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-scrub-partial', 'title': 'Scrub Partial'})
+        self.assertEqual(t_partial['id'], 't-scrub-partial')
+        partial_warn = err_partial.getvalue()
+        self.assertIn('OTel partial success:', partial_warn)
+        self.assertIn('<endpoint>', partial_warn)
+        self.assertNotIn(token, partial_warn)
+        self.assertNotIn(token_path, partial_warn)
+        # 大文字ホスト/スキーム差や repr エスケープを含む errorMessage も直接呼び出し経路で伏字化される
+        from app import _parse_otlp_partial_success_warning
+        special_partial_body = json.dumps({
+            'partialSuccess': {
+                'rejectedDataPoints': 1,
+                'errorMessage': f'bad "q" at http://collector.example.com:4318/ingest/{special_token}/v1/metrics',
+            },
+        }).encode('utf-8')
+        scrubbed_partial = _parse_otlp_partial_success_warning(special_partial_body, endpoint=upper_endpoint)
+        self.assertIn('<endpoint>', scrubbed_partial)
+        self.assertNotIn("tok'quote", scrubbed_partial)
+        self.assertNotIn("tok\\'quote", scrubbed_partial)
+        self.assertNotIn(upper_srv_url, scrubbed_partial)
+
     def test_otel_endpoint_validation_accepts_and_rejects_expected_forms(self):
         accepted = (
             ('http://127.0.0.1:4318', 'http://127.0.0.1:4318/v1/metrics'),
             ('https://collector.example.com/tok_123/', 'https://collector.example.com/tok_123/v1/metrics'),
             ('http://[::1]:4318', 'http://[::1]:4318/v1/metrics'),
-            ('  https://collector.example.com  ', 'https://collector.example.com/v1/metrics'),
         )
         for raw, expected_url in accepted:
             err_buf = io.StringIO()
@@ -1389,6 +1447,17 @@ class OTelMetricsTests(unittest.TestCase):
             'http://127.0.0.1:bad',
             'http://127.0.0.1:70000',
             'http://127.0.0.1:-1',
+            # N2: 送信時の InvalidURL / UnicodeEncodeError によるパス漏洩を防ぐため、
+            # 以前は前後空白を strip して受理していたケースも含め、空白・制御文字・非 ASCII を拒否する。
+            '  https://collector.example.com  ',
+            '   ',
+            'http://127.0.0.1:4318/tok_secret path',
+            'http://127.0.0.1:4318/tok_secret\n',
+            'http://127.0.0.1:4318/tok_secret\t1',
+            'http://127.0.0.1:4318/tok_secret\x01',
+            'http://127.0.0.1:4318/tok_secret\x1b',
+            'http://127.0.0.1:4318/tok_secret\x7f',
+            'https://collector.example.com/tok_secret_あ',
         )
         for raw in rejected:
             err_buf = io.StringIO()
@@ -1396,7 +1465,9 @@ class OTelMetricsTests(unittest.TestCase):
                     _capture_stderr(err_buf):
                 cfg = _otel_config_from_env()
             self.assertIsNone(cfg, f'expected {raw!r} to be rejected')
-            self.assertIn('warning:', err_buf.getvalue())
+            warn_text = err_buf.getvalue()
+            self.assertIn('warning:', warn_text)
+            self.assertNotIn('tok_secret', warn_text)
 
     def test_otel_warn_does_not_block_caller_on_stderr_backpressure(self):
         import app as app_module
@@ -1442,6 +1513,293 @@ class OTelMetricsTests(unittest.TestCase):
         _otel_warn_drain(timeout=2.0)
         # 先頭 1 件 (worker 処理中) + キュー上限 64 件だけが書かれ、超過分は落ちる
         self.assertEqual(len(blocking_stderr.lines), 1 + app_module._OTEL_WARN_MAX_QUEUE)
+
+    def test_cli_stderr_real_pipe_backpressure_exits_zero_with_and_without_drain(self):
+        def _fill_blocking_pipe():
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(w_fd, False)
+            filled = 0
+            chunk = b'X' * 4096
+            while True:
+                try:
+                    written = os.write(w_fd, chunk)
+                    filled += written
+                except BlockingIOError:
+                    break
+            os.set_blocking(w_fd, True)
+            return r_fd, w_fd, filled
+
+        # (a) 満杯の実 OS パイプを全く読み出さなくても SIGABRT / ハングせず rc=0 で終了すること
+        r_fd, w_fd, _filled = _fill_blocking_pipe()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'task', 'add',
+                 '--id', 't-pipe-nodrain', '--title', 'Pipe NoDrain', '--kind', 'research', '--done-when', 'done'],
+                stdout=subprocess.PIPE,
+                stderr=w_fd,
+                env=self._cli_env({'OTEL_EXPORTER_OTLP_ENDPOINT': 'ftp://127.0.0.1:4318'}),
+            )
+            os.close(w_fd)
+            w_fd = -1
+            out, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(out.decode('utf-8'))['id'], 't-pipe-nodrain')
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+
+        # (b) 途中でパイプを読み出して backpressure を解消しても rc=0 のままで警告が届くこと
+        r_fd, w_fd, filled = _fill_blocking_pipe()
+        drained = bytearray()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'task', 'add',
+                 '--id', 't-pipe-drain', '--title', 'Pipe Drain', '--kind', 'research', '--done-when', 'done'],
+                stdout=subprocess.PIPE,
+                stderr=w_fd,
+                env=self._cli_env({'OTEL_EXPORTER_OTLP_ENDPOINT': 'ftp://127.0.0.1:4318'}),
+            )
+            os.close(w_fd)
+            w_fd = -1
+            # worker が満杯の pipe へ write で詰まる時間を少し置いてから読み出す
+            time.sleep(0.15)
+            while True:
+                chunk = os.read(r_fd, 65536)
+                if not chunk:
+                    break
+                drained.extend(chunk)
+            out, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(out.decode('utf-8'))['id'], 't-pipe-drain')
+            tail = bytes(drained[filled:])
+            self.assertIn(b'warning: invalid OTEL_EXPORTER_OTLP_ENDPOINT; disabling OTel', tail)
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+
+    def test_otel_warn_fd_partial_write_and_blocking_io_are_fail_open(self):
+        import app as app_module
+
+        _otel_warn_drain()
+
+        class _FdStderr:
+            encoding = 'utf-8'
+            errors = 'backslashreplace'
+            closed = False
+
+            def fileno(self):
+                return 99
+
+        calls = []
+
+        def partial_then_block(fd, data):
+            calls.append((fd, len(data)))
+            if len(calls) == 1:
+                return 3
+            raise BlockingIOError(11, 'Resource temporarily unavailable')
+
+        with mock.patch('app.os.write', side_effect=partial_then_block), \
+                mock.patch('sys.stderr', _FdStderr()):
+            _otel_warn('partial-then-eagain')
+            _otel_warn_drain(timeout=2.0)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], 99)
+        self.assertEqual(app_module._OTEL_WARN_PENDING, 0)
+
+    def test_otel_warn_survives_runtime_error_restarts_when_full_and_rolls_back_base_exception(self):
+        import app as app_module
+
+        _otel_warn_drain()
+
+        # まず worker を起動し、以降の RuntimeError でも同じ worker が生存し続けることを確認する
+        init_buf = io.StringIO()
+        with _capture_stderr(init_buf):
+            _otel_warn('init-worker')
+        worker_before = app_module._OTEL_WARN_THREAD
+        self.assertIsNotNone(worker_before)
+        self.assertTrue(worker_before.is_alive())
+
+        class _RuntimeErrStderr:
+            def write(self, _text):
+                raise RuntimeError('stream broken')
+
+            def flush(self):
+                pass
+
+        with mock.patch('sys.stderr', _RuntimeErrStderr()):
+            _otel_warn('causes-runtime-error')
+        _otel_warn_drain(timeout=2.0)
+        self.assertTrue(worker_before.is_alive())
+        self.assertIs(app_module._OTEL_WARN_THREAD, worker_before)
+
+        after_buf = io.StringIO()
+        with _capture_stderr(after_buf):
+            _otel_warn('after-runtime-error')
+        self.assertIn('after-runtime-error', after_buf.getvalue())
+
+        # ワーカー死亡時にキューが満杯でも、再起動判定が先に動いてキューを復旧排出できること
+        _otel_warn_drain()
+        dead_thread = threading.Thread(target=lambda: None)
+        dead_thread.start()
+        dead_thread.join(timeout=2.0)
+        self.assertFalse(dead_thread.is_alive())
+
+        drain_buf = io.StringIO()
+        with app_module._OTEL_WARN_COND:
+            app_module._OTEL_WARN_QUEUE.clear()
+            for idx in range(app_module._OTEL_WARN_MAX_QUEUE):
+                app_module._OTEL_WARN_QUEUE.append((drain_buf, f'stuck-{idx}'))
+            app_module._OTEL_WARN_PENDING = app_module._OTEL_WARN_MAX_QUEUE
+            app_module._OTEL_WARN_THREAD = dead_thread
+
+        with mock.patch('sys.stderr', drain_buf):
+            _otel_warn('recovery-trigger')
+        _otel_warn_drain(timeout=2.0)
+        self.assertEqual(app_module._OTEL_WARN_PENDING, 0)
+        self.assertEqual(len(app_module._OTEL_WARN_QUEUE), 0)
+        self.assertIn('stuck-0', drain_buf.getvalue())
+        self.assertIn(f'stuck-{app_module._OTEL_WARN_MAX_QUEUE - 1}', drain_buf.getvalue())
+
+        # BaseException が Thread.start() で起きてもキュー積込と保留カウンタが汚れないこと
+        class _AbortBase(BaseException):
+            pass
+
+        with app_module._OTEL_WARN_COND:
+            app_module._OTEL_WARN_THREAD = None
+        with mock.patch.object(threading.Thread, 'start', side_effect=_AbortBase('abort')):
+            with self.assertRaises(_AbortBase):
+                _otel_warn('base-exc-msg')
+        self.assertEqual(len(app_module._OTEL_WARN_QUEUE), 0)
+        self.assertEqual(app_module._OTEL_WARN_PENDING, 0)
+
+        recover_buf = io.StringIO()
+        with _capture_stderr(recover_buf):
+            _otel_warn('after-base-exc')
+        self.assertIn('after-base-exc', recover_buf.getvalue())
+
+    def test_export_stale_release_caps_live_threads_at_max(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        counter_lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def stuck_post(url, body, *, timeout):
+            nonlocal active, max_active
+            with counter_lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+            try:
+                release.wait(timeout=10.0)
+            finally:
+                with counter_lock:
+                    active -= 1
+            return None
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        short_deadline = 0.03
+        stale_wait = short_deadline * app_module.OTEL_EXPORT_STALE_DEADLINE_FACTOR + 0.05
+        max_live = app_module.OTEL_EXPORT_MAX_LIVE_THREADS
+
+        with mock.patch.object(app_module, '_post_otlp_json', side_effect=stuck_post) as post_mock:
+            # 上限までは stale 解放により新規スレッドを起動する
+            for idx in range(max_live):
+                if idx > 0:
+                    time.sleep(stale_wait)
+                with _capture_stderr(io.StringIO()):
+                    with self.assertRaises(TimeoutError):
+                        app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
+            self.assertEqual(post_mock.call_count, max_live)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, max_live)
+
+            # 上限に達した後は stale 経過後も解放せず skip に倒し、スレッドを増やさない
+            for _ in range(3):
+                time.sleep(stale_wait)
+                err_buf = io.StringIO()
+                with _capture_stderr(err_buf):
+                    res = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
+                self.assertIsNone(res)
+            self.assertEqual(post_mock.call_count, max_live)
+            self.assertLessEqual(max_active, max_live)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, max_live)
+
+            release.set()
+            wait_until = time.monotonic() + 5.0
+            while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+                time.sleep(0.01)
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
+
+    def test_export_stale_uses_only_prior_deadline_and_handles_non_positive_deadline(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocking_post(url, body, *, timeout):
+            release.wait(timeout=10.0)
+            return None
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        with mock.patch.object(app_module, '_post_otlp_json', side_effect=blocking_post) as post_mock:
+            # 1) 先行 deadline=0.02 (stale 閾値=0.2s) に対し、後続が大きな deadline=0.2 でも
+            #    呼び出し側との max を取らず先行自身の deadline のみで stale 解放されること
+            with self.assertRaises(TimeoutError):
+                app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=0.02)
+            time.sleep(0.02 * app_module.OTEL_EXPORT_STALE_DEADLINE_FACTOR + 0.05)
+            err_stale = io.StringIO()
+            with _capture_stderr(err_stale):
+                with self.assertRaises(TimeoutError):
+                    app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=0.2)
+            self.assertEqual(post_mock.call_count, 2)
+            self.assertIn('stale', err_stale.getvalue())
+
+            release.set()
+            wait_until = time.monotonic() + 5.0
+            while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+                time.sleep(0.01)
+
+            # 2) 先行 deadline <= 0 (0.0 / -1.0) の場合に即 stale にならないこと
+            for non_pos in (0.0, -1.0):
+                release.clear()
+                calls_before = post_mock.call_count
+                with self.assertRaises(TimeoutError):
+                    app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=non_pos)
+                time.sleep(0.05)
+                err_skip = io.StringIO()
+                with _capture_stderr(err_skip):
+                    res = app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=non_pos)
+                self.assertIsNone(res)
+                self.assertEqual(post_mock.call_count, calls_before + 1)
+                self.assertIn('OTel export skipped', err_skip.getvalue())
+                release.set()
+                wait_until = time.monotonic() + 5.0
+                while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+                    time.sleep(0.01)
 
 
 if __name__ == '__main__':
