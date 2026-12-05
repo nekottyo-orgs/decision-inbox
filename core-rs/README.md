@@ -386,12 +386,20 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 ```
 
 必須項目 (`config`, `now_ts`, `candidates`, `open_notice`, `last_done_at` と
-その内側フィールド) の欠落・型違い・`threshold_seconds < 1`・非有限 `now_ts`
+その内側フィールド) の欠落・型違い・`threshold_seconds < 1`・非有限または
+UTC 日時範囲外 (`-62_135_596_800.0 <= now_ts < 253_402_300_800.0` 外) の `now_ts`・
+`candidates` 内の `task_id` 重複・`open_notice` と `candidates` の不整合
+(`open_notice` の空/NUL `task_id`、`kind="stagnation" && lane!="done"` 行があるのに
+`open_notice: null`、`open_notice.task_id` が非 `stagnation` または `done` 行と一致、
+および任意指定の `open_notice.kind != "stagnation"` / `open_notice.lane == "done"`)
 はデフォルトで埋めず fail-closed で拒否する (`invalid_request` または
 `invalid_threshold`)。`action` は `disabled` / `none` (`reason`:
 `no_candidates` / `invalid_created_at` / `within_threshold`) / `updated`
-(`request_changed` を返し、`remaining` は更新しない契約) / `suppressed`
+(`request` と `request_changed` のみを返し、`remaining` は返さず上書きしない契約) / `suppressed`
 (`reason`: `renotify_interval`) / `created` (`task` 仕様を返す)。
+
+- 入力の `task_id` はグルーが採番する UUID を前提とする (改行等を含む id の整形はしない。Python と同一の振る舞い)。
+- `candidates` は adapter の stdin 上限 (`MAX_STDIN_BYTES = 1 MiB`) で有界であり、行数が極端に多い場合は上限超過で拒否 (`invalid_request` 相当の入力拒否、終了コード 2) になる可用性境界がある。
 
 ### 未対応 op
 

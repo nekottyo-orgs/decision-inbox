@@ -14,7 +14,7 @@ use cue_core::{
     CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
     DueCheck, DueError, ExistingCheckRow, MirrorCheckValues, MirrorOp, OpenStagnationNotice,
     OpenTask, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
-    TaskStagnationConfig, ValidatedCheck, CHECK_STDOUT_LIMIT,
+    TaskStagnationConfig, ValidatedCheck, CHECK_STAGNATION_KIND, CHECK_STDOUT_LIMIT,
 };
 use serde::{
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -924,11 +924,15 @@ impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" 
 struct OpenStagnationNoticeInput {
     task_id: String,
     request: String,
+    kind: Option<String>,
+    lane: Option<String>,
 }
 
 impl_map_deserialize!(OpenStagnationNoticeInput, "an open stagnation notice object" {
     task_id: String = required,
     request: String = required,
+    kind: Option<String> = optional,
+    lane: Option<String> = optional,
 });
 
 #[derive(Debug)]
@@ -1295,6 +1299,24 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             created_at: c.created_at,
         })
         .collect();
+    if let Some(notice) = &request.open_notice {
+        if let Some(kind) = notice.kind.as_deref() {
+            if kind != CHECK_STAGNATION_KIND {
+                return Err(AdapterError::new(
+                    "invalid_request",
+                    format!("open_notice.kind must be {CHECK_STAGNATION_KIND:?}, got {kind:?}"),
+                ));
+            }
+        }
+        if let Some(lane) = notice.lane.as_deref() {
+            if lane == "done" {
+                return Err(AdapterError::new(
+                    "invalid_request",
+                    "open_notice.lane must not be \"done\"",
+                ));
+            }
+        }
+    }
     let open_notice = request.open_notice.map(|n| OpenStagnationNotice {
         task_id: n.task_id,
         request: n.request,
@@ -1333,7 +1355,6 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             task_id,
             oldest_task_id,
             request,
-            remaining,
             request_changed,
         } => json!({
             "ok": true,
@@ -1342,7 +1363,6 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             "task_id": task_id,
             "oldest_task_id": oldest_task_id,
             "request": request,
-            "remaining": remaining,
             "request_changed": request_changed,
         }),
         StagnationDecision::Suppressed {
@@ -2592,6 +2612,7 @@ mod tests {
         assert_eq!(updated["action"], "updated");
         assert_eq!(updated["task_id"], "notice-1");
         assert_eq!(updated["request_changed"], true);
+        assert!(updated.get("remaining").is_none());
 
         let mut unchanged_req = updated_req.clone();
         unchanged_req["now_ts"] = json!(1700000001.5);
@@ -2599,6 +2620,16 @@ mod tests {
         let unchanged = run_str(&unchanged_req.to_string()).unwrap();
         assert_eq!(unchanged["action"], "updated");
         assert_eq!(unchanged["request_changed"], false);
+        assert!(unchanged.get("remaining").is_none());
+
+        // Optional open_notice.kind / lane accept matching open stagnation values.
+        let mut explicit_open_notice_meta = updated_req.clone();
+        explicit_open_notice_meta["open_notice"]["kind"] = json!("stagnation");
+        explicit_open_notice_meta["open_notice"]["lane"] = json!("doing");
+        assert_eq!(
+            run_str(&explicit_open_notice_meta.to_string()).unwrap()["action"],
+            "updated"
+        );
 
         // 3. suppressed & unparseable last_done_at fallback
         let mut suppressed_req = base_req.clone();
@@ -2706,6 +2737,68 @@ mod tests {
                 run_str(raw).unwrap_err().code,
                 "invalid_request",
                 "expected invalid_request for {raw}"
+            );
+        }
+
+        // F1 / F2 adapter fail-closed checks: open_notice.kind/lane, snapshot
+        // inconsistency, duplicate candidate task_id, and out-of-range now_ts.
+        let mut bad_notice_kind = updated_req.clone();
+        bad_notice_kind["open_notice"]["kind"] = json!("event");
+        assert_eq!(
+            run_str(&bad_notice_kind.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut bad_notice_lane = updated_req.clone();
+        bad_notice_lane["open_notice"]["lane"] = json!("done");
+        assert_eq!(
+            run_str(&bad_notice_lane.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut bad_notice_empty_id = updated_req.clone();
+        bad_notice_empty_id["open_notice"]["task_id"] = json!("");
+        assert_eq!(
+            run_str(&bad_notice_empty_id.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut dup_cand_req = base_req.clone();
+        dup_cand_req["candidates"] = json!([base_req["candidates"][0], base_req["candidates"][0]]);
+        assert_eq!(
+            run_str(&dup_cand_req.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut open_stag_without_notice = base_req.clone();
+        open_stag_without_notice["candidates"] = json!([
+            base_req["candidates"][0],
+            {
+                "task_id": "stag-1",
+                "kind": "stagnation",
+                "lane": "todo",
+                "created_at": "2023-11-14T22:00:00.000000+00:00"
+            }
+        ]);
+        assert_eq!(
+            run_str(&open_stag_without_notice.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut notice_matches_event = updated_req.clone();
+        notice_matches_event["open_notice"]["task_id"] = json!("old-event");
+        assert_eq!(
+            run_str(&notice_matches_event.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        for bad_now in [-62_135_596_801.0, 253_402_300_800.0, 1.7e12] {
+            let mut oor_req = base_req.clone();
+            oor_req["now_ts"] = json!(bad_now);
+            assert_eq!(
+                run_str(&oor_req.to_string()).unwrap_err().code,
+                "invalid_request",
+                "expected invalid_request for now_ts={bad_now}"
             );
         }
     }

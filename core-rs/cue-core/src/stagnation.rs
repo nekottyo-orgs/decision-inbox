@@ -15,10 +15,11 @@
 //!   maps it to `since_done = None` (no done notice) so notifications are never
 //!   silently dropped on corrupted `done` timestamps, matching `app.py`.
 //! - When an open notice exists and `age > threshold`, `Updated` returns the new
-//!   `request`, `remaining`, and `request_changed`. The glue layer must only
+//!   `request` and `request_changed` (never `remaining`). The glue layer must only
 //!   update `tasks.request` and `tasks.updated_at` (via `timestamp_after`) when
 //!   `request_changed` is `true`, and must never overwrite `tasks.remaining`.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::commit::{truncate_chars, TASK_LIMIT_REQUEST};
@@ -44,6 +45,12 @@ pub const TASK_LIMIT_REMAINING: usize = 2000;
 /// `2^63` is exact in IEEE-754 `f64`. Any finite `f64 >= TWO_POW_63` is strictly
 /// greater than `i64::MAX`, whereas `(i64::MAX as f64)` rounds up to `2^63`.
 const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// Minimum UTC epoch seconds accepted by Python `datetime.fromtimestamp` (`0001-01-01T00:00:00Z`).
+pub const MIN_UTC_TIMESTAMP_SECONDS: f64 = -62_135_596_800.0;
+
+/// Exclusive upper bound for UTC epoch seconds accepted by Python `datetime.fromtimestamp` (`10000-01-01T00:00:00Z`).
+pub const MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE: f64 = 253_402_300_800.0;
 
 /// Core action corresponding to `TaskStagnation.Action` in `proofs/TaskStagnation.lean`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +157,6 @@ pub enum StagnationDecision {
         task_id: String,
         oldest_task_id: String,
         request: String,
-        remaining: String,
         request_changed: bool,
     },
     Suppressed {
@@ -181,13 +187,21 @@ impl StagnationDecision {
 pub enum StagnationError {
     InvalidThreshold { value: i64 },
     NonFiniteNumber { field: &'static str },
+    TimestampOutOfRange { field: &'static str },
+    DuplicateCandidateTaskId { task_id: String },
+    InvalidOpenNotice { detail: &'static str },
+    InconsistentSnapshot { detail: &'static str },
 }
 
 impl StagnationError {
     pub fn code(&self) -> &'static str {
         match self {
             StagnationError::InvalidThreshold { .. } => "invalid_threshold",
-            StagnationError::NonFiniteNumber { .. } => "invalid_request",
+            StagnationError::NonFiniteNumber { .. }
+            | StagnationError::TimestampOutOfRange { .. }
+            | StagnationError::DuplicateCandidateTaskId { .. }
+            | StagnationError::InvalidOpenNotice { .. }
+            | StagnationError::InconsistentSnapshot { .. } => "invalid_request",
         }
     }
 }
@@ -201,6 +215,18 @@ impl fmt::Display for StagnationError {
             StagnationError::NonFiniteNumber { field } => {
                 write!(f, "non-finite number for field {field:?}")
             }
+            StagnationError::TimestampOutOfRange { field } => {
+                write!(f, "timestamp out of UTC datetime range for field {field:?}")
+            }
+            StagnationError::DuplicateCandidateTaskId { task_id } => {
+                write!(f, "duplicate candidate task_id {task_id:?}")
+            }
+            StagnationError::InvalidOpenNotice { detail } => {
+                write!(f, "invalid open_notice: {detail}")
+            }
+            StagnationError::InconsistentSnapshot { detail } => {
+                write!(f, "inconsistent stagnation snapshot: {detail}")
+            }
         }
     }
 }
@@ -210,6 +236,9 @@ impl std::error::Error for StagnationError {}
 /// Exact comparison `age > config.threshold_seconds` matching Python `float > int`
 /// semantics (strict exceedance; `age == threshold` returns `false`) and failing
 /// closed on non-finite values.
+///
+/// Precondition: callers must ensure `config.threshold_seconds >= 1`
+/// (enforced by [`decide`] and [`detect_task_stagnation`]).
 pub fn is_exceeded(config: &TaskStagnationConfig, age: f64) -> bool {
     if !age.is_finite() || age <= 0.0 {
         return false;
@@ -224,14 +253,18 @@ pub fn is_exceeded(config: &TaskStagnationConfig, age: f64) -> bool {
 
 /// Exact comparison `elapsed < config.threshold_seconds` for renotify suppression.
 ///
+/// Precondition: callers must ensure `config.threshold_seconds >= 1`
+/// (enforced by [`decide`] and [`detect_task_stagnation`]).
+///
 /// `since_done == None` (no done notice, or unparseable `last_done_at` mapped by
-/// `detect_task_stagnation`) returns `false` so notifications are not suppressed.
+/// `detect_task_stagnation`) and non-finite values return `false` so notifications
+/// are not silently dropped.
 pub fn within_renotify(config: &TaskStagnationConfig, since_done: Option<f64>) -> bool {
     let Some(elapsed) = since_done else {
         return false;
     };
     if !elapsed.is_finite() {
-        return elapsed.is_infinite() && elapsed.is_sign_negative();
+        return false;
     }
     if elapsed < 0.0 {
         return true;
@@ -318,11 +351,9 @@ pub fn select_oldest_candidate(
 }
 
 fn format_age_seconds(age: f64) -> String {
-    if age < TWO_POW_63 {
-        (age.trunc() as i64).to_string()
-    } else {
-        format!("{:.0}", age.trunc())
-    }
+    // Both `now_ts` and parsed `created_at` are bounded to UTC `0001..9999`,
+    // so `0 < age <= 315_537_897_600 < i64::MAX` whenever formatting runs.
+    (age.trunc() as i64).to_string()
 }
 
 /// Build the 5-line stagnation `request` body (NUL stripped, truncated to 1000 code points).
@@ -354,6 +385,51 @@ pub fn build_stagnation_remaining(
     truncate_chars(&raw, TASK_LIMIT_REMAINING)
 }
 
+fn validate_snapshot(input: &DetectStagnationInput<'_>) -> Result<(), StagnationError> {
+    if let Some(notice) = input.open_notice {
+        if notice.task_id.is_empty() || notice.task_id.contains('\0') {
+            return Err(StagnationError::InvalidOpenNotice {
+                detail: "task_id must be non-empty without NUL",
+            });
+        }
+    }
+
+    let mut by_task_id: HashMap<&str, &StagnationCandidate> =
+        HashMap::with_capacity(input.candidates.len());
+    let mut has_open_stagnation_row = false;
+    for candidate in input.candidates {
+        if by_task_id
+            .insert(candidate.task_id.as_str(), candidate)
+            .is_some()
+        {
+            return Err(StagnationError::DuplicateCandidateTaskId {
+                task_id: candidate.task_id.clone(),
+            });
+        }
+        if candidate.kind == CHECK_STAGNATION_KIND && candidate.lane != "done" {
+            has_open_stagnation_row = true;
+        }
+    }
+
+    if has_open_stagnation_row && input.open_notice.is_none() {
+        return Err(StagnationError::InconsistentSnapshot {
+            detail: "candidates contain an open stagnation notice but open_notice is None",
+        });
+    }
+
+    if let Some(notice) = input.open_notice {
+        if let Some(row) = by_task_id.get(notice.task_id.as_str()) {
+            if row.kind != CHECK_STAGNATION_KIND || row.lane == "done" {
+                return Err(StagnationError::InconsistentSnapshot {
+                    detail: "open_notice.task_id matches a candidate row that is not an open stagnation notice",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Decide the full C10 stagnation action and payload from a pure snapshot.
 pub fn detect_task_stagnation(
     input: &DetectStagnationInput<'_>,
@@ -366,6 +442,12 @@ pub fn detect_task_stagnation(
     if !input.now_ts.is_finite() {
         return Err(StagnationError::NonFiniteNumber { field: "now_ts" });
     }
+    if input.now_ts < MIN_UTC_TIMESTAMP_SECONDS
+        || input.now_ts >= MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE
+    {
+        return Err(StagnationError::TimestampOutOfRange { field: "now_ts" });
+    }
+    validate_snapshot(input)?;
     if !input.config.enabled {
         return Ok(StagnationDecision::Disabled);
     }
@@ -430,13 +512,11 @@ pub fn detect_task_stagnation(
                 &age_str,
                 total,
             );
-            let remaining = build_stagnation_remaining(&oldest.task_id, &age_str, total);
             let request_changed = open.request != request;
             Ok(StagnationDecision::Updated {
                 task_id: open.task_id.clone(),
                 oldest_task_id: oldest.task_id.clone(),
                 request,
-                remaining,
                 request_changed,
             })
         }
@@ -755,11 +835,15 @@ mod tests {
             CHECK_STAGNATION_KIND,
             "todo",
         )];
+        let open = OpenStagnationNotice {
+            task_id: "old-notice".to_string(),
+            request: String::new(),
+        };
         let res = detect_task_stagnation(&DetectStagnationInput {
             config: &c,
             now_ts: NOW_F64,
             candidates: &candidates,
-            open_notice: None,
+            open_notice: Some(&open),
             last_done_at: None,
         })
         .unwrap();
@@ -858,13 +942,11 @@ mod tests {
                 task_id,
                 oldest_task_id,
                 request,
-                remaining,
                 request_changed,
             } => {
                 assert_eq!(task_id, "notice-1");
                 assert_eq!(oldest_task_id, "old-event");
                 assert!(request.contains("age_seconds=7202"));
-                assert_eq!(remaining, "oldest=old-event age=7202s todo=1");
                 assert!(request_changed);
             }
             other => panic!("expected Updated, got {other:?}"),
@@ -973,9 +1055,35 @@ mod tests {
             request: "old".to_string(),
         };
 
+        // Without open_notice, done_at + 7199 is within interval (Suppressed)
+        // and done_at + 7200 is at/past interval (Created).
+        let suppressed_without_open = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: (done_at + 7199) as f64,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: Some(&done_iso),
+        })
+        .unwrap();
+        assert!(matches!(
+            suppressed_without_open,
+            StagnationDecision::Suppressed { .. }
+        ));
+        let created_at_boundary = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: (done_at + 7200) as f64,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: Some(&done_iso),
+        })
+        .unwrap();
+        assert!(matches!(created_at_boundary, StagnationDecision::Created { .. }));
+
+        // With open_notice, even within the renotify interval (done_at + 7199),
+        // updating the existing notice takes precedence.
         let updated = detect_task_stagnation(&DetectStagnationInput {
             config: &c,
-            now_ts: (done_at + 7201) as f64,
+            now_ts: (done_at + 7199) as f64,
             candidates: &candidates,
             open_notice: Some(&open),
             last_done_at: Some(&done_iso),
@@ -1453,6 +1561,306 @@ mod tests {
                 }
             );
             assert!(!is_exceeded(&ok_cfg, non_finite));
+            assert!(!within_renotify(&ok_cfg, Some(non_finite)));
         }
+    }
+
+    #[test]
+    fn c10_rejects_inconsistent_snapshot_fail_closed() {
+        let c = cfg(true, 100);
+
+        // 1. Duplicate task_id in candidates.
+        let dup_candidates = [
+            cand("dup-id", NOW_I64 - 200, "event", "todo"),
+            cand("dup-id", NOW_I64 - 300, "fault", "done"),
+        ];
+        let dup_err = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &dup_candidates,
+            open_notice: None,
+            last_done_at: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            dup_err,
+            StagnationError::DuplicateCandidateTaskId {
+                task_id: "dup-id".to_string()
+            }
+        );
+        assert_eq!(dup_err.code(), "invalid_request");
+
+        // 2. open_notice with empty or NUL-containing task_id.
+        let valid_cands = [cand("old-event", NOW_I64 - 200, "event", "todo")];
+        for bad_id in ["", "bad\0id", "\0"] {
+            let bad_notice = OpenStagnationNotice {
+                task_id: bad_id.to_string(),
+                request: "req".to_string(),
+            };
+            let err = detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &valid_cands,
+                open_notice: Some(&bad_notice),
+                last_done_at: None,
+            })
+            .unwrap_err();
+            assert!(matches!(err, StagnationError::InvalidOpenNotice { .. }));
+            assert_eq!(err.code(), "invalid_request");
+        }
+
+        // 3. candidates contains an incomplete stagnation notice while open_notice is None.
+        for open_lane in ["todo", "doing", "blocked"] {
+            let mixed_cands = [
+                cand("old-event", NOW_I64 - 200, "event", "todo"),
+                cand("open-stag", NOW_I64 - 50, CHECK_STAGNATION_KIND, open_lane),
+            ];
+            let err = detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &mixed_cands,
+                open_notice: None,
+                last_done_at: None,
+            })
+            .unwrap_err();
+            assert!(matches!(err, StagnationError::InconsistentSnapshot { .. }));
+            assert_eq!(err.code(), "invalid_request");
+        }
+
+        // 4. open_notice.task_id matches a candidate row whose kind != "stagnation" or lane == "done".
+        for (kind, lane) in [
+            ("event", "todo"),
+            ("fault", "doing"),
+            (CHECK_STAGNATION_KIND, "done"),
+        ] {
+            let mismatched = [cand("target-id", NOW_I64 - 200, kind, lane)];
+            let notice = OpenStagnationNotice {
+                task_id: "target-id".to_string(),
+                request: "req".to_string(),
+            };
+            let err = detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &mismatched,
+                open_notice: Some(&notice),
+                last_done_at: None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, StagnationError::InconsistentSnapshot { .. }),
+                "expected InconsistentSnapshot for kind={kind} lane={lane}"
+            );
+            assert_eq!(err.code(), "invalid_request");
+        }
+
+        // Inconsistent snapshot also fails closed when disabled.
+        let disabled = cfg(false, 100);
+        assert!(detect_task_stagnation(&DetectStagnationInput {
+            config: &disabled,
+            now_ts: NOW_F64,
+            candidates: &dup_candidates,
+            open_notice: None,
+            last_done_at: None,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn c10_accepts_consistent_prefiltered_and_unfiltered_snapshots() {
+        let c = cfg(true, 100);
+        let notice = OpenStagnationNotice {
+            task_id: "notice-1".to_string(),
+            request: "old".to_string(),
+        };
+
+        // Pre-filtered candidates (no stagnation row) + open_notice is valid.
+        let prefiltered = [cand("old-event", NOW_I64 - 200, "event", "todo")];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &prefiltered,
+                open_notice: Some(&notice),
+                last_done_at: None,
+            })
+            .unwrap(),
+            StagnationDecision::Updated { ref task_id, .. } if task_id == "notice-1"
+        ));
+
+        // Unfiltered candidates (matching open stagnation notice + candidate) + open_notice is valid.
+        let unfiltered = [
+            cand("old-event", NOW_I64 - 200, "event", "todo"),
+            cand("notice-1", NOW_I64 - 50, CHECK_STAGNATION_KIND, "doing"),
+        ];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &unfiltered,
+                open_notice: Some(&notice),
+                last_done_at: None,
+            })
+            .unwrap(),
+            StagnationDecision::Updated { ref task_id, .. } if task_id == "notice-1"
+        ));
+
+        // Done stagnation row in candidates + open_notice: None is valid.
+        let with_done_notice = [
+            cand("old-event", NOW_I64 - 200, "event", "todo"),
+            cand("old-done-notice", NOW_I64 - 500, CHECK_STAGNATION_KIND, "done"),
+        ];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &with_done_notice,
+                open_notice: None,
+                last_done_at: None,
+            })
+            .unwrap(),
+            StagnationDecision::Created { .. }
+        ));
+    }
+
+    #[test]
+    fn c10_enforces_now_ts_utc_datetime_range_boundaries() {
+        let c = cfg(true, 100);
+
+        // Exact lower bound (-62_135_596_800.0 = 0001-01-01T00:00:00Z) is accepted.
+        assert_eq!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: MIN_UTC_TIMESTAMP_SECONDS,
+                candidates: &[],
+                open_notice: None,
+                last_done_at: None,
+            })
+            .unwrap(),
+            StagnationDecision::None {
+                reason: StagnationNoneReason::NoCandidates,
+                oldest_task_id: None,
+            }
+        );
+
+        // Just below lower bound is rejected.
+        let just_below_min = f64::from_bits(MIN_UTC_TIMESTAMP_SECONDS.to_bits() + 1);
+        assert!(just_below_min < MIN_UTC_TIMESTAMP_SECONDS);
+        for bad_low in [just_below_min, MIN_UTC_TIMESTAMP_SECONDS - 1.0, -1e12] {
+            let err = detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: bad_low,
+                candidates: &[],
+                open_notice: None,
+                last_done_at: None,
+            })
+            .unwrap_err();
+            assert_eq!(
+                err,
+                StagnationError::TimestampOutOfRange { field: "now_ts" },
+                "expected TimestampOutOfRange for {bad_low}"
+            );
+            assert_eq!(err.code(), "invalid_request");
+        }
+
+        // Just below exclusive upper bound (< 253_402_300_800.0) is accepted.
+        let just_below_max = f64::from_bits(MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE.to_bits() - 1);
+        assert!(just_below_max < MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE);
+        let min_cand = [StagnationCandidate {
+            task_id: "ancient".to_string(),
+            kind: "event".to_string(),
+            lane: "todo".to_string(),
+            created_at: "0001-01-01T00:00:00.000000+00:00".to_string(),
+        }];
+        match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: just_below_max,
+            candidates: &min_cand,
+            open_notice: None,
+            last_done_at: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => {
+                assert!(task.request.contains("age_seconds=315537897600\n"));
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+
+        // Exact exclusive upper bound and millisecond-epoch values are rejected.
+        for bad_high in [MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, 1.7e12] {
+            let err = detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: bad_high,
+                candidates: &[],
+                open_notice: None,
+                last_done_at: None,
+            })
+            .unwrap_err();
+            assert_eq!(
+                err,
+                StagnationError::TimestampOutOfRange { field: "now_ts" },
+                "expected TimestampOutOfRange for {bad_high}"
+            );
+            assert_eq!(err.code(), "invalid_request");
+        }
+    }
+
+    #[test]
+    fn c10_numeric_boundary_mutations_caught() {
+        // 1. Fractional exceedance just above integer threshold.
+        let c = cfg(true, 100);
+        assert!(!is_exceeded(&c, 100.0));
+        assert!(is_exceeded(&c, 100.000001));
+        assert!(is_exceeded(&c, 100.1));
+        let candidates = [cand("t1", NOW_I64 - 100, "event", "todo")];
+        match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64 + 0.1,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => {
+                assert!(task.request.contains("age_seconds=100\n"));
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+
+        // 2. Negative elapsed (future last_done_at) suppresses.
+        assert!(within_renotify(&c, Some(-1.0)));
+        assert!(within_renotify(&c, Some(-0.000001)));
+        let future_done = iso_utc_from_epoch(NOW_I64 + 10);
+        let old_cands = [cand("t1", NOW_I64 - 200, "event", "todo")];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &old_cands,
+                open_notice: None,
+                last_done_at: Some(&future_done),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed { .. }
+        ));
+
+        // 3. Rounding direction at 2^53 + 1: ((1i64 << 53) + 1) as f64 rounds down to 2^53,
+        // so naive `elapsed < (threshold as f64)` would wrongly return false for 2^53.
+        let large_cfg = cfg(true, (1i64 << 53) + 1);
+        let two_pow_53: f64 = 9_007_199_254_740_992.0;
+        let two_pow_53_plus_2: f64 = 9_007_199_254_740_994.0;
+        assert!(within_renotify(&large_cfg, Some(two_pow_53)));
+        assert!(!within_renotify(&large_cfg, Some(two_pow_53_plus_2)));
+        assert_eq!(
+            decide(
+                &large_cfg,
+                Some(two_pow_53_plus_2),
+                false,
+                Some(two_pow_53)
+            )
+            .unwrap(),
+            StagnationCoreAction::Suppress
+        );
     }
 }
