@@ -217,23 +217,27 @@ class CoreEngineConfigTests(unittest.TestCase):
         with self.assertRaises(app.CheckConfigError):
             app.load_and_validate_checks_config(fifo_strict)
 
-        # Even if path is swapped to a FIFO after path.is_file() probe (TOCTOU), strict loader must not block
+        # Even if path is swapped to a FIFO after git checkout/status checks and before strict read, strict loader must not block
         swap_code = """
 import os, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import app
 cfg = pathlib.Path(sys.argv[2])
-orig = pathlib.Path.is_file
-def swapped(p):
-    ok = orig(p)
-    if p == cfg and ok:
+orig_git = app._run_git_checked
+def swapped_git(args, *a, **kw):
+    out = orig_git(args, *a, **kw)
+    if args and args[0] == 'status':
         cfg.unlink()
         os.mkfifo(cfg)
-    return ok
-pathlib.Path.is_file = swapped
+    return out
+app._run_git_checked = swapped_git
 try:
     app.load_and_validate_checks_config(cfg)
-except app.CheckConfigError:
+except app.CheckConfigError as exc:
+    msg = str(exc)
+    if 'checks.toml の読み込みに失敗しました' not in msg or 'not a regular file' not in msg:
+        sys.stderr.write(f'unexpected CheckConfigError: {msg}\\n')
+        sys.exit(2)
     sys.exit(0)
 sys.exit(1)
 """
@@ -416,10 +420,12 @@ sys.exit(0)
         )
         os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stub)
         large_payload = {'op': 'due_info', 'pad': 'x' * (512 * 1024)}
-        timeout_val = 0.4
+        timeout_val = 0.6
         t0 = time.monotonic()
-        with self.assertRaises(app.CoreAdapterError):
+        with self.assertRaises(app.CoreAdapterError) as ctx:
             app._invoke_core_adapter(large_payload, op='due_info', timeout=timeout_val)
+        self.assertIs(type(ctx.exception), app.CoreAdapterError)
+        self.assertIn('kept stdin/stdout/stderr open after process exit', str(ctx.exception))
         elapsed = time.monotonic() - t0
         self.assertLessEqual(elapsed, timeout_val + 0.05, f'elapsed {elapsed:.3f}s exceeded real_deadline + 50ms')
         self.assertTrue(pid_file.exists())
@@ -978,7 +984,8 @@ elif op == 'select_prune_targets':
         self._install_stub(custom_handlers={
             'check_list_data': {'ok': True, 'op': 'check_list_data', 'table_present': True, 'checks': []},
             'check_status_data': {
-                'ok': True, 'op': 'check_status_data', 'last_ok_tick_at': None, 'recent_ticks': [],
+                'ok': True, 'op': 'check_status_data', 'tick_summary_applied': True,
+                'last_ok_tick_at': None, 'recent_ticks': [],
                 'running_leftover_count': 0, 'running_in_progress_count': 0, 'unnotified_tasks': 0,
                 'last_completed_wake_failed': None, 'checks_deferred_24h': {'total': 0, 'ticks': 0},
                 'events_deferred_24h': 0, 'max_overdue_sec': 0.0, 'max_overdue_check': None,
@@ -1651,7 +1658,8 @@ elif op == 'finalize_tick':
 
         # 3. check_status_data missing last_ok_tick_at or bad recent_ticks element, check_list_data shallow item, validate_config bad env/interval/timeout
         valid_status = {
-            'ok': True, 'op': 'check_status_data', 'last_ok_tick_at': None, 'recent_ticks': [],
+            'ok': True, 'op': 'check_status_data', 'tick_summary_applied': True,
+            'last_ok_tick_at': None, 'recent_ticks': [],
             'running_leftover_count': 0, 'running_in_progress_count': 0, 'unnotified_tasks': 0,
             'last_completed_wake_failed': None, 'checks_deferred_24h': {'total': 0, 'ticks': 0},
             'events_deferred_24h': 0, 'max_overdue_sec': 0.0, 'max_overdue_check': None,
@@ -2869,6 +2877,73 @@ elif op == 'finalize_tick':
             self.assertEqual([r[0] for r in conn.execute('SELECT run_id FROM check_run_events ORDER BY run_id')], [22, 23])
             self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_ticks ORDER BY id')], [2, 3])
 
+    def test_s1_check_status_data_rejects_old_adapter_without_tick_summary_applied(self):
+        app.ensure_check_schema(self.db)
+        now_ts = 1_700_000_000.0
+        with sqlite3.connect(self.db) as conn, conn:
+            for idx in range(1, 31):
+                ts = app._iso_utc(now_ts - 3600 + idx)
+                conn.execute(
+                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, ?, ?, ?, ?, 0)",
+                    (idx, ts, ts, 'ok' if idx == 1 else 'failed', 2 if idx == 2 else 0, 0, 1 if idx == 3 else 0),
+                )
+
+        # Old adapter response omitting `tick_summary_applied` (or setting it to False) must fail closed
+        base_old_resp = {
+            'ok': True,
+            'op': 'check_status_data',
+            'last_ok_tick_at': None,
+            'recent_ticks': [],
+            'running_leftover_count': 0,
+            'running_in_progress_count': 0,
+            'unnotified_tasks': 0,
+            'last_completed_wake_failed': 0,
+            'checks_deferred_24h': {'total': 0, 'ticks': 0},
+            'events_deferred_24h': 0,
+            'max_overdue_sec': 0.0,
+            'max_overdue_check': None,
+        }
+        for bad_resp in (
+            base_old_resp,
+            dict(base_old_resp, tick_summary_applied=False),
+            dict(base_old_resp, tick_summary_applied=1),
+        ):
+            self._install_stub(custom_handlers={'check_status_data': bad_resp})
+            with self.assertRaises(app.CoreAdapterError):
+                app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
+
+    def test_c1_select_due_checks_deadline_expired_during_batch_build_falls_back_before_entry_size_error(self):
+        app.ensure_check_schema(self.db)
+        oversized_name = 'x' * 1_100_000
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')",
+                (oversized_name,),
+            )
+        checks_cfg = [{
+            'name': oversized_name, 'interval': 60.0, 'timeout': 10.0,
+            'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0,
+        }]
+        clock = FakeClock(mono=100.0)
+        orig_dumps = app.json.dumps
+        dump_calls = [0]
+
+        def expire_during_encode(*args, **kwargs):
+            dump_calls[0] += 1
+            if dump_calls[0] == 2:
+                clock.advance(2.0)  # expire deadline (100.5) while encoding the oversized entry
+            return orig_dumps(*args, **kwargs)
+
+        invoke_calls = []
+        with mock.patch.object(app.json, 'dumps', side_effect=expire_during_encode), \
+                mock.patch.object(app, '_invoke_core_adapter', side_effect=lambda *a, **kw: invoke_calls.append(a)):
+            due = app.select_due_checks(
+                self.db, checks_cfg, 1_700_000_000.0,
+                deadline=100.5, mono_fn=clock.monotonic, engine='rust',
+            )
+        self.assertEqual(invoke_calls, [])
+        self.assertEqual([d['name'] for d in due], [oversized_name])
+
 
 
 class CoreEngineRealAdapterIntegrationTests(unittest.TestCase):
@@ -3344,6 +3419,33 @@ if 'build' in sys.argv:
                 raise app.CoreAdapterTimeoutError('prune timed out at deadline')
             if payload.get('op') == 'finalize_tick':
                 finalize_calls.append(kw['timeout'])
+                return {
+                    'ok': True,
+                    'op': 'finalize_tick',
+                    'tick_update': {
+                        'tick_id': payload['tick_id'],
+                        'finished_at': payload['finished_at'],
+                        'status': payload['proposed_status'],
+                        'wake_failed': payload['wake_failed'],
+                        'unnotified_tasks': payload['unnotified_tasks'],
+                        'checks_deferred': payload['checks_deferred'],
+                    },
+                    'result_body': {
+                        'tick_id': payload['tick_id'],
+                        'status': payload['proposed_status'],
+                        'started_at': payload['started_at'],
+                        'finished_at': payload['finished_at'],
+                        'wake_failed': payload['wake_failed'],
+                        'unnotified_tasks': payload['unnotified_tasks'],
+                        'checks_deferred': payload['checks_deferred'],
+                    },
+                    'exit_code': payload['proposed_exit_code'],
+                    'end_wake_truncated': False,
+                    'otel': {
+                        'status': payload['proposed_status'],
+                        'duration_sec': payload['elapsed_sec'],
+                    },
+                }
             return orig_invoke(payload, **kw)
 
         with mock.patch.object(app, 'run_check_command', side_effect=slow_cmd), \
@@ -3355,6 +3457,8 @@ if 'build' in sys.argv:
         self.assertEqual((rc, body['status']), (0, 'ok'))
         self.assertEqual(len(prune_calls), 1)
         self.assertEqual(len(finalize_calls), 1)
+        self.assertGreater(finalize_calls[0], 0.0)
+        self.assertLessEqual(finalize_calls[0], 1.0)
         with sqlite3.connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT status FROM check_ticks WHERE id=?', (body['tick_id'],)).fetchone()[0], 'ok')
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs WHERE tick_id=999').fetchone()[0], 1)
@@ -4319,6 +4423,44 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         self.assertEqual(bnd_sizes[0][1], limit)
         self.assertLess(bnd_sizes[0][1], 1024 * 1024)
         self.assertEqual([d['name'] for d in bnd_rs], [d['name'] for d in bnd_py])
+
+    def test_s1_check_status_data_real_adapter_tick_summary_applied_and_no_summary_compat(self):
+        app.ensure_check_schema(self.db)
+        now_ts = 1_700_000_000.0
+        with sqlite3.connect(self.db) as conn, conn:
+            rows = []
+            for idx in range(1, 31):
+                ts = app._iso_utc(now_ts - 3600 + idx)
+                status = 'ok' if idx == 1 else ('running' if idx == 2 else 'failed')
+                wf = 3 if idx == 3 else 0
+                deferred = 4 if idx == 4 else 0
+                rows.append((idx, ts, None if status == 'running' else ts, status, wf, 0, deferred, 0))
+            conn.executemany(
+                'INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+                rows,
+            )
+
+        raw_responses = []
+        orig_invoke = app._invoke_core_adapter
+
+        def capture_resp(payload, **kw):
+            resp = orig_invoke(payload, **kw)
+            raw_responses.append((payload, resp))
+            return resp
+
+        py_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='python')
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=capture_resp):
+            rs_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(rs_status, py_status)
+        self.assertEqual(len(raw_responses), 1)
+        self.assertIn('tick_summary', raw_responses[0][0])
+        self.assertIs(raw_responses[0][1].get('tick_summary_applied'), True)
+
+        # Reverse direction (old app.py x new adapter: request without tick_summary) still works and omits tick_summary_applied
+        no_summary_req = {k: v for k, v in raw_responses[0][0].items() if k != 'tick_summary'}
+        no_summary_resp = orig_invoke(no_summary_req, op='check_status_data')
+        self.assertTrue(no_summary_resp['ok'])
+        self.assertNotIn('tick_summary_applied', no_summary_resp)
 
 
 

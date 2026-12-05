@@ -826,6 +826,14 @@ pub fn aggregate_check_status_with_summary(
                 detail: "running_in_progress_count must be 0 or 1",
             });
         }
+        if (summary.checks_deferred_24h.ticks == 0 && summary.checks_deferred_24h.total > 0)
+            || (summary.checks_deferred_24h.ticks > 0
+                && summary.checks_deferred_24h.total < summary.checks_deferred_24h.ticks as u64)
+        {
+            return Err(FinalizeError::InconsistentFinalizeState {
+                detail: "checks_deferred_24h total and ticks are inconsistent",
+            });
+        }
     }
 
     let cutoff_ts = round_ts_micros_ties_even(input.now_ts - STATUS_RECENT_WINDOW_SECONDS);
@@ -900,6 +908,79 @@ pub fn aggregate_check_status_with_summary(
             .collect();
 
         if let Some(summary) = tick_summary {
+            if parsed_ticks.is_empty() {
+                if summary.last_ok_tick_at.is_some()
+                    || summary.running_leftover_count > 0
+                    || summary.running_in_progress_count > 0
+                    || summary.last_completed_wake_failed.is_some()
+                    || summary.checks_deferred_24h.total > 0
+                    || summary.checks_deferred_24h.ticks > 0
+                {
+                    return Err(FinalizeError::InconsistentFinalizeState {
+                        detail: "tick_summary must be empty when check_ticks is empty",
+                    });
+                }
+            } else {
+                if let Some((latest_holder, _)) = parsed_ticks
+                    .iter()
+                    .filter(|(t, _)| t.status != "skipped")
+                    .max_by_key(|(t, _)| t.id)
+                {
+                    let expected_in_progress = usize::from(latest_holder.status == "running");
+                    if summary.running_in_progress_count != expected_in_progress {
+                        return Err(FinalizeError::InconsistentFinalizeState {
+                            detail: "tick_summary.running_in_progress_count contradicts check_ticks",
+                        });
+                    }
+                    let leftover_in_ticks = parsed_ticks
+                        .iter()
+                        .filter(|(t, _)| t.status == "running" && t.id < latest_holder.id)
+                        .count();
+                    if summary.running_leftover_count < leftover_in_ticks {
+                        return Err(FinalizeError::InconsistentFinalizeState {
+                            detail: "tick_summary.running_leftover_count is less than leftover running ticks in check_ticks",
+                        });
+                    }
+                }
+                if parsed_ticks.iter().any(|(t, _)| t.status == "ok")
+                    && summary.last_ok_tick_at.is_none()
+                {
+                    return Err(FinalizeError::InconsistentFinalizeState {
+                        detail: "tick_summary.last_ok_tick_at cannot be null when check_ticks contains an ok tick",
+                    });
+                }
+                if parsed_ticks.iter().any(|(t, _)| {
+                    matches!(
+                        t.status.as_str(),
+                        "ok" | "aborted" | "config_error" | "failed"
+                    )
+                }) && summary.last_completed_wake_failed.is_none()
+                {
+                    return Err(FinalizeError::InconsistentFinalizeState {
+                        detail: "tick_summary.last_completed_wake_failed cannot be null when check_ticks contains a completed tick",
+                    });
+                }
+                let mut deferred_total_in_ticks = 0u64;
+                let mut deferred_ticks_in_ticks = 0usize;
+                for (tick, started_ts) in &parsed_ticks {
+                    if *started_ts >= cutoff_ts {
+                        if let Some(deferred) = tick.checks_deferred {
+                            deferred_total_in_ticks =
+                                deferred_total_in_ticks.saturating_add(deferred);
+                            if deferred > 0 {
+                                deferred_ticks_in_ticks += 1;
+                            }
+                        }
+                    }
+                }
+                if summary.checks_deferred_24h.total < deferred_total_in_ticks
+                    || summary.checks_deferred_24h.ticks < deferred_ticks_in_ticks
+                {
+                    return Err(FinalizeError::InconsistentFinalizeState {
+                        detail: "tick_summary.checks_deferred_24h is less than deferred counts in check_ticks",
+                    });
+                }
+            }
             out.last_ok_tick_at = summary.last_ok_tick_at.clone();
             out.running_leftover_count = summary.running_leftover_count;
             out.running_in_progress_count = summary.running_in_progress_count;

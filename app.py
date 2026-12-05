@@ -4345,6 +4345,9 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
                     item_bytes = _json_byte_len(item)
                     single_bytes = header_bytes + item_bytes
                     if single_bytes > CHECK_ADAPTER_STDIN_LIMIT:
+                        if deadline is not None and _select_due_rem() <= 0:
+                            use_local_due = True
+                            break
                         raise CoreAdapterError(
                             f"select_due entry for check {item['name']!r} exceeds adapter stdin limit "
                             f'({single_bytes} > {CHECK_ADAPTER_STDIN_LIMIT} bytes)'
@@ -4364,10 +4367,10 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
                     else:
                         cur_batch.append(item)
                         cur_bytes += needed
-                if cur_batch:
+                if not use_local_due and cur_batch:
                     batches.append(cur_batch)
 
-            for batch in batches:
+            for batch in ([] if use_local_due else batches):
                 adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
                 if deadline is not None:
                     rem = _select_due_rem()
@@ -5458,17 +5461,14 @@ def run_wake_pass(
                         recovery_ids = _adapter_require_list(recovery_obj.get('task_ids'), 'wake_prepare.recovery.task_ids')
                         for idx, tid in enumerate(recovery_ids):
                             _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
-                        if delivery_enabled:
-                            candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
-                            for idx, cand in enumerate(candidates):
-                                _adapter_require_dict(cand, f'wake_prepare.candidates[{idx}]')
-                                _adapter_require_str(cand.get('task_id'), f'wake_prepare.candidates[{idx}].task_id')
-                                _adapter_require_str(cand.get('check_name'), f'wake_prepare.candidates[{idx}].check_name')
-                                _adapter_require_str(cand.get('kind'), f'wake_prepare.candidates[{idx}].kind')
-                                _adapter_require_str(cand.get('skill'), f'wake_prepare.candidates[{idx}].skill')
-                                _adapter_require_str(cand.get('created_at'), f'wake_prepare.candidates[{idx}].created_at')
-                        elif prep.get('candidates') is not None:
-                            raise CoreAdapterError('wake_prepare.candidates: expected null when delivery_enabled=false')
+                        candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
+                        for idx, cand in enumerate(candidates):
+                            _adapter_require_dict(cand, f'wake_prepare.candidates[{idx}]')
+                            _adapter_require_str(cand.get('task_id'), f'wake_prepare.candidates[{idx}].task_id')
+                            _adapter_require_str(cand.get('check_name'), f'wake_prepare.candidates[{idx}].check_name')
+                            _adapter_require_str(cand.get('kind'), f'wake_prepare.candidates[{idx}].kind')
+                            _adapter_require_str(cand.get('skill'), f'wake_prepare.candidates[{idx}].skill')
+                            _adapter_require_str(cand.get('created_at'), f'wake_prepare.candidates[{idx}].created_at')
                 except CoreAdapterError as adapter_error:
                     if not local_recovery_done:
                         _run_local_recovery(connection)
@@ -5485,8 +5485,6 @@ def run_wake_pass(
                 return set(), True, 0
             raise
 
-        if not delivery_enabled:
-            return set(), False, 0
         if budget_exhausted_on_prepare:
             return set(), bool(eligible_ids), 0
 
@@ -6894,6 +6892,20 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             status_payload,
             op='check_status_data',
         )
+        if tick_summary is not None:
+            applied = _adapter_require_bool(
+                _adapter_require_key(resp, 'tick_summary_applied', 'check_status_data'),
+                'check_status_data.tick_summary_applied',
+            )
+            if applied is not True:
+                raise CoreAdapterError('check_status_data.tick_summary_applied: expected true when tick_summary is sent')
+        elif 'tick_summary_applied' in resp:
+            applied = _adapter_require_bool(
+                resp['tick_summary_applied'],
+                'check_status_data.tick_summary_applied',
+            )
+            if applied is not False:
+                raise CoreAdapterError('check_status_data.tick_summary_applied: unexpected true without tick_summary')
         last_ok_tick_at = _adapter_require_key(resp, 'last_ok_tick_at', 'check_status_data')
         if last_ok_tick_at is not None:
             _adapter_require_str(last_ok_tick_at, 'check_status_data.last_ok_tick_at')

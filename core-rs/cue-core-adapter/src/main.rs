@@ -2393,6 +2393,7 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
             .collect()
     });
 
+    let summary_applied = request.tick_summary.is_some();
     let tick_summary = request.tick_summary.map(|s| StatusTickSummary {
         last_ok_tick_at: s.last_ok_tick_at,
         running_leftover_count: s.running_leftover_count,
@@ -2434,7 +2435,7 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
         })
         .collect();
 
-    Ok(json!({
+    let mut resp = json!({
         "ok": true,
         "op": "check_status_data",
         "last_ok_tick_at": status.last_ok_tick_at,
@@ -2450,7 +2451,13 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
         "events_deferred_24h": status.events_deferred_24h,
         "max_overdue_sec": status.max_overdue_sec,
         "max_overdue_check": status.max_overdue_check,
-    }))
+    });
+    if summary_applied {
+        resp.as_object_mut()
+            .expect("check_status_data response must be an object")
+            .insert("tick_summary_applied".to_string(), json!(true));
+    }
+    Ok(resp)
 }
 
 fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
@@ -4671,5 +4678,191 @@ mod tests {
                 other => panic!("expected StdinErr >1 MiB for {base}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn adapter_check_status_data_tick_summary_contract_and_boundaries() {
+        // 1. Valid tick_summary with truncated check_ticks -> ok: true, tick_summary_applied: true,
+        //    and summary values come from tick_summary rather than truncated check_ticks.
+        let ok_req = json!({
+            "op": "check_status_data",
+            "now_ts": 1700000500.0,
+            "limit": 1,
+            "check_ticks": [{
+                "id": 50,
+                "started_at": "2023-11-14T22:21:30+00:00",
+                "finished_at": null,
+                "status": "running",
+                "wake_failed": 0,
+                "unnotified_tasks": 1,
+                "checks_deferred": 2,
+                "wake_disabled": 0
+            }],
+            "tick_summary": {
+                "last_ok_tick_at": "2023-11-14T22:15:00+00:00",
+                "running_leftover_count": 2,
+                "running_in_progress_count": 1,
+                "last_completed_wake_failed": 4,
+                "checks_deferred_24h": {"total": 9, "ticks": 3}
+            },
+            "unnotified_tasks": 1,
+            "check_runs": [],
+            "checks": []
+        });
+        let ok_resp = run_str(&ok_req.to_string()).unwrap();
+        assert_eq!(ok_resp["ok"], true);
+        assert_eq!(ok_resp["tick_summary_applied"], true);
+        assert_eq!(ok_resp["last_ok_tick_at"], "2023-11-14T22:15:00+00:00");
+        assert_eq!(ok_resp["running_leftover_count"], 2);
+        assert_eq!(ok_resp["running_in_progress_count"], 1);
+        assert_eq!(ok_resp["last_completed_wake_failed"], 4);
+        assert_eq!(ok_resp["checks_deferred_24h"], json!({"total": 9, "ticks": 3}));
+
+        // 2. Without tick_summary -> backward compatible, tick_summary_applied omitted.
+        let mut no_sum = ok_req.clone();
+        no_sum.as_object_mut().unwrap().remove("tick_summary");
+        let no_sum_resp = run_str(&no_sum.to_string()).unwrap();
+        assert_eq!(no_sum_resp["ok"], true);
+        assert!(no_sum_resp.get("tick_summary_applied").is_none());
+
+        // 3. Unknown fields in tick_summary and checks_deferred_24h rejected fail-closed.
+        let mut unknown_ts = ok_req.clone();
+        unknown_ts["tick_summary"]["extra"] = json!(1);
+        assert_eq!(run_str(&unknown_ts.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut unknown_def = ok_req.clone();
+        unknown_def["tick_summary"]["checks_deferred_24h"]["extra"] = json!(1);
+        assert_eq!(run_str(&unknown_def.to_string()).unwrap_err().code, "invalid_request");
+
+        // 4. Negative numbers in tick_summary fields rejected fail-closed.
+        for field in [
+            "running_leftover_count",
+            "running_in_progress_count",
+            "last_completed_wake_failed",
+        ] {
+            let mut neg = ok_req.clone();
+            neg["tick_summary"][field] = json!(-1);
+            assert_eq!(
+                run_str(&neg.to_string()).unwrap_err().code,
+                "invalid_request",
+                "negative {field} must fail"
+            );
+        }
+        for def_field in ["total", "ticks"] {
+            let mut neg = ok_req.clone();
+            neg["tick_summary"]["checks_deferred_24h"][def_field] = json!(-1);
+            assert_eq!(
+                run_str(&neg.to_string()).unwrap_err().code,
+                "invalid_request",
+                "negative checks_deferred_24h.{def_field} must fail"
+            );
+        }
+
+        // 5. Missing required fields, invalid timestamp, and running_in_progress_count > 1 rejected.
+        for req_field in [
+            "last_ok_tick_at",
+            "running_leftover_count",
+            "running_in_progress_count",
+            "last_completed_wake_failed",
+            "checks_deferred_24h",
+        ] {
+            let mut missing = ok_req.clone();
+            missing["tick_summary"].as_object_mut().unwrap().remove(req_field);
+            assert_eq!(run_str(&missing.to_string()).unwrap_err().code, "invalid_request");
+        }
+        let mut bad_ts = ok_req.clone();
+        bad_ts["tick_summary"]["last_ok_tick_at"] = json!("not-a-timestamp");
+        assert_eq!(run_str(&bad_ts.to_string()).unwrap_err().code, "invalid_timestamp");
+
+        let mut bad_in_prog = ok_req.clone();
+        bad_in_prog["tick_summary"]["running_in_progress_count"] = json!(2);
+        let err = run_str(&bad_in_prog.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6. Contradictions with check_ticks rejected fail-closed.
+        // 6a. check_ticks: null with tick_summary
+        let mut null_ticks = ok_req.clone();
+        null_ticks["check_ticks"] = Value::Null;
+        let err = run_str(&null_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("check_ticks is None"), "got {}", err.message);
+
+        // 6b. Empty check_ticks: [] with non-empty tick_summary
+        let mut empty_ticks = ok_req.clone();
+        empty_ticks["check_ticks"] = json!([]);
+        let err = run_str(&empty_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("empty"), "got {}", err.message);
+
+        // 6c. Latest non-skipped tick in check_ticks is 'running', but running_in_progress_count is 0
+        let mut mismatch_in_prog_0 = ok_req.clone();
+        mismatch_in_prog_0["tick_summary"]["running_in_progress_count"] = json!(0);
+        let err = run_str(&mismatch_in_prog_0.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6d. Latest non-skipped tick in check_ticks is 'ok', but running_in_progress_count is 1
+        let mut mismatch_in_prog_1 = ok_req.clone();
+        mismatch_in_prog_1["check_ticks"][0]["status"] = json!("ok");
+        mismatch_in_prog_1["check_ticks"][0]["finished_at"] = json!("2023-11-14T22:21:35+00:00");
+        let err = run_str(&mismatch_in_prog_1.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6e. check_ticks contains a leftover running row (id=49 running before id=50 ok) while running_leftover_count is 0
+        let leftover_contradict = json!({
+            "op": "check_status_data",
+            "now_ts": 1700000500.0,
+            "limit": 2,
+            "check_ticks": [
+                {
+                    "id": 49,
+                    "started_at": "2023-11-14T22:20:30+00:00",
+                    "finished_at": null,
+                    "status": "running",
+                    "wake_failed": 0,
+                    "unnotified_tasks": 0,
+                    "checks_deferred": 0,
+                    "wake_disabled": 0
+                },
+                {
+                    "id": 50,
+                    "started_at": "2023-11-14T22:21:30+00:00",
+                    "finished_at": "2023-11-14T22:21:35+00:00",
+                    "status": "ok",
+                    "wake_failed": 0,
+                    "unnotified_tasks": 0,
+                    "checks_deferred": 0,
+                    "wake_disabled": 0
+                }
+            ],
+            "tick_summary": {
+                "last_ok_tick_at": "2023-11-14T22:21:35+00:00",
+                "running_leftover_count": 0,
+                "running_in_progress_count": 0,
+                "last_completed_wake_failed": 0,
+                "checks_deferred_24h": {"total": 0, "ticks": 0}
+            },
+            "unnotified_tasks": 0,
+            "check_runs": [],
+            "checks": []
+        });
+        let err = run_str(&leftover_contradict.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_leftover_count"), "got {}", err.message);
+
+        // 6f. checks_deferred_24h total/ticks mismatch (ticks > total or ticks == 0 && total > 0)
+        let mut def_inconsistent = ok_req.clone();
+        def_inconsistent["tick_summary"]["checks_deferred_24h"] = json!({"total": 1, "ticks": 2});
+        let err = run_str(&def_inconsistent.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("checks_deferred_24h"), "got {}", err.message);
+
+        let mut def_zero_ticks = ok_req.clone();
+        def_zero_ticks["tick_summary"]["checks_deferred_24h"] = json!({"total": 2, "ticks": 0});
+        let err = run_str(&def_zero_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("checks_deferred_24h"), "got {}", err.message);
     }
 }
