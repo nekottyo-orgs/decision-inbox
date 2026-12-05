@@ -196,6 +196,53 @@ class CoreEngineConfigTests(unittest.TestCase):
         unknown_key_toml.write_text('[core_engine]\nc11 = "rust"\nunknown = "rust"\n', encoding='utf-8')
         self.assertEqual(app.load_core_engine_config(unknown_key_toml), expected_python)
 
+    def test_m1_non_regular_config_does_not_block(self):
+        fifo_path = self.root / 'fifo.toml'
+        os.mkfifo(fifo_path)
+        res = subprocess.run(
+            [
+                sys.executable, '-c',
+                'import json, sys; sys.path.insert(0, sys.argv[1]); import app; print(json.dumps(app.load_core_engine_config(sys.argv[2])))',
+                str(ROOT), str(fifo_path),
+            ],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {k: 'python' for k in app.CORE_ENGINE_KEYS})
+
+        # Strict loader also rejects FIFO without blocking
+        self._commit_toml('checks = []\n')
+        fifo_strict = self.repo / 'fifo_strict.toml'
+        os.mkfifo(fifo_strict)
+        with self.assertRaises(app.CheckConfigError):
+            app.load_and_validate_checks_config(fifo_strict)
+
+        # Even if path is swapped to a FIFO after path.is_file() probe (TOCTOU), strict loader must not block
+        swap_code = """
+import os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import app
+cfg = pathlib.Path(sys.argv[2])
+orig = pathlib.Path.is_file
+def swapped(p):
+    ok = orig(p)
+    if p == cfg and ok:
+        cfg.unlink()
+        os.mkfifo(cfg)
+    return ok
+pathlib.Path.is_file = swapped
+try:
+    app.load_and_validate_checks_config(cfg)
+except app.CheckConfigError:
+    sys.exit(0)
+sys.exit(1)
+"""
+        res_strict = subprocess.run(
+            [sys.executable, '-c', swap_code, str(ROOT), str(self.config)],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        self.assertEqual(res_strict.returncode, 0, res_strict.stderr)
+
 
 class CoreAdapterGlueTests(unittest.TestCase):
     def setUp(self):
@@ -348,6 +395,36 @@ sys.exit(0)
         self.assertTrue(pid_stdin_small.exists())
         gc_pid3 = int(pid_stdin_small.read_text(encoding='utf-8').strip())
         self.assertTrue(_wait_pid_stopped(gc_pid3, timeout=2.0), f'grandchild {gc_pid3} holding stdin (small) survived')
+
+    def test_m2_adapter_pipe_join_shares_single_deadline_within_real_deadline(self):
+        pid_file = self.root / 'gc_m2.pid'
+        self.addCleanup(_cleanup_pid_file, pid_file)
+        stub = self.root / 'stub-gc-m2'
+        _write_exec(
+            stub,
+            f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+tmp_pid = {str(pid_file)!r} + '.tmp'
+with open(tmp_pid, 'w', encoding='utf-8') as fh:
+    fh.write(str(proc.pid))
+os.replace(tmp_pid, {str(pid_file)!r})
+sys.stdout.write(json.dumps({{'ok': True, 'op': 'due_info'}}))
+sys.stdout.flush()
+sys.exit(0)
+""",
+        )
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stub)
+        large_payload = {'op': 'due_info', 'pad': 'x' * (512 * 1024)}
+        timeout_val = 0.4
+        t0 = time.monotonic()
+        with self.assertRaises(app.CoreAdapterError):
+            app._invoke_core_adapter(large_payload, op='due_info', timeout=timeout_val)
+        elapsed = time.monotonic() - t0
+        self.assertLessEqual(elapsed, timeout_val + 0.05, f'elapsed {elapsed:.3f}s exceeded real_deadline + 50ms')
+        self.assertTrue(pid_file.exists())
+        gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        self.assertTrue(_wait_pid_stopped(gc_pid, timeout=2.0), f'grandchild {gc_pid} survived')
 
 
 class CoreEngineStubRoutingTests(unittest.TestCase):
@@ -831,7 +908,7 @@ elif op == 'select_prune_targets':
         self.assertIn('wake_plan_delivery', ops)
         self.assertIn('wake_evaluate_pass', ops)
 
-        # 2. Failure in wake_prepare -> wake_failed > 0, no delivery, tick completes ok
+        # 2. Failure in wake_prepare -> pass-level failure (wake_failed=0, truncated warning logged, no delivery, tick completes ok)
         clock.advance(120)
         self.wake_log.unlink(missing_ok=True)
         self.stub_log.unlink(missing_ok=True)
@@ -843,7 +920,8 @@ elif op == 'select_prune_targets':
                 now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=True,
             )
         self.assertEqual((rc_fail, body_fail['status']), (0, 'ok'))
-        self.assertGreaterEqual(body_fail['wake_failed'], 1)
+        self.assertEqual(body_fail['wake_failed'], 0)
+        self.assertIn('warning: check tick wake issue', err_buf.getvalue())
         self.assertIn('wake_prepare', err_buf.getvalue())
         self.assertFalse(self.wake_log.exists())
 
@@ -1651,19 +1729,24 @@ elif op == 'finalize_tick':
             nw = conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0]
         self.assertEqual(nw, 0)
 
-        # Missing adapter + wake_enabled=False: wake_prepare failure is visible in stderr warning
+        # Missing adapter + wake_enabled=False: local recovery runs without calling adapter or recording wake failure
         self._commit_config(
             '[core_engine]\nc11 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute("UPDATE check_tasks SET needs_wake=1 WHERE task_id='t-done'")
         os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(self.root / 'missing-adapter')
         clock = FakeClock()
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf):
             body, rc = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
         self.assertEqual((rc, body['status']), (0, 'ok'))
-        self.assertGreaterEqual(body['wake_failed'], 1)
-        self.assertIn('warning: check tick wake issue', err_buf.getvalue())
+        self.assertEqual(body['wake_failed'], 0)
+        self.assertNotIn('warning: check tick wake issue', err_buf.getvalue())
+        with sqlite3.connect(self.db) as conn:
+            nw2 = conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0]
+        self.assertEqual(nw2, 0)
 
     def test_g8_adapter_rejects_duplicate_json_keys(self):
         stub = self.root / 'dup-key-stub'
@@ -2231,8 +2314,8 @@ elif op == 'finalize_tick':
                     failure_reasons_out=reasons_out,
                     engine='rust',
                 )
-            self.assertEqual(res, ({'t-todo'}, True, 0))
-            self.assertEqual(failed_out, {'t-todo'})
+            self.assertEqual(res, (set(), True, 0))
+            self.assertEqual(failed_out, set())
             self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
             with sqlite3.connect(self.db) as conn:
                 nw = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
@@ -2256,7 +2339,9 @@ elif op == 'finalize_tick':
                 failure_reasons_out=reasons_out2,
                 engine='rust',
             )
-        self.assertEqual(res2, ({'__wake_prepare__'}, True, 0))
+        self.assertEqual(res2, (set(), True, 0))
+        self.assertEqual(failed_out2, set())
+        self.assertTrue(any('wake_prepare:' in r for r in reasons_out2))
         with sqlite3.connect(self.db) as conn:
             self.assertEqual(conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0], 0)
 
@@ -2734,6 +2819,24 @@ elif op == 'finalize_tick':
             app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
         with sqlite3.connect(self.db) as conn:
             self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_runs ORDER BY id')], [1, 22, 23])
+
+        # 2b. Stub returning duplicate in-snapshot tick ID [1, 1] must raise CoreAdapterError and rollback
+        seed_l4_db(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute("DELETE FROM check_run_events WHERE run_id=1")
+            conn.execute("DELETE FROM check_runs WHERE id=1")
+        with mock.patch.object(
+            app, '_invoke_core_adapter',
+            side_effect=lambda payload, **kw: {
+                'ok': True, 'op': 'select_prune_targets',
+                'run_ids': [r['id'] for r in payload['runs']],
+                'tick_ids': [1, 1] if payload['ticks'] else [],
+            },
+        ):
+            with self.assertRaises(app.CoreAdapterError):
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_ticks ORDER BY id')], [1, 2, 3])
 
         # 3. Stub returning out-of-snapshot tick ID (3, which still has run 23) must raise CoreAdapterError and keep tick 3
         with mock.patch.object(
@@ -3225,6 +3328,7 @@ if 'build' in sys.argv:
         orig_run_cmd = app.run_check_command
         orig_invoke = app._invoke_core_adapter
         prune_calls = []
+        finalize_calls = []
 
         def slow_cmd(*a, **kw):
             res = orig_run_cmd(*a, **kw)
@@ -3236,8 +3340,10 @@ if 'build' in sys.argv:
                 prune_calls.append(kw['timeout'])
                 self.assertGreater(kw['timeout'], 0.0)
                 self.assertLessEqual(kw['timeout'], 60.0)
-                clock.advance(65.0)  # caller end_work_deadline expires during prune call
+                clock.advance(60.5)  # caller end_work_deadline (69.0) expires while tick_deadline (70.0) still has 0.5s for rust finalize_tick
                 raise app.CoreAdapterTimeoutError('prune timed out at deadline')
+            if payload.get('op') == 'finalize_tick':
+                finalize_calls.append(kw['timeout'])
             return orig_invoke(payload, **kw)
 
         with mock.patch.object(app, 'run_check_command', side_effect=slow_cmd), \
@@ -3248,7 +3354,9 @@ if 'build' in sys.argv:
             )
         self.assertEqual((rc, body['status']), (0, 'ok'))
         self.assertEqual(len(prune_calls), 1)
+        self.assertEqual(len(finalize_calls), 1)
         with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM check_ticks WHERE id=?', (body['tick_id'],)).fetchone()[0], 'ok')
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs WHERE tick_id=999').fetchone()[0], 1)
 
     def test_g2_finalize_tick_expired_deadline_preserves_aborted_status_matching_python(self):
@@ -3763,6 +3871,349 @@ if 'build' in sys.argv:
             self.assertIn('Zs', blank_msg)
             self.assertNotIn('U+', blank_msg)
 
+    def test_m3_c1_rust_rejects_dirty_ledger_command_via_inode_matching_python(self):
+        ledger = self.repo / 'handovers'
+        ledger.mkdir(exist_ok=True)
+        cmd_file = ledger / 'command.md'
+        cmd_file.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        alias = self.repo / 'alias.md'
+        alias.symlink_to(cmd_file)
+        _git(self.repo, 'add', 'handovers/command.md', 'alias.md')
+        _git(self.repo, 'commit', '-m', 'add ledger command and symlink alias')
+
+        for c1_eng in ('python', 'rust'):
+            self._commit_config(
+                f'[core_engine]\nc1 = "{c1_eng}"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "alias.md"\ntimeout = 10\nskill = "s1"\n',
+            )
+            _, _, checks_cfg, _, _ = app.load_and_validate_checks_config(self.config)
+            self.assertEqual(len(checks_cfg), 1)
+            cmd_file.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+            with self.assertRaisesRegex(app.CheckConfigError, 'tracked ファイルに未コミット', msg=f'c1={c1_eng}'):
+                app.load_and_validate_checks_config(self.config)
+            cmd_file.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+
+    def test_m5_wake_delivery_accepts_saved_skill_with_tab_parity(self):
+        app.ensure_check_schema(self.db)
+        tab_skill = 'legacy\tskill'
+        fake_inbox = self.root / 'fake-run-inbox'
+        inbox_log = self.root / 'inbox.log'
+        _write_exec(
+            fake_inbox,
+            f"""#!/usr/bin/env python3
+import json, sys
+with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
+    fh.write(json.dumps(sys.argv[1:]) + '\\n')
+""",
+        )
+        for eng in ('python', 'rust'):
+            inbox_log.unlink(missing_ok=True)
+            with sqlite3.connect(self.db) as conn, conn:
+                conn.execute('DELETE FROM check_tasks')
+                conn.execute('DELETE FROM tasks')
+                conn.execute(
+                    "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-tab', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+                )
+                conn.execute(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-tab', 'c1', 'event', 'k-tab', ?, 1, NULL, NULL, '2023-11-14T22:00:00+00:00')",
+                    (tab_skill,),
+                )
+            failed, truncated, attempted = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:10+00:00',
+                mono_fn=time.monotonic,
+                run_inbox_bin=str(fake_inbox),
+                wake_run_id='r-tab',
+                engine=eng,
+            )
+            self.assertEqual((failed, truncated, attempted), (set(), False, 1), f'eng={eng}')
+            logged = [json.loads(line) for line in inbox_log.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(logged), 2, f'eng={eng}: {logged}')
+            self.assertEqual(
+                logged[0],
+                ['issue-periodic', '--run', 'r-tab', '--req', 't-tab', '--periodic', 'check', '[check] check=c1 kind=event task_id=t-tab skill=legacy\tskill'],
+            )
+            self.assertEqual(
+                logged[1],
+                ['send', '--run', 'r-tab', '--req', 't-tab', '--periodic', 'check', '[check] check=c1 kind=event task_id=t-tab skill=legacy\tskill'],
+            )
+
+    def test_m6_no_wake_skips_adapter_and_runs_local_recovery(self):
+        self._commit_config(
+            '[core_engine]\nc11 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-done', 't', 'r', '', '', '', '', 'done', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-done', 'c1', 'event', 'k-done', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        # Missing/unlaunchable adapter must not be called or record wake failure when delivery_enabled=False
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(self.root / 'missing-adapter')
+        failed_out, reasons_out = set(), []
+        res = app.run_wake_pass(
+            self.db,
+            now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+            mono_fn=time.monotonic,
+            delivery_enabled=False,
+            failed_ids_out=failed_out,
+            failure_reasons_out=reasons_out,
+            engine='rust',
+        )
+        self.assertEqual(res, (set(), False, 0))
+        self.assertEqual(failed_out, set())
+        self.assertEqual(reasons_out, [])
+        with sqlite3.connect(self.db) as conn:
+            nw = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
+        self.assertEqual(nw, {'t-done': 0, 't-todo': 1})
+
+        # Tick with --no-wake (wake_enabled=False) also completes with wake_failed=0 and no stderr warning
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute("UPDATE check_tasks SET needs_wake=1 WHERE task_id='t-done'")
+        clock = FakeClock()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            body, rc = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(body['wake_failed'], 0)
+        self.assertNotIn('wake issue', err_buf.getvalue())
+        with sqlite3.connect(self.db) as conn:
+            nw2 = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
+        self.assertEqual(nw2, {'t-done': 0, 't-todo': 1})
+
+    def test_m7_wake_prepare_failure_leaves_failed_empty_and_allows_end_pass_delivery(self):
+        self._commit_config(
+            '[core_engine]\nc11 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-m7', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-m7', 'c1', 'event', 'k-m7', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        orig_invoke = app._invoke_core_adapter
+        prep_calls = [0]
+
+        def fail_first_prepare_only(payload, **kw):
+            if payload.get('op') == 'wake_prepare':
+                prep_calls[0] += 1
+                if prep_calls[0] == 1:
+                    raise app.CoreAdapterError('transient wake_prepare outage')
+            return orig_invoke(payload, **kw)
+
+        delivered = []
+        clock = FakeClock()
+        err_buf = io.StringIO()
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=fail_first_prepare_only), \
+                contextlib.redirect_stderr(err_buf):
+            body, rc = app.run_check_tick(
+                self.db, self.config,
+                now_fn=clock.now, mono_fn=clock.monotonic,
+                deliver_fn=lambda cand, _t: delivered.append(cand['task_id']) or True,
+                wake_enabled=True,
+            )
+        self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(prep_calls[0], 2)
+        self.assertEqual(delivered, ['t-m7'])
+        self.assertEqual(body['wake_failed'], 0)
+        self.assertEqual(body['unnotified_tasks'], 0)
+        self.assertIn('wake_prepare:', err_buf.getvalue())
+
+    def test_m8_check_event_keys_rust_accepts_iterator_input(self):
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t1', 'c1', 'event', 'k1', 's1', 0, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t2', 'c1', 'event', 'k2', 's1', 0, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        py_res = app.check_event_keys(self.db, 'c1', iter(['k2', 'k_missing', 'k1', 'k2']), engine='python')
+        rs_res = app.check_event_keys(self.db, 'c1', (k for k in ('k2', 'k_missing', 'k1', 'k2')), engine='rust')
+        self.assertEqual(py_res, ['k2', 'k1'])
+        self.assertEqual(rs_res, py_res)
+
+    def test_m9_check_status_data_bounds_check_ticks_snapshot_and_matches_python(self):
+        app.ensure_check_schema(self.db)
+        now_ts = 1_700_000_000.0
+        with sqlite3.connect(self.db) as conn, conn:
+            # 3,000 ticks spanning > 24h and < 24h, with mixed ok / failed / skipped / leftover running / current running
+            rows = []
+            for idx in range(1, 3001):
+                if idx <= 2500:
+                    ts = app._iso_utc(now_ts - 200_000 + idx)
+                else:
+                    ts = app._iso_utc(now_ts - 3600 + (idx - 2500))
+                if idx == 1200:
+                    status, wf, deferred = 'running', 0, 1
+                elif idx == 2999:
+                    status, wf, deferred = 'skipped', 0, None
+                elif idx == 3000:
+                    status, wf, deferred = 'running', 0, 2
+                elif idx % 10 == 0:
+                    status, wf, deferred = 'failed', 3, 4
+                else:
+                    status, wf, deferred = 'ok', 0, 1 if idx % 3 == 0 else 0
+                fin = None if status == 'running' else ts
+                rows.append((idx, ts, fin, status, wf, idx % 5, deferred, idx % 2))
+            conn.executemany(
+                'INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+                rows,
+            )
+
+        sent_tick_counts = []
+        orig_invoke = app._invoke_core_adapter
+
+        def spy_status(payload, **kwargs):
+            if payload.get('op') == 'check_status_data':
+                sent_tick_counts.append(len(payload['check_ticks']))
+            return orig_invoke(payload, **kwargs)
+
+        py_status = app.check_status_data(self.db, limit=20, now_fn=lambda: now_ts, engine='python')
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=spy_status):
+            rs_status = app.check_status_data(self.db, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(sent_tick_counts, [20])
+        self.assertEqual(rs_status, py_status)
+
+    def test_m12_select_due_checks_expired_deadline_falls_back_before_entry_size_error(self):
+        app.ensure_check_schema(self.db)
+        oversized_name = 'x' * (1_100_000)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')",
+                (oversized_name,),
+            )
+        checks_cfg = [{'name': oversized_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0}]
+        clock = FakeClock(mono=100.0)
+        invoke_calls = []
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=lambda *a, **kw: invoke_calls.append(a)):
+            due = app.select_due_checks(
+                self.db, checks_cfg, 1_700_000_000.0,
+                deadline=clock.monotonic() - 1.0, mono_fn=clock.monotonic, engine='rust',
+            )
+        self.assertEqual(invoke_calls, [])
+        self.assertEqual([d['name'] for d in due], [oversized_name])
+
+    def test_m13_select_due_single_entry_between_batch_target_and_hard_limit(self):
+        app.ensure_check_schema(self.db)
+        tick_ts = 1_700_000_000.0
+        long_name = 'n' * (980 * 1024)
+        normal_name = 'normal_check'
+        with sqlite3.connect(self.db) as conn, conn:
+            for cname, order in ((long_name, 0), (normal_name, 1)):
+                conn.execute(
+                    "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, ?, '2023-11-14T22:00:00+00:00')",
+                    (cname, order),
+                )
+        checks_cfg = [
+            {'name': long_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0},
+            {'name': normal_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 1},
+        ]
+        due_py = app.select_due_checks(self.db, checks_cfg, tick_ts, engine='python')
+        sent_batches = []
+        orig_invoke = app._invoke_core_adapter
+
+        def spy_select_due(payload, **kw):
+            if payload.get('op') == 'select_due':
+                raw_len = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+                sent_batches.append((len(payload['checks']), raw_len))
+            return orig_invoke(payload, **kw)
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=spy_select_due):
+            due_rs = app.select_due_checks(self.db, checks_cfg, tick_ts, engine='rust')
+        self.assertEqual(len(sent_batches), 2)
+        self.assertEqual([cnt for cnt, _ in sent_batches], [1, 1])
+        self.assertGreater(sent_batches[0][1], 960 * 1024)
+        self.assertLessEqual(sent_batches[0][1], 1024 * 1024)
+        self.assertEqual([d['name'] for d in due_rs], [d['name'] for d in due_py])
+
+        # Single entry exceeding 1MiB hard limit must still fail closed with CoreAdapterError
+        too_big = 'b' * (1024 * 1024)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute('DELETE FROM checks')
+            conn.execute(
+                "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')",
+                (too_big,),
+            )
+        too_big_cfg = [{'name': too_big, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0}]
+        with self.assertRaises(app.CoreAdapterError):
+            app.select_due_checks(self.db, too_big_cfg, tick_ts, engine='rust')
+
+    def test_m14_prune_rejects_empty_ids_when_snapshot_non_empty(self):
+        cutoff_iso = '2025-12-31T12:00:00+00:00'
+
+        def seed_non_empty(path, *, include_runs=True):
+            app.ensure_check_schema(path)
+            with sqlite3.connect(path) as conn, conn:
+                conn.execute('DELETE FROM check_run_events')
+                conn.execute('DELETE FROM check_runs')
+                conn.execute('DELETE FROM check_ticks')
+                conn.execute(
+                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, '2025-12-31T10:00:00+00:00', '2025-12-31T10:00:01+00:00', 'ok', 0, 0, 0, 0)"
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(2, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00', 'running', 0, 0, NULL, 0)"
+                )
+                if include_runs:
+                    conn.execute(
+                        "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(10, 1, 'c1', '2025-12-31T10:00:00+00:00', '2025-12-31T10:00:01+00:00', 0, 'ok_silent', '', '', 0, 0)"
+                    )
+
+        # 1. Stub returning empty run_ids for non-empty runs_snapshot must raise CoreAdapterError
+        seed_non_empty(self.db, include_runs=True)
+        with mock.patch.object(
+            app, '_invoke_core_adapter',
+            return_value={'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []},
+        ):
+            with self.assertRaises(app.CoreAdapterError):
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+
+        # 2. Stub returning empty tick_ids for non-empty ticks_snapshot must raise CoreAdapterError
+        seed_non_empty(self.db, include_runs=False)
+        with mock.patch.object(
+            app, '_invoke_core_adapter',
+            return_value={'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []},
+        ):
+            with self.assertRaises(app.CoreAdapterError):
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+
+        # 3. Real adapter with text < cutoff but instant > cutoff (-05:00 offset) must fail closed (not silently return True)
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute('DELETE FROM check_run_events')
+            conn.execute('DELETE FROM check_runs')
+            conn.execute('DELETE FROM check_ticks')
+            conn.execute(
+                "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, '2025-12-31T10:00:00-05:00', '2025-12-31T10:00:01-05:00', 'ok', 0, 0, 0, 0)"
+            )
+            conn.execute(
+                "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(2, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00', 'running', 0, 0, NULL, 0)"
+            )
+            conn.execute(
+                "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(10, 1, 'c1', '2025-12-31T10:00:00-05:00', '2025-12-31T10:00:01-05:00', 0, 'ok_silent', '', '', 0, 0)"
+            )
+        with self.assertRaises(app.CoreAdapterError):
+            app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+
+        # 4. Empty DB (empty snapshots) still returns True normally
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute('DELETE FROM check_run_events')
+            conn.execute('DELETE FROM check_runs')
+            conn.execute('DELETE FROM check_ticks')
+        self.assertTrue(app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust'))
+
     def test_l3_select_due_2000_long_names_and_batch_boundaries_match_python(self):
         # Build 2,000 checks with 600-char names and varied history/groups/timestamps so cross-batch sorting is tested
         app.ensure_check_schema(self.db)
@@ -3865,7 +4316,7 @@ if 'build' in sys.argv:
             bnd_rs = app.select_due_checks(self.db, bnd_cfg, tick_ts, engine='rust')
         self.assertEqual(len(bnd_sizes), 2)
         self.assertEqual([cnt for cnt, _ in bnd_sizes], [2, 1])
-        self.assertLessEqual(bnd_sizes[0][1], limit)
+        self.assertEqual(bnd_sizes[0][1], limit)
         self.assertLess(bnd_sizes[0][1], 1024 * 1024)
         self.assertEqual([d['name'] for d in bnd_rs], [d['name'] for d in bnd_py])
 

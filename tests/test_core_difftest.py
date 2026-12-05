@@ -515,6 +515,18 @@ class CoreDifftestUnitTests(unittest.TestCase):
             len(r['input']['candidates']) > 1 and r['expected'].get('reason') == 'invalid_created_at'
             for r in stags
         ))
+        import base64
+        parse_cases = [r for r in cases if r['op'] == 'parse_events']
+        self.assertTrue(any(
+            b'"$serde_json::private::Number":true' in base64.b64decode(r['input']['stdout_b64'])
+            and r['expected'].get('valid') is True
+            for r in parse_cases
+        ))
+        self.assertTrue(any(
+            b'"title":{"$serde_json::private::Number":"123"}' in base64.b64decode(r['input']['stdout_b64'])
+            and r['expected'].get('valid') is False
+            for r in parse_cases
+        ))
         statuses = [r for r in cases if r['op'] == 'check_status_data']
         self.assertTrue(any(r['expected'].get('max_overdue_check') == 'ok_tie' for r in statuses))
         self.assertTrue(any(r['expected'].get('max_overdue_check') == 'fail_base' for r in statuses))

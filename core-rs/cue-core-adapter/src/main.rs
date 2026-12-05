@@ -9,19 +9,20 @@ use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    aggregate_check_list, aggregate_check_status, aggregate_event_keys, check_due_info,
-    commit_check_run, detect_task_stagnation, evaluate_wake_pass, format_wake_failure_reasons,
-    parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick, plan_wake_delivery,
-    prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks, select_prune_targets,
-    validate_checks_config, CheckEvent, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
-    CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
-    DueCheck, DueError, EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput,
-    FinalizeTickStatus, MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow,
-    PruneTickRow, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
-    StatusCheckRow, StatusRunRow, StatusTickRow, TaskStagnationConfig, ValidatedCheck,
-    WakeCandidate, WakeCandidateSelection, WakeCandidateTransition, WakeCheckTaskRow,
-    WakeDeliveryOutcome, WakeError, WakeIssueResult, WakeTaskState, CHECK_STAGNATION_KIND,
-    CHECK_STDOUT_LIMIT, OTEL_DURATION_BUCKETS,
+    aggregate_check_list, aggregate_check_status_with_summary, aggregate_event_keys,
+    check_due_info, commit_check_run, detect_task_stagnation, evaluate_wake_pass,
+    format_wake_failure_reasons, parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick,
+    plan_wake_delivery, prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks,
+    select_prune_targets, validate_checks_config, CheckEvent, CheckListRow, CheckRow,
+    CheckRunSummaryRow, CheckStatusInput, ChecksDeferredSummary, CommandResolutionContext,
+    CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput, DueCheck, DueError,
+    EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput, FinalizeTickStatus,
+    MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow, PruneTickRow,
+    ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
+    StatusCheckRow, StatusRunRow, StatusTickRow, StatusTickSummary, TaskStagnationConfig,
+    ValidatedCheck, WakeCandidate, WakeCandidateSelection, WakeCandidateTransition,
+    WakeCheckTaskRow, WakeDeliveryOutcome, WakeError, WakeIssueResult, WakeTaskState,
+    CHECK_STAGNATION_KIND, CHECK_STDOUT_LIMIT, OTEL_DURATION_BUCKETS,
 };
 use serde::{
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -1368,10 +1369,39 @@ impl_map_deserialize!(deny_unknown_fields StatusCheckRowInput, "a status check r
 });
 
 #[derive(Debug)]
+struct StatusChecksDeferredInput {
+    total: u64,
+    ticks: usize,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusChecksDeferredInput, "a checks_deferred_24h object" {
+    total: u64 = required,
+    ticks: usize = required,
+});
+
+#[derive(Debug)]
+struct StatusTickSummaryInput {
+    last_ok_tick_at: Option<String>,
+    running_leftover_count: usize,
+    running_in_progress_count: usize,
+    last_completed_wake_failed: Option<u64>,
+    checks_deferred_24h: StatusChecksDeferredInput,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusTickSummaryInput, "a tick_summary object" {
+    last_ok_tick_at: Option<String> = required,
+    running_leftover_count: usize = required,
+    running_in_progress_count: usize = required,
+    last_completed_wake_failed: Option<u64> = required,
+    checks_deferred_24h: StatusChecksDeferredInput = required,
+});
+
+#[derive(Debug)]
 struct CheckStatusDataRequest {
     now_ts: f64,
     limit: i64,
     check_ticks: Option<Vec<StatusTickRowInput>>,
+    tick_summary: Option<StatusTickSummaryInput>,
     unnotified_tasks: Option<u64>,
     check_runs: Option<Vec<StatusRunRowInput>>,
     checks: Option<Vec<StatusCheckRowInput>>,
@@ -1381,6 +1411,7 @@ impl_map_deserialize!(CheckStatusDataRequest, "a check_status_data request objec
     now_ts: f64 => FiniteF64 = required,
     limit: i64 = required,
     check_ticks: Option<Vec<StatusTickRowInput>> = required,
+    tick_summary: Option<StatusTickSummaryInput> = optional,
     unnotified_tasks: Option<u64> = required,
     check_runs: Option<Vec<StatusRunRowInput>> = required,
     checks: Option<Vec<StatusCheckRowInput>> = required,
@@ -2362,14 +2393,28 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
             .collect()
     });
 
-    let status = aggregate_check_status(&CheckStatusInput {
-        now_ts: request.now_ts,
-        limit: request.limit,
-        check_ticks: tick_rows.as_deref(),
-        unnotified_tasks: request.unnotified_tasks,
-        check_runs: run_rows.as_deref(),
-        checks: check_rows.as_deref(),
-    })
+    let tick_summary = request.tick_summary.map(|s| StatusTickSummary {
+        last_ok_tick_at: s.last_ok_tick_at,
+        running_leftover_count: s.running_leftover_count,
+        running_in_progress_count: s.running_in_progress_count,
+        last_completed_wake_failed: s.last_completed_wake_failed,
+        checks_deferred_24h: ChecksDeferredSummary {
+            total: s.checks_deferred_24h.total,
+            ticks: s.checks_deferred_24h.ticks,
+        },
+    });
+
+    let status = aggregate_check_status_with_summary(
+        &CheckStatusInput {
+            now_ts: request.now_ts,
+            limit: request.limit,
+            check_ticks: tick_rows.as_deref(),
+            unnotified_tasks: request.unnotified_tasks,
+            check_runs: run_rows.as_deref(),
+            checks: check_rows.as_deref(),
+        },
+        tick_summary.as_ref(),
+    )
     .map_err(map_finalize_error)?;
 
     let recent_ticks_json: Vec<Value> = status

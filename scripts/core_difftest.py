@@ -509,6 +509,7 @@ def _eval_validate_config(inp, _env):
         with mock.patch.object(app, '_run_git_checked', side_effect=fake_git), \
                 mock.patch.object(Path, 'is_file', fake_path_is_file), \
                 mock.patch.object(Path, 'read_text', fake_path_read_text), \
+                mock.patch.object(app, '_read_regular_text_nonblocking', fake_path_read_text), \
                 mock.patch.object(Path, 'resolve', fake_path_resolve), \
                 mock.patch.object(app.tomllib, 'loads', return_value=parsed_copy), \
                 mock.patch('os.path.realpath', side_effect=fake_realpath), \
@@ -1596,6 +1597,15 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"t","body":"b","x":"\\ud800","x":"ok"}\n')
     add_text('{"title":"\\ud800","title":"t","body":"b"}\n')
     add_text('{"title":"t","body":"b","meta":{"a":"\\udc00","a":"clean"}}\n')
+    # M4: $serde_json::private::Number key in ignored field vs used fields
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":true}}\n')
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":"notnum"}}\n')
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"title":{"$serde_json::private::Number":"123"},"body":"b"}\n')
+    add_text('{"title":{"$serde_json::private::Number":true},"body":"b"}\n')
+    add_text('{"title":"t","body":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"title":"t","body":"b","key":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"$serde_json::private::Number":"123"}\n')
     add_raw(b'{"title":"t","body":"b"}\n\xff\xfe\n')
 
     # Exact 64 KiB boundary (65536 valid vs 65537 invalid)

@@ -39,14 +39,15 @@ pub use events::{
     CHECK_TITLE_MAX_CHARS,
 };
 pub use finalize::{
-    aggregate_check_list, aggregate_check_status, aggregate_event_keys,
-    otel_duration_bucket_index, plan_finalize_tick, select_prune_targets, CheckListData,
-    CheckListItem, CheckListRow, CheckRunSummaryRow, CheckStatusData, CheckStatusInput,
-    ChecksDeferredSummary, EventKeyTaskRow, EventKeysResult, FinalizeError, FinalizeResultBody,
-    FinalizeTickDecision, FinalizeTickInput, FinalizeTickStatus, LatestCheckRun,
-    PruneBatchSelection, PruneRunRow, PruneTickRow, StatusCheckRow, StatusRecentTick,
-    StatusRunRow, StatusTickRow, TickFinalizeUpdate, TickOtelPoint, CHECK_LIST_FIELDS,
-    CHECK_PRUNE_BATCH, CHECK_RETENTION_DAYS, OTEL_DURATION_BUCKETS, STATUS_RECENT_WINDOW_SECONDS,
+    aggregate_check_list, aggregate_check_status, aggregate_check_status_with_summary,
+    aggregate_event_keys, otel_duration_bucket_index, plan_finalize_tick, select_prune_targets,
+    CheckListData, CheckListItem, CheckListRow, CheckRunSummaryRow, CheckStatusData,
+    CheckStatusInput, ChecksDeferredSummary, EventKeyTaskRow, EventKeysResult, FinalizeError,
+    FinalizeResultBody, FinalizeTickDecision, FinalizeTickInput, FinalizeTickStatus,
+    LatestCheckRun, PruneBatchSelection, PruneRunRow, PruneTickRow, StatusCheckRow,
+    StatusRecentTick, StatusRunRow, StatusTickRow, StatusTickSummary, TickFinalizeUpdate,
+    TickOtelPoint, CHECK_LIST_FIELDS, CHECK_PRUNE_BATCH, CHECK_RETENTION_DAYS,
+    OTEL_DURATION_BUCKETS, STATUS_RECENT_WINDOW_SECONDS,
 };
 pub use mirror::{
     plan_checks_mirror_sync, ExistingCheckRow, MirrorCheckValues, MirrorError, MirrorOp,

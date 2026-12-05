@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde_json::Value;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 
 /// Mirrors `CHECK_STDOUT_LIMIT` in `app.py`: 64 KiB.
 pub const CHECK_STDOUT_LIMIT: usize = 64 * 1024;
@@ -109,50 +110,45 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
             continue;
         }
 
-        let value: Value =
+        let trimmed_json = line.trim_start_matches(is_json_whitespace);
+        if !trimmed_json.starts_with('{') {
+            serde_json::from_str::<CheckedJson>(line)
+                .map_err(|_| ParseError::InvalidJson { line: line_no })?;
+            return Err(ParseError::NotAnObject { line: line_no });
+        }
+
+        let parsed: ParsedEventObject =
             serde_json::from_str(line).map_err(|_| ParseError::InvalidJson { line: line_no })?;
-        let object = value
-            .as_object()
-            .ok_or(ParseError::NotAnObject { line: line_no })?;
 
-        let title = object
-            .get("title")
-            .ok_or(ParseError::MissingField {
-                line: line_no,
-                field: "title",
-            })?
-            .as_str()
-            .ok_or(ParseError::InvalidTitle { line: line_no })?;
-        if !valid_title(title) {
-            return Err(ParseError::InvalidTitle { line: line_no });
-        }
+        let title = match parsed.title {
+            None => {
+                return Err(ParseError::MissingField {
+                    line: line_no,
+                    field: "title",
+                });
+            }
+            Some(FieldValue::Str(ref s)) if valid_title(s) => s.clone(),
+            Some(_) => return Err(ParseError::InvalidTitle { line: line_no }),
+        };
 
-        let body = object
-            .get("body")
-            .ok_or(ParseError::MissingField {
-                line: line_no,
-                field: "body",
-            })?
-            .as_str()
-            .ok_or(ParseError::InvalidBody { line: line_no })?;
-        if !valid_body(body) {
-            return Err(ParseError::InvalidBody { line: line_no });
-        }
+        let body = match parsed.body {
+            None => {
+                return Err(ParseError::MissingField {
+                    line: line_no,
+                    field: "body",
+                });
+            }
+            Some(FieldValue::Str(ref s)) if valid_body(s) => s.clone(),
+            Some(_) => return Err(ParseError::InvalidBody { line: line_no }),
+        };
 
         // An omitted key becomes the empty dedup_key. An explicit `null` is
         // not a string and is rejected, matching the `isinstance(key, str)`
         // check in `app.py`.
-        let dedup_key = match object.get("key") {
+        let dedup_key = match parsed.key {
             None => String::new(),
-            Some(value) => {
-                let key = value
-                    .as_str()
-                    .ok_or(ParseError::InvalidKey { line: line_no })?;
-                if !valid_key(key) {
-                    return Err(ParseError::InvalidKey { line: line_no });
-                }
-                key.to_string()
-            }
+            Some(FieldValue::Str(s)) if valid_key(&s) => s,
+            Some(_) => return Err(ParseError::InvalidKey { line: line_no }),
         };
 
         if !seen.insert(dedup_key.clone()) {
@@ -161,12 +157,207 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
 
         events.push(CheckEvent {
             dedup_key,
-            title: title.to_string(),
-            body: body.to_string(),
+            title,
+            body,
         });
     }
 
     Ok(events)
+}
+
+fn is_json_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+struct CheckedJson;
+
+impl<'de> Deserialize<'de> for CheckedJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CheckedJsonVisitor;
+
+        impl<'de> Visitor<'de> for CheckedJsonVisitor {
+            type Value = CheckedJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CheckedJson)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<CheckedJson>()?.is_some() {}
+                Ok(CheckedJson)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(_k) = map.next_key::<String>()? {
+                    let _ = map.next_value::<CheckedJson>()?;
+                }
+                Ok(CheckedJson)
+            }
+        }
+
+        deserializer.deserialize_any(CheckedJsonVisitor)
+    }
+}
+
+enum FieldValue {
+    Str(String),
+    NonString,
+}
+
+impl<'de> Deserialize<'de> for FieldValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldValueVisitor;
+
+        impl<'de> Visitor<'de> for FieldValueVisitor {
+            type Value = FieldValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FieldValue::Str(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(FieldValue::Str(v))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<CheckedJson>()?.is_some() {}
+                Ok(FieldValue::NonString)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(_k) = map.next_key::<String>()? {
+                    let _ = map.next_value::<CheckedJson>()?;
+                }
+                Ok(FieldValue::NonString)
+            }
+        }
+
+        deserializer.deserialize_any(FieldValueVisitor)
+    }
+}
+
+struct ParsedEventObject {
+    title: Option<FieldValue>,
+    body: Option<FieldValue>,
+    key: Option<FieldValue>,
+}
+
+impl<'de> Deserialize<'de> for ParsedEventObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = ParsedEventObject;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut title = None;
+                let mut body = None;
+                let mut key = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "title" => title = Some(map.next_value::<FieldValue>()?),
+                        "body" => body = Some(map.next_value::<FieldValue>()?),
+                        "key" => key = Some(map.next_value::<FieldValue>()?),
+                        _ => {
+                            let _ = map.next_value::<CheckedJson>()?;
+                        }
+                    }
+                }
+                Ok(ParsedEventObject { title, body, key })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }
 
 /// Python's `str.strip()` treats U+001C..U+001F as whitespace in addition to
@@ -492,20 +683,44 @@ mod tests {
     }
 
     #[test]
-    fn c3_rejects_serde_json_private_number_key_in_unknown_field() {
-        // Known fail-closed difference with serde_json's arbitrary_precision:
-        // objects using the internal `$serde_json::private::Number` key in
-        // unknown fields trigger special-key deserialisation and are rejected as
-        // InvalidJson when the value is not a valid number string (e.g., bool
-        // or non-numeric string).
-        for bad in [
+    fn c3_accepts_serde_json_private_number_key_in_unknown_field_and_rejects_used_fields() {
+        // M4: Unknown/ignored fields carrying `$serde_json::private::Number` are
+        // treated as ordinary JSON objects (matching Python's `json.loads`), while
+        // the same object in used fields (`title`/`body`/`key`) is rejected with
+        // the corresponding field error rather than InvalidJson.
+        for ok_line in [
             b"{\"title\":\"t\",\"body\":\"b\",\"extra\":{\"$serde_json::private::Number\":true}}\n".as_slice(),
             b"{\"title\":\"t\",\"body\":\"b\",\"extra\":{\"$serde_json::private::Number\":\"notnum\"}}\n".as_slice(),
+            b"{\"title\":\"t\",\"body\":\"b\",\"extra\":{\"$serde_json::private::Number\":\"123\"}}\n".as_slice(),
         ] {
-            assert_eq!(
-                parse_check_jsonl(bad),
-                Err(ParseError::InvalidJson { line: 1 })
-            );
+            let events = parse_check_jsonl(ok_line).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].title, "t");
+            assert_eq!(events[0].body, "b");
         }
+
+        assert_eq!(
+            parse_check_jsonl(b"{\"title\":{\"$serde_json::private::Number\":\"123\"},\"body\":\"b\"}\n"),
+            Err(ParseError::InvalidTitle { line: 1 })
+        );
+        assert_eq!(
+            parse_check_jsonl(b"{\"title\":{\"$serde_json::private::Number\":true},\"body\":\"b\"}\n"),
+            Err(ParseError::InvalidTitle { line: 1 })
+        );
+        assert_eq!(
+            parse_check_jsonl(b"{\"title\":\"t\",\"body\":{\"$serde_json::private::Number\":\"123\"}}\n"),
+            Err(ParseError::InvalidBody { line: 1 })
+        );
+        assert_eq!(
+            parse_check_jsonl(b"{\"title\":\"t\",\"body\":\"b\",\"key\":{\"$serde_json::private::Number\":\"123\"}}\n"),
+            Err(ParseError::InvalidKey { line: 1 })
+        );
+        assert_eq!(
+            parse_check_jsonl(b"{\"$serde_json::private::Number\":\"123\"}\n"),
+            Err(ParseError::MissingField {
+                line: 1,
+                field: "title"
+            })
+        );
     }
 }

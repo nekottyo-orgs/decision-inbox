@@ -308,6 +308,17 @@ pub struct ChecksDeferredSummary {
     pub ticks: usize,
 }
 
+/// Optional pre-aggregated `check_ticks` summary computed by SQL so the glue
+/// only has to transfer the most recent `limit` tick rows (M9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusTickSummary {
+    pub last_ok_tick_at: Option<String>,
+    pub running_leftover_count: usize,
+    pub running_in_progress_count: usize,
+    pub last_completed_wake_failed: Option<u64>,
+    pub checks_deferred_24h: ChecksDeferredSummary,
+}
+
 /// Complete output of `aggregate_check_status`, matching `app.py::check_status_data`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckStatusData {
@@ -783,6 +794,16 @@ fn round_ts_micros_ties_even(ts: f64) -> f64 {
 /// Aggregate check tick/run/task/check snapshots into `CheckStatusData`,
 /// matching `app.py::check_status_data`.
 pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatusData, FinalizeError> {
+    aggregate_check_status_with_summary(input, None)
+}
+
+/// Aggregate check tick/run/task/check snapshots into `CheckStatusData`,
+/// optionally consuming a SQL-computed `StatusTickSummary` while bounding
+/// `check_ticks` to the recent `limit` rows.
+pub fn aggregate_check_status_with_summary(
+    input: &CheckStatusInput<'_>,
+    tick_summary: Option<&StatusTickSummary>,
+) -> Result<CheckStatusData, FinalizeError> {
     if !input.now_ts.is_finite() {
         return Err(FinalizeError::NonFiniteNumber { field: "now_ts" });
     }
@@ -790,6 +811,21 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
         || input.now_ts >= MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE
     {
         return Err(FinalizeError::TimestampOutOfRange { field: "now_ts" });
+    }
+    if tick_summary.is_some() && input.check_ticks.is_none() {
+        return Err(FinalizeError::InconsistentFinalizeState {
+            detail: "tick_summary provided while check_ticks is None",
+        });
+    }
+    if let Some(summary) = tick_summary {
+        if let Some(ref ts) = summary.last_ok_tick_at {
+            parse_iso_ts(ts)?;
+        }
+        if summary.running_in_progress_count > 1 {
+            return Err(FinalizeError::InconsistentFinalizeState {
+                detail: "running_in_progress_count must be 0 or 1",
+            });
+        }
     }
 
     let cutoff_ts = round_ts_micros_ties_even(input.now_ts - STATUS_RECENT_WINDOW_SECONDS);
@@ -844,20 +880,6 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
             parsed_ticks.push((tick, started_ts));
         }
 
-        // last_ok_tick_at: COALESCE(finished_at, started_at) of max id where status='ok'
-        if let Some((ok_tick, _)) = parsed_ticks
-            .iter()
-            .filter(|(t, _)| t.status == "ok")
-            .max_by_key(|(t, _)| t.id)
-        {
-            out.last_ok_tick_at = Some(
-                ok_tick
-                    .finished_at
-                    .clone()
-                    .unwrap_or_else(|| ok_tick.started_at.clone()),
-            );
-        }
-
         // recent_ticks: ORDER BY id DESC LIMIT max(1, limit), then reversed to ASC
         let mut desc_ticks: Vec<&StatusTickRow> = parsed_ticks.iter().map(|(t, _)| *t).collect();
         desc_ticks.sort_by_key(|t| Reverse(t.id));
@@ -877,41 +899,63 @@ pub fn aggregate_check_status(input: &CheckStatusInput<'_>) -> Result<CheckStatu
             })
             .collect();
 
-        // running_leftover_count / running_in_progress_count relative to max id where status != 'skipped'
-        if let Some((latest_holder, _)) = parsed_ticks
-            .iter()
-            .filter(|(t, _)| t.status != "skipped")
-            .max_by_key(|(t, _)| t.id)
-        {
-            out.running_leftover_count = parsed_ticks
+        if let Some(summary) = tick_summary {
+            out.last_ok_tick_at = summary.last_ok_tick_at.clone();
+            out.running_leftover_count = summary.running_leftover_count;
+            out.running_in_progress_count = summary.running_in_progress_count;
+            out.last_completed_wake_failed = summary.last_completed_wake_failed;
+            out.checks_deferred_24h = summary.checks_deferred_24h;
+        } else {
+            // last_ok_tick_at: COALESCE(finished_at, started_at) of max id where status='ok'
+            if let Some((ok_tick, _)) = parsed_ticks
                 .iter()
-                .filter(|(t, _)| t.status == "running" && t.id < latest_holder.id)
-                .count();
-            out.running_in_progress_count = usize::from(latest_holder.status == "running");
-        }
+                .filter(|(t, _)| t.status == "ok")
+                .max_by_key(|(t, _)| t.id)
+            {
+                out.last_ok_tick_at = Some(
+                    ok_tick
+                        .finished_at
+                        .clone()
+                        .unwrap_or_else(|| ok_tick.started_at.clone()),
+                );
+            }
 
-        // last_completed_wake_failed: max id where status in ('ok', 'aborted', 'config_error', 'failed')
-        if let Some((completed, _)) = parsed_ticks
-            .iter()
-            .filter(|(t, _)| {
-                matches!(
-                    t.status.as_str(),
-                    "ok" | "aborted" | "config_error" | "failed"
-                )
-            })
-            .max_by_key(|(t, _)| t.id)
-        {
-            out.last_completed_wake_failed = Some(completed.wake_failed);
-        }
+            // running_leftover_count / running_in_progress_count relative to max id where status != 'skipped'
+            if let Some((latest_holder, _)) = parsed_ticks
+                .iter()
+                .filter(|(t, _)| t.status != "skipped")
+                .max_by_key(|(t, _)| t.id)
+            {
+                out.running_leftover_count = parsed_ticks
+                    .iter()
+                    .filter(|(t, _)| t.status == "running" && t.id < latest_holder.id)
+                    .count();
+                out.running_in_progress_count = usize::from(latest_holder.status == "running");
+            }
 
-        // checks_deferred_24h: started_at >= cutoff AND checks_deferred IS NOT NULL
-        for (tick, started_ts) in &parsed_ticks {
-            if *started_ts >= cutoff_ts {
-                if let Some(deferred) = tick.checks_deferred {
-                    out.checks_deferred_24h.total =
-                        out.checks_deferred_24h.total.saturating_add(deferred);
-                    if deferred > 0 {
-                        out.checks_deferred_24h.ticks += 1;
+            // last_completed_wake_failed: max id where status in ('ok', 'aborted', 'config_error', 'failed')
+            if let Some((completed, _)) = parsed_ticks
+                .iter()
+                .filter(|(t, _)| {
+                    matches!(
+                        t.status.as_str(),
+                        "ok" | "aborted" | "config_error" | "failed"
+                    )
+                })
+                .max_by_key(|(t, _)| t.id)
+            {
+                out.last_completed_wake_failed = Some(completed.wake_failed);
+            }
+
+            // checks_deferred_24h: started_at >= cutoff AND checks_deferred IS NOT NULL
+            for (tick, started_ts) in &parsed_ticks {
+                if *started_ts >= cutoff_ts {
+                    if let Some(deferred) = tick.checks_deferred {
+                        out.checks_deferred_24h.total =
+                            out.checks_deferred_24h.total.saturating_add(deferred);
+                        if deferred > 0 {
+                            out.checks_deferred_24h.ticks += 1;
+                        }
                     }
                 }
             }
@@ -2345,5 +2389,82 @@ mod tests {
                 "completed_status={completed_status}"
             );
         }
+    }
+
+    #[test]
+    fn c12_m9_status_with_summary_bounds_ticks_and_validates_invariants() {
+        let now_ts = 1_700_000_500.0;
+        let summary = StatusTickSummary {
+            last_ok_tick_at: Some(iso(1_700_000_100)),
+            running_leftover_count: 2,
+            running_in_progress_count: 1,
+            last_completed_wake_failed: Some(4),
+            checks_deferred_24h: ChecksDeferredSummary { total: 9, ticks: 3 },
+        };
+        let recent = [StatusTickRow {
+            id: 50,
+            started_at: iso(1_700_000_490),
+            finished_at: None,
+            status: "running".to_string(),
+            wake_failed: 0,
+            unnotified_tasks: 1,
+            checks_deferred: Some(2),
+            wake_disabled: Some(0),
+        }];
+        let st = aggregate_check_status_with_summary(
+            &CheckStatusInput {
+                now_ts,
+                limit: 1,
+                check_ticks: Some(&recent),
+                unnotified_tasks: Some(1),
+                check_runs: None,
+                checks: None,
+            },
+            Some(&summary),
+        )
+        .unwrap();
+        assert_eq!(st.recent_ticks.len(), 1);
+        assert_eq!(st.recent_ticks[0].id, 50);
+        assert_eq!(st.last_ok_tick_at, Some(iso(1_700_000_100)));
+        assert_eq!(st.running_leftover_count, 2);
+        assert_eq!(st.running_in_progress_count, 1);
+        assert_eq!(st.last_completed_wake_failed, Some(4));
+        assert_eq!(st.checks_deferred_24h, ChecksDeferredSummary { total: 9, ticks: 3 });
+
+        // Fail-closed: tick_summary provided when check_ticks is None
+        assert!(matches!(
+            aggregate_check_status_with_summary(
+                &CheckStatusInput {
+                    now_ts,
+                    limit: 20,
+                    check_ticks: None,
+                    unnotified_tasks: None,
+                    check_runs: None,
+                    checks: None,
+                },
+                Some(&summary),
+            ),
+            Err(FinalizeError::InconsistentFinalizeState { .. })
+        ));
+
+        // Fail-closed: running_in_progress_count > 1
+        let bad_summary = StatusTickSummary {
+            running_in_progress_count: 2,
+            ..summary
+        };
+        assert!(matches!(
+            aggregate_check_status_with_summary(
+                &CheckStatusInput {
+                    now_ts,
+                    limit: 20,
+                    check_ticks: Some(&recent),
+                    unnotified_tasks: None,
+                    check_runs: None,
+                    checks: None,
+                },
+                Some(&bad_summary),
+            ),
+            Err(FinalizeError::InconsistentFinalizeState { .. })
+        ));
     }
 }

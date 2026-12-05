@@ -648,13 +648,14 @@ pub fn evaluate_wake_pass(
 /// Build the static metadata wake body without embedding untrusted event title/body.
 ///
 /// Rejects NUL and non-printable control/format/line/paragraph characters in
-/// all 4 metadata fields so wake payloads passed to `run-inbox` remain
-/// single-line and free of line/escape/bidi injection, while permitting Unicode
-/// space separators (`Zs`, e.g. U+00A0) accepted by config validation.
+/// `check_name` and `task_id`, while permitting Unicode space separators
+/// (`Zs`, e.g. U+00A0). `skill` is persisted check-task metadata (which may
+/// predate strict C1 validation, e.g. containing tabs), so like `app.py` it is
+/// treated as an opaque string without control-character rejection (only NUL is
+/// rejected since POSIX argv cannot carry NUL).
 /// `check_name` must be non-blank (`is_non_blank_no_nul`), `kind` must be one of
 /// `{"event", "fault", "stagnation"}`, `task_id` must be non-empty, and
-/// `skill` may be empty regardless of `kind` (e.g., for `stagnation` tasks) as
-/// long as it contains no NUL or control characters.
+/// `skill` may be empty regardless of `kind` (e.g., for `stagnation` tasks).
 pub fn build_wake_body(
     check_name: &str,
     kind: &str,
@@ -677,9 +678,9 @@ pub fn build_wake_body(
             detail: "task_id must not contain control characters",
         });
     }
-    if skill.contains('\0') || !skill.chars().all(is_wake_body_char) {
+    if skill.contains('\0') {
         return Err(WakeError::InvalidSkill {
-            detail: "skill must not contain NUL or control characters",
+            detail: "skill must not contain NUL",
         });
     }
     Ok(format!(
@@ -1762,12 +1763,17 @@ mod tests {
             ));
         }
 
-        // Invalid skill (NUL, control/newline/bidi)
-        for bad_skill in ["s\0k", "s\nk", "s\rk", "s\x1bk", "s\u{202e}k"] {
-            assert!(matches!(
-                build_wake_body("c1", "event", "t1", bad_skill),
-                Err(WakeError::InvalidSkill { .. })
-            ));
+        // M5: saved check_tasks.skill rejects NUL (cannot pass in argv) while
+        // treating control chars (e.g. tab) as opaque saved strings like Python
+        assert!(matches!(
+            build_wake_body("c1", "event", "t1", "s\0k"),
+            Err(WakeError::InvalidSkill { .. })
+        ));
+        for saved_skill in ["s\tk", "s\nk", "s\rk", "s\x1bk", "s\u{202e}k"] {
+            assert_eq!(
+                build_wake_body("c1", "event", "t1", saved_skill).unwrap(),
+                format!("check=c1 kind=event task_id=t1 skill={saved_skill}")
+            );
         }
 
         // Empty skill is accepted regardless of kind (event / fault / stagnation)
