@@ -3003,17 +3003,17 @@ def _run_git_checked(args, cwd, deadline, mono_fn):
     if rc != 0:
         detail = err.decode('utf-8', errors='replace').strip()
         raise CheckConfigError(f'git checkout 検査に失敗しました: {detail or rc}')
-    return out.decode('utf-8', errors='replace')
+    return out
 
 
 def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_timeout=CHECK_GIT_TIMEOUT_SEC):
-    """checkout の整合性 (main ブランチ・tracked clean・合計 5 秒上限) と checks.toml を全件検証する。"""
+    """checkout の整合性 (main ブランチ・台帳以外の tracked clean・合計 5 秒上限) と全設定を検証する。"""
     path = Path(config_path).expanduser()
     if not path.is_file():
         raise CheckConfigError(f'checks.toml が見つかりません: {config_path}')
     config_dir = path.parent.resolve()
     git_deadline = mono_fn() + git_timeout
-    top_out = _run_git_checked(['rev-parse', '--show-toplevel'], config_dir, git_deadline, mono_fn).strip()
+    top_out = os.fsdecode(_run_git_checked(['rev-parse', '--show-toplevel'], config_dir, git_deadline, mono_fn)).strip()
     if not top_out:
         raise CheckConfigError('checks.toml のディレクトリが git リポジトリではありません')
     checkout_root = os.path.realpath(top_out)
@@ -3024,13 +3024,41 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
     except ValueError:
         raise CheckConfigError('checks.toml の実体が checkout 配下にありません') from None
 
-    branch = _run_git_checked(['symbolic-ref', '--quiet', '--short', 'HEAD'], checkout_root, git_deadline, mono_fn).strip()
+    branch = os.fsdecode(_run_git_checked(['symbolic-ref', '--quiet', '--short', 'HEAD'], checkout_root, git_deadline, mono_fn)).strip()
     if branch != 'main':
         raise CheckConfigError(f'checkout のブランチが main ではありません: {branch or "(detached)"}')
 
-    status = _run_git_checked(['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=no'], checkout_root, git_deadline, mono_fn)
-    if status.strip():
-        raise CheckConfigError('checkout の tracked ファイルに未コミットの変更があります')
+    status = _run_git_checked(
+        ['status', '--porcelain=v2', '-z', '--untracked-files=no', '--no-renames'], checkout_root, git_deadline, mono_fn,
+    )
+    dirty_error = 'checkout の tracked ファイルに未コミットの変更があります'
+    records = status.split(b'\0')
+    if records.pop():
+        raise CheckConfigError(dirty_error)
+
+    def file_identity(path):
+        try:
+            info = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            raise CheckConfigError(dirty_error) from None
+        return info.st_dev, info.st_ino
+
+    dirty_ledger_files = set()
+    for record in records:
+        fields = record.split(b' ', 8)
+        if len(fields) != 9 or fields[0] != b'1' or any(mode not in (b'000000', b'100644') for mode in fields[3:6]):
+            raise CheckConfigError(dirty_error)
+        rel = fields[8]
+        if not rel.startswith((b'handovers/', b'kanban/')) or not rel.endswith(b'.md'):
+            raise CheckConfigError(dirty_error)
+        dirty_ledger_files.add(file_identity(os.path.join(checkout_root, os.fsdecode(rel))))
+    dirty_ledger_files.discard(None)
+
+    # 表記違いや別名を通じて同じ台帳ファイルを設定・コマンドとして使う場合も拒否する。
+    if dirty_ledger_files and file_identity(real_config) in dirty_ledger_files:
+        raise CheckConfigError(dirty_error)
 
     try:
         raw_text = path.read_text(encoding='utf-8')
@@ -3128,6 +3156,8 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             inside = False
         if not inside:
             raise CheckConfigError(f'check {name!r} の command は checkout 配下を指す必要があります: {cmd_path}')
+        if dirty_ledger_files and file_identity(real_cmd) in dirty_ledger_files:
+            raise CheckConfigError(dirty_error)
         if not os.path.isfile(real_cmd):
             raise CheckConfigError(f'check {name!r} の command ファイルが見つかりません: {cmd_path}')
 
