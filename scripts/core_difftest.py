@@ -14,12 +14,14 @@ import argparse
 import base64
 import contextlib
 import copy
+import errno
 import io
 import json
 import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import sqlite3
@@ -129,9 +131,51 @@ def _same_file(path_a, path_b):
     return os.path.realpath(exp_a) == os.path.realpath(exp_b)
 
 
-def _write_atomic(path, write_fn):
+def _chmod_created_dir_0700(path):
+    """新規作成したディレクトリの mode を fd 経由で 0700 に確定する。"""
+    base_flags = getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    opened_with_path = False
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | base_flags)
+    except PermissionError:
+        o_path = getattr(os, 'O_PATH', None)
+        if o_path is None:
+            raise
+        dir_fd = os.open(path, o_path | base_flags)
+        opened_with_path = True
+    try:
+        if not opened_with_path:
+            os.fchmod(dir_fd, 0o700)
+            return
+        try:
+            os.fchmod(dir_fd, 0o700)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            os.chmod(f'/proc/self/fd/{dir_fd}', 0o700)
+    finally:
+        os.close(dir_fd)
+
+
+def _ensure_private_dir(path):
+    """欠けた祖先ディレクトリを 1 段ずつ作成し、新規作成した段だけを 0700 にする。"""
+    for ancestor in [*reversed(path.parents), path]:
+        if ancestor == ancestor.parent:
+            continue
+        try:
+            os.mkdir(ancestor, 0o700)
+            created = True
+        except FileExistsError:
+            created = False
+        if created:
+            _chmod_created_dir_0700(ancestor)
+
+
+def _write_atomic(path, write_fn, *, overwrite=False):
     target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite and os.path.lexists(target):
+        raise FileExistsError(f'出力先が既に存在します: {path}')
+    _ensure_private_dir(target.parent)
     fd, tmp_path = tempfile.mkstemp(prefix='.core-difftest-', dir=os.fspath(target.parent))
     try:
         try:
@@ -143,19 +187,26 @@ def _write_atomic(path, write_fn):
             write_fn(handle)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        if overwrite:
+            os.replace(tmp_path, target)
+        else:
+            os.link(tmp_path, target)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp_path)
 
 
-def _write_jsonl(path, records):
+def _reject_json_constant(token):
+    raise ValueError(f'RFC 8259 で禁止された JSON 定数です: {token}')
+
+
+def _write_jsonl(path, records, *, overwrite=False):
     def _write(handle):
         for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
+            handle.write(json.dumps(record, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
             handle.write('\n')
 
-    _write_atomic(path, _write)
+    _write_atomic(path, _write, overwrite=overwrite)
 
 
 def _read_jsonl(path):
@@ -166,8 +217,8 @@ def _read_jsonl(path):
             if not stripped:
                 continue
             try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as error:
+                obj = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as error:
                 raise ValueError(f'ケース JSONL の {line_no} 行目が不正な JSON です: {error}') from error
             if not isinstance(obj, dict):
                 raise ValueError(f'ケース JSONL の {line_no} 行目が JSON オブジェクトではありません')
@@ -348,13 +399,13 @@ def _eval_select_due(inp, env):
         selected = app.select_due_checks(db_path, checks_cfg, tick_ts)
         due_out = []
         for entry in selected:
-            _, group, anomaly, ls_ts, la_ts = app.check_due_info(entry, tick_ts)
+            _, group, _, ls_ts, la_ts = app.check_due_info(entry, tick_ts)
             due_out.append({
                 'name': entry['name'],
                 'interval': float(entry['interval']),
                 'toml_order': int(entry['toml_order']),
                 'priority_group': int(group),
-                'clock_anomaly': bool(anomaly),
+                'clock_anomaly': bool(entry['clock_anomaly']),
                 'last_started': entry['last_started'],
                 'last_actual_started_at': entry['last_actual_started_at'],
                 'last_outcome': entry['last_outcome'],
@@ -369,47 +420,49 @@ def _eval_select_due(inp, env):
 def _eval_validate_config(inp, _env):
     ctx = inp['command_context']
     checkout_root = ctx['checkout_root']
+    checkout_norm = os.path.normpath(checkout_root)
     resolved = ctx['resolved_commands']
-    config_path = Path(checkout_root) / 'checks.toml'
+    config_path = Path(checkout_norm) / 'checks.toml'
     config_str = os.fspath(config_path)
 
     candidate_to_target = {}
     real_to_is_file = {}
     for cmd_key, target in resolved.items():
-        cand = Path(cmd_key) if os.path.isabs(cmd_key) else (Path(checkout_root) / cmd_key)
-        candidate_to_target[os.fspath(cand)] = target
+        cand = Path(cmd_key) if os.path.isabs(cmd_key) else (Path(checkout_norm) / cmd_key)
+        cand_str = os.fspath(cand)
+        candidate_to_target[cand_str] = target
+        candidate_to_target[os.path.normpath(cand_str)] = target
         real_to_is_file[target['real_path']] = bool(target['is_file'])
-
-    orig_is_file = Path.is_file
-    orig_read_text = Path.read_text
-    orig_realpath = os.path.realpath
-    orig_os_isfile = os.path.isfile
 
     def fake_git(args, cwd, deadline, mono_fn):
         sub = args[0] if args else ''
         if sub == 'rev-parse':
-            return checkout_root + '\n'
+            return checkout_norm + '\n'
         if sub == 'symbolic-ref':
             return 'main\n'
         return ''
 
     def fake_path_is_file(self):
-        if os.fspath(self) == config_str:
-            return True
-        return orig_is_file(self)
+        return os.fspath(self) == config_str
 
     def fake_path_read_text(self, *args, **kwargs):
         if os.fspath(self) == config_str:
             return ''
-        return orig_read_text(self, *args, **kwargs)
+        raise FileNotFoundError(os.fspath(self))
 
     def fake_realpath(p, *, strict=False):
         p_str = os.fspath(p)
-        if p_str in (checkout_root, config_str):
-            return p_str
+        p_norm = os.path.normpath(p_str)
+        if p_str in (checkout_root, checkout_norm, config_str) or p_norm in (checkout_norm, config_str):
+            return p_norm
         if p_str in candidate_to_target:
             return candidate_to_target[p_str]['real_path']
-        return orig_realpath(p, strict=strict)
+        if p_norm in candidate_to_target:
+            return candidate_to_target[p_norm]['real_path']
+        return p_norm
+
+    def fake_path_resolve(self, strict=False):
+        return Path(fake_realpath(self, strict=strict))
 
     def fake_os_isfile(p):
         p_str = os.fspath(p)
@@ -417,9 +470,7 @@ def _eval_validate_config(inp, _env):
             return True
         if p_str in real_to_is_file:
             return real_to_is_file[p_str]
-        if p_str.startswith(checkout_root + '/'):
-            return False
-        return orig_os_isfile(p)
+        return False
 
     parsed_copy = copy.deepcopy(inp['config'])
 
@@ -427,6 +478,7 @@ def _eval_validate_config(inp, _env):
         with mock.patch.object(app, '_run_git_checked', side_effect=fake_git), \
                 mock.patch.object(Path, 'is_file', fake_path_is_file), \
                 mock.patch.object(Path, 'read_text', fake_path_read_text), \
+                mock.patch.object(Path, 'resolve', fake_path_resolve), \
                 mock.patch.object(app.tomllib, 'loads', return_value=parsed_copy), \
                 mock.patch('os.path.realpath', side_effect=fake_realpath), \
                 mock.patch('os.path.isfile', side_effect=fake_os_isfile):
@@ -771,6 +823,12 @@ def _eval_wake_evaluate_pass(inp, env):
 
         def fake_deliver(candidate, _timeout):
             i = idx_box[0]
+            expected_tid = outcomes[i]['task_id']
+            if candidate['task_id'] != expected_tid:
+                raise AssertionError(
+                    f"wake_evaluate_pass outcome[{i}] task_id mismatch: "
+                    f"expected {expected_tid!r}, got {candidate['task_id']!r}"
+                )
             attempted_order.append((candidate['task_id'], bool(outcomes[i]['delivered'])))
             idx_box[0] += 1
             post_deliver[0] = True
@@ -1004,6 +1062,8 @@ def _eval_finalize_tick(inp, env):
                 return end_work_deadline
             if p == 'step6_skip':
                 return 50.0
+            if p == 'end_work':
+                return 50.0
             if p == 'end_wake_skip':
                 end_wake_mono_calls[0] += 1
                 if end_wake_mono_calls[0] >= 2:
@@ -1015,8 +1075,8 @@ def _eval_finalize_tick(inp, env):
 
         def fake_wake_pass(dbp, **kwargs):
             out_set = kwargs.get('failed_ids_out')
-            if kwargs.get('skip_task_ids'):
-                phase[0] = 'finalize'
+            if 'skip_task_ids' in kwargs:
+                # step (7) end wake: step (8) prune runs next unless end_wake_skipped
                 return set(), False, 0
             failed = {f'wf-{i}' for i in range(wake_failed)}
             if out_set is not None:
@@ -1060,7 +1120,7 @@ def _eval_finalize_tick(inp, env):
             if end_wake_skipped:
                 phase[0] = 'end_wake_skip'
             else:
-                phase[0] = 'finalize'
+                phase[0] = 'end_work'
             if proposed == 'failed':
                 raise sqlite3.OperationalError(error_msg or 'stagnation failed')
             return {'action': 'none', 'reason': 'no_candidates'}
@@ -1088,12 +1148,11 @@ def _eval_finalize_tick(inp, env):
                 mock.patch.object(app, 'prune_check_history', side_effect=fake_prune), \
                 mock.patch.object(app, '_check_db', side_effect=fake_check_db), \
                 contextlib.redirect_stderr(stderr_buf):
-            # When tick_status == 'ok' and no stagnation runs? detect_task_stagnation ALWAYS runs when tick_status == 'ok'!
-            # And when proposed == 'ok' and end_wake_skipped == False, fake_detect_stagnation sets phase = 'finalize'.
-            # Wait: what if end_wake_skipped == True? fake_detect_stagnation sets phase = 'end_wake_skip',
-            # line 4151 reads tracked_mono() -> end_work_deadline (remaining_for_end == 0 -> end_wake_skipped_by_budget=True),
-            # line 4170 reads tracked_mono() -> end_work_deadline (prune skipped),
-            # line 4182 enters _finalize_tick -> fake_now() increments now_calls[0] to 2 -> tracked_mono() switches to finalize!
+            # phase 遷移:
+            # - end_wake_skipped=False: detect_stagnation が phase='end_work' (mono=50.0 < 90.0) を維持し、
+            #   step (7) end wake と step (8) prune を通常通過してから fake_prune が phase='finalize' に切り替える。
+            # - end_wake_skipped=True: detect_stagnation が phase='end_wake_skip' に切り替え、
+            #   step (7) / (8) の 2 回の tracked_mono() 呼び出しに end_work_deadline を返したあと phase='finalize' へ遷移する。
             result_body, exit_code = app.run_check_tick(
                 db_path,
                 Path('/repo/checks.toml'),
@@ -1121,7 +1180,11 @@ def _eval_finalize_tick(inp, env):
             }
 
         stderr_text = stderr_buf.getvalue()
-        end_wake_truncated = 'truncated=True' in stderr_text
+        end_wake_truncated = re.search(
+            r'^warning: check tick wake issue \(wake_failed=\d+, truncated=True, unnotified=(?:None|\d+)\)',
+            stderr_text,
+            re.MULTILINE,
+        ) is not None
 
         payload = otel_batch.build_payload()
         otel_status = None
@@ -1155,7 +1218,8 @@ def _eval_finalize_tick(inp, env):
 
 
 def _eval_select_prune_targets(inp, env):
-    db_path = env.next_db(schema='check')
+    db_runs = env.next_db(schema='check')
+    db_ticks = env.next_db(schema='check')
     try:
         cutoff_at = inp['cutoff_at']
         current_tick_id = int(inp['current_tick_id'])
@@ -1163,7 +1227,7 @@ def _eval_select_prune_targets(inp, env):
         runs = inp['runs']
         ticks = inp['ticks']
 
-        with _connect_rw(db_path) as conn, conn:
+        with _connect_rw(db_runs) as conn, conn:
             for r in runs:
                 conn.execute(
                     '''INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at,
@@ -1183,72 +1247,81 @@ def _eval_select_prune_targets(inp, env):
         before_runs = {int(r['id']) for r in runs}
         before_ticks = {int(t['id']) for t in ticks}
 
-        # Check whether more than one batch of runs or ticks would be deleted.
-        cutoff_ts = app._parse_iso_ts(cutoff_at)
-        expired_runs_cnt = sum(1 for r in runs if app._parse_iso_ts(r['started_at']) < cutoff_ts)
-        eligible_ticks_cnt = sum(
-            1 for t in ticks
-            if app._parse_iso_ts(t['started_at']) < cutoff_ts
-            and int(t['id']) != current_tick_id
-            and not bool(t['has_runs'])
+        # Phase 1: select up to 1 batch of expired runs using prune_check_history.
+        run_calls = [0]
+
+        def mono_stop_after_one_run_batch():
+            run_calls[0] += 1
+            return 0.0 if run_calls[0] == 1 else 100.0
+
+        app.prune_check_history(
+            db_runs, current_tick_id, cutoff_at,
+            batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_run_batch,
         )
-
-        # Phase 1 runs `batch_size` items per iteration; Phase 2 runs `batch_size` items per iteration.
-        # Use mono_fn + deadline if either phase would take >1 iteration so we observe 1 batch per phase.
-        need_run_cap = expired_runs_cnt > batch_size
-        need_tick_cap = eligible_ticks_cnt > batch_size
-
-        if not need_run_cap and not need_tick_cap:
-            app.prune_check_history(db_path, current_tick_id, cutoff_at, batch_size=batch_size)
-        elif need_run_cap:
-            # Stop right after 1 Phase-1 batch (has_runs=True for ticks with remaining runs => tick_ids=[])
-            calls = [0]
-
-            def mono_stop_after_one_run_batch():
-                calls[0] += 1
-                return 0.0 if calls[0] == 1 else 100.0
-
-            app.prune_check_history(
-                db_path, current_tick_id, cutoff_at,
-                batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_run_batch,
-            )
-        else:
-            # expired_runs_cnt <= batch_size (so 0 or 1 run batch + empty break check, then 1 tick batch!)
-            # Trace _batch_busy_ms calls in prune_check_history:
-            # Call 1 (init first_mono at line 3790): does not call mono_fn in _batch_busy_ms!
-            # Wait: if expired_runs_cnt > 0:
-            #   Phase 1 iter 1 uses first_mono (no mono_fn call).
-            #   Phase 1 iter 2 calls mono_fn() -> deletes 0 (break).
-            #   Phase 2 iter 1 calls mono_fn() -> deletes 1 batch of ticks!
-            #   Phase 2 iter 2 calls mono_fn() -> stop here!
-            # If expired_runs_cnt == 0:
-            #   Phase 1 iter 1 uses first_mono -> 0 runs -> break!
-            #   Phase 2 iter 1 calls mono_fn() -> deletes 1 batch of ticks!
-            #   Phase 2 iter 2 calls mono_fn() -> stop here!
-            allow_calls = 3 if expired_runs_cnt > 0 else 2
-            calls = [0]
-
-            def mono_stop_after_one_tick_batch():
-                calls[0] += 1
-                return 0.0 if calls[0] <= allow_calls else 100.0
-
-            app.prune_check_history(
-                db_path, current_tick_id, cutoff_at,
-                batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_tick_batch,
-            )
-
-        with _connect_rw(db_path) as conn:
+        with _connect_rw(db_runs) as conn:
             after_runs = {row[0] for row in conn.execute('SELECT id FROM check_runs')}
+        selected_run_ids = sorted(before_runs - after_runs)
+        selected_run_set = set(selected_run_ids)
+
+        # Phase 2: select up to 1 batch of eligible ticks given remaining runs and has_runs.
+        # Seed remaining runs (and any tick flagged has_runs=True) with started_at=cutoff_at
+        # so Phase 1 finds 0 expired runs and exits immediately into Phase 2.
+        with _connect_rw(db_ticks) as conn, conn:
+            for t in ticks:
+                conn.execute(
+                    '''INSERT INTO check_ticks(id, started_at, finished_at, status,
+                                               wake_failed, unnotified_tasks, checks_deferred, wake_disabled)
+                       VALUES(?, ?, ?, 'ok', 0, 0, 0, 0)''',
+                    (int(t['id']), t['started_at'], t['started_at']),
+                )
+            ticks_with_seeded_runs = set()
+            for r in runs:
+                rid = int(r['id'])
+                if rid not in selected_run_set:
+                    tid = int(r['tick_id'])
+                    ticks_with_seeded_runs.add(tid)
+                    conn.execute(
+                        '''INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at,
+                                                  exit_code, outcome, stdout_excerpt, stderr_excerpt,
+                                                  events_deferred, clock_anomaly)
+                           VALUES(?, ?, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)''',
+                        (rid, tid, cutoff_at, cutoff_at),
+                    )
+            next_synth_id = max(before_runs, default=0) + 1
+            for t in ticks:
+                tid = int(t['id'])
+                if bool(t['has_runs']) and tid not in ticks_with_seeded_runs:
+                    conn.execute(
+                        '''INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at,
+                                                  exit_code, outcome, stdout_excerpt, stderr_excerpt,
+                                                  events_deferred, clock_anomaly)
+                           VALUES(?, ?, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)''',
+                        (next_synth_id, tid, cutoff_at, cutoff_at),
+                    )
+                    next_synth_id += 1
+
+        tick_calls = [0]
+
+        def mono_stop_after_one_tick_batch():
+            tick_calls[0] += 1
+            return 0.0 if tick_calls[0] <= 2 else 100.0
+
+        app.prune_check_history(
+            db_ticks, current_tick_id, cutoff_at,
+            batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_tick_batch,
+        )
+        with _connect_rw(db_ticks) as conn:
             after_ticks = {row[0] for row in conn.execute('SELECT id FROM check_ticks')}
 
         return {
             'ok': True,
             'op': 'select_prune_targets',
-            'run_ids': sorted(before_runs - after_runs),
+            'run_ids': selected_run_ids,
             'tick_ids': sorted(before_ticks - after_ticks),
         }
     finally:
-        _remove_db_files(db_path)
+        _remove_db_files(db_runs)
+        _remove_db_files(db_ticks)
 
 
 def _eval_check_event_keys(inp, env):
@@ -1765,6 +1838,7 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(command='scripts/missing.sh')]})
     add({'checks': [base_chk(command='.')]})
     add({'checks': [base_chk(command='scripts/unresolved.sh')]})
+    add({'checks': [], 'task_stagnation': 'not-a-table'})
     add({'checks': [], 'task_stagnation': {'unknown': 1}})
     add({'checks': [], 'task_stagnation': {'enabled': 1}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 0}})
@@ -1894,6 +1968,9 @@ def _gen_plan_mirror_sync(rng, rand_count):
     # Command identity change resets fault_count to 0
     c1_new_cmd = _make_validated_check('c1', cmd_path='scripts/new.sh', real_path='/repo/scripts/new.sh')
     add([_make_existing_row(c1, fault_count=3)], [c1_new_cmd])
+    # Different command path (e.g. symlink) with identical command_identity preserves fault_count
+    c1_symlink = _make_validated_check('c1', cmd_path='scripts/symlink.sh', real_path='/repo/scripts/ok.sh')
+    add([_make_existing_row(c1, fault_count=2)], [c1_symlink])
     # String vs array command same identity preserves fault_count; arg change resets fault_count
     c1_arr = _make_validated_check('c1', cmd_path='scripts/ok.sh', args=['--x'])
     add([_make_existing_row(c1, fault_count=2)], [c1_arr])
@@ -2003,6 +2080,7 @@ def _gen_detect_stagnation(rng, rand_count):
     add(True, 100, now, [cand('over-1s', _iso_utc(now - 101))])
     # Oldest-only invalid created_at rule (even if second candidate is valid and older/newer)
     add(True, 100, now, [cand('bad-ts', 'not-a-timestamp'), cand('valid-old', _iso_utc(now - 500))])
+    add(True, 100, now, [cand('bad-oldest', '0000-not-a-timestamp'), cand('valid-old', _iso_utc(now - 500))])
     add(True, 100, now, [cand('b-bad', '2020-01-01T00:00:00+00:00'), cand('a-bad', '2019-bad')])
     # Tie-breaker on created_at ASC, task_id ASC
     add(True, 100, now, [cand('t-b', _iso_utc(now - 200)), cand('t-a', _iso_utc(now - 200))])
@@ -2029,8 +2107,9 @@ def _gen_detect_stagnation(rng, rand_count):
         open_notice={'task_id': 'notice-2', 'request': 'old', 'kind': 'stagnation', 'lane': 'todo'},
         last_done_at=_iso_utc(now))
 
-    # Long request/remaining truncation
+    # Long request (1000 chars) and remaining (2000 chars) truncation
     add(True, 100, now, [cand('x' * 980, _iso_utc(now - 200))])
+    add(True, 100, now, [cand('r' * 2010, _iso_utc(now - 200))])
 
     for _ in range(rand_count):
         enabled = rng.random() > 0.1
@@ -2373,6 +2452,10 @@ def _gen_finalize_tick(rng, rand_count):
     add(14, 'failed', 1, 3.0, None, 0, 0, error_msg='mirror err')
     add(15, 'failed', 1, 3.0, 2, 1, 1, error_msg='stagnation err', end_wake_skipped=True)
     add(16, 'failed', 1, 3.0, 0, 0, None, error_msg='stagnation err', db_error='disk full')
+    # Regression (F1): elapsed >= 90.0 (end_work_deadline) with end_wake_skipped=False
+    add(17, 'ok', 0, 90.0, 0, 0, 2, end_wake_skipped=False)
+    add(18, 'ok', 0, 120.0, 1, 0, 3, end_wake_skipped=False)
+    add(19, 'ok', 0, 120.0, 0, 0, None, db_error='database is locked', end_wake_skipped=False)
 
     for i in range(rand_count):
         status = rng.choice(['ok', 'aborted', 'config_error', 'failed'])
@@ -2454,20 +2537,57 @@ def _gen_select_prune_targets(rng, rand_count):
             {'id': 3, 'started_at': _iso_utc(cutoff_ts - 8), 'has_runs': False},
         ],
     )
+    # Regression (F5): run batch overflow on tick 1 + expired empty tick 2 -> run_ids=[1,2], tick_ids=[2]
+    add(
+        cutoff_iso, 99, 2,
+        [
+            {'id': 1, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 10)},
+            {'id': 2, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 9)},
+            {'id': 3, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 8)},
+        ],
+        [
+            {'id': 1, 'started_at': _iso_utc(cutoff_ts - 10), 'has_runs': True},
+            {'id': 2, 'started_at': _iso_utc(cutoff_ts - 9), 'has_runs': False},
+        ],
+    )
+    # Both run batch overflow and tick batch overflow simultaneously -> run_ids=[1,2], tick_ids=[2,3]
+    add(
+        cutoff_iso, 99, 2,
+        [
+            {'id': 1, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 10)},
+            {'id': 2, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 9)},
+            {'id': 3, 'tick_id': 1, 'started_at': _iso_utc(cutoff_ts - 8)},
+        ],
+        [
+            {'id': 1, 'started_at': _iso_utc(cutoff_ts - 10), 'has_runs': True},
+            {'id': 2, 'started_at': _iso_utc(cutoff_ts - 9), 'has_runs': False},
+            {'id': 3, 'started_at': _iso_utc(cutoff_ts - 8), 'has_runs': False},
+            {'id': 4, 'started_at': _iso_utc(cutoff_ts - 7), 'has_runs': False},
+        ],
+    )
 
-    for _ in range(rand_count):
-        batch_size = rng.choice([2, 5, 200])
-        n_ticks = rng.randint(1, 8)
+    for idx_rand in range(rand_count):
+        batch_size = rng.choice([2, 3, 5, 200])
+        n_ticks = rng.randint(2, 10)
         ticks_raw = []
+        # Bias a subset of cases toward expired ticks so run/tick batch overflows trigger regularly.
+        expired_bias = (idx_rand % 3 == 0)
         for tid in range(1, n_ticks + 1):
-            delta = rng.choice([-100.0, -1.0, 0.0, 1.0, 100.0])
+            if expired_bias:
+                delta = rng.choice([-100.0, -10.0, -1.0, 0.0, 10.0])
+            else:
+                delta = rng.choice([-100.0, -1.0, 0.0, 1.0, 100.0])
             ticks_raw.append({'id': tid, 'started_at': _iso_utc(cutoff_ts + delta), 'delta': delta})
         current_tick_id = rng.randint(1, n_ticks + 1)
 
         runs = []
         run_id = 1
         for t in ticks_raw:
-            for _ in range(rng.randint(0, 2)):
+            max_runs = 3 if (expired_bias and t['id'] == 1) else 2
+            n_runs = rng.randint(0, max_runs)
+            if expired_bias and t['id'] > 1 and rng.random() < 0.7:
+                n_runs = 0
+            for _ in range(n_runs):
                 r_delta = max(t['delta'], rng.choice([-50.0, -0.000001, 0.0, 50.0]))
                 runs.append({
                     'id': run_id,
@@ -2477,21 +2597,22 @@ def _gen_select_prune_targets(rng, rand_count):
                 })
                 run_id += 1
 
-        # Keep cases cleanly aligned with single-batch Phase 1/2 semantics
+        # Derive has_runs strictly from remaining runs after 1 batch of expired runs is deleted.
         expired_runs = [r for r in runs if r['expired']]
-        if len(expired_runs) > batch_size:
-            # Cap runs batch; mark any tick with remaining runs as has_runs=True and keep no eligible ticks
-            kept_run_ticks = {r['tick_id'] for r in runs if r not in expired_runs[:batch_size]}
-            ticks = [
-                {'id': t['id'], 'started_at': t['started_at'], 'has_runs': (t['id'] in kept_run_ticks) or (t['delta'] < 0.0)}
-                for t in ticks_raw
-            ]
-        else:
-            remaining_run_ticks = {r['tick_id'] for r in runs if not r['expired']}
-            ticks = [
-                {'id': t['id'], 'started_at': t['started_at'], 'has_runs': t['id'] in remaining_run_ticks}
-                for t in ticks_raw
-            ]
+        selected_run_ids = {
+            r['id'] for r in sorted(expired_runs, key=lambda x: x['id'])[:batch_size]
+        }
+        remaining_run_ticks = {
+            r['tick_id'] for r in runs if r['id'] not in selected_run_ids
+        }
+        ticks = [
+            {
+                'id': t['id'],
+                'started_at': t['started_at'],
+                'has_runs': t['id'] in remaining_run_ticks,
+            }
+            for t in ticks_raw
+        ]
 
         runs_clean = [{'id': r['id'], 'tick_id': r['tick_id'], 'started_at': r['started_at']} for r in runs]
         add(cutoff_iso, current_tick_id, batch_size, runs_clean, ticks)
@@ -2518,6 +2639,13 @@ def _gen_check_event_keys(rng, rand_count):
         {'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k3'},
         {'check_name': 'c1', 'kind': 'fault', 'dedup_key': 'k2'},
         {'check_name': 'other', 'kind': 'event', 'dedup_key': 'k2'},
+    ])
+    # Empty dedup_key and kind='stagnation'
+    add('c1', ['', 'k1', 'stag-k', ''], [
+        {'check_name': 'c1', 'kind': 'event', 'dedup_key': ''},
+        {'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1'},
+        {'check_name': 'c1', 'kind': 'stagnation', 'dedup_key': 'stag-k'},
+        {'check_name': 'c1', 'kind': 'stagnation', 'dedup_key': ''},
     ])
     # Large snapshot
     add('c1', [f'k{i}' for i in range(0, 500, 3)], [
@@ -2656,8 +2784,30 @@ def _gen_check_status_data(rng, rand_count):
             {'name': 'disabled', 'enabled': 0, 'interval': 10.0, 'last_started': _iso_utc(now - 999), 'last_actual_started_at': _iso_utc(now - 999), 'last_outcome': 'ok_silent'},
             {'name': 'no_hist', 'enabled': 1, 'interval': 10.0, 'last_started': None, 'last_actual_started_at': None, 'last_outcome': None},
             {'name': 'ok_tie', 'enabled': 1, 'interval': 60.0, 'last_started': _iso_utc(now - 60.0025), 'last_actual_started_at': _iso_utc(now - 50), 'last_outcome': 'ok_silent'},
+        ],
+    )
+    # Failure base uses last_actual_started_at instead of last_started
+    add(
+        now,
+        20,
+        [],
+        0,
+        [],
+        [
             {'name': 'fail_base', 'enabled': 1, 'interval': 60.0, 'last_started': _iso_utc(now - 100), 'last_actual_started_at': _iso_utc(now - 70.0015), 'last_outcome': 'failed_exit'},
         ],
+    )
+    # Legacy schema check_ticks without wake_disabled column
+    add(
+        now,
+        20,
+        [
+            {'id': 1, 'started_at': _iso_utc(now - 120), 'finished_at': _iso_utc(now - 119), 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0},
+            {'id': 2, 'started_at': _iso_utc(now - 60), 'finished_at': _iso_utc(now - 59), 'status': 'aborted', 'wake_failed': 1, 'unnotified_tasks': 2, 'checks_deferred': 1},
+        ],
+        1,
+        [],
+        [],
     )
 
     # Large snapshot (~1500 ticks, ~2000 runs, ~50 checks)
@@ -2765,7 +2915,12 @@ GENERATORS = {
 
 def generate_cases(*, seed=DEFAULT_SEED, ops=None, random_per_op=None):
     """op ごとに決定的ケースを生成し、app.py の実関数で expected を付与して返す。"""
-    selected_ops = tuple(ops) if ops else SUPPORTED_OPS
+    if ops is not None:
+        selected_ops = tuple(ops)
+        if not selected_ops:
+            raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
+    else:
+        selected_ops = SUPPORTED_OPS
     for op in selected_ops:
         if op not in SUPPORTED_OPS:
             raise ValueError(f'未対応の op です: {op!r}')
@@ -2779,7 +2934,14 @@ def generate_cases(*, seed=DEFAULT_SEED, ops=None, random_per_op=None):
             rand_n = DEFAULT_RANDOM_COUNTS[op] if random_per_op is None else int(random_per_op)
             inputs = GENERATORS[op](op_rng, max(0, rand_n))
             evaluator = EVALUATORS[op]
+            seen_inputs = set()
             for inp in inputs:
+                dedup_key = json.dumps(
+                    inp, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False,
+                )
+                if dedup_key in seen_inputs:
+                    continue
+                seen_inputs.add(dedup_key)
                 expected = evaluator(inp, env)
                 records.append({
                     'op': op,
@@ -2821,7 +2983,7 @@ def _invoke_adapter(adapter_cmd, payload, *, timeout):
     )
     try:
         stdout, stderr = process.communicate(
-            input=json.dumps(payload, ensure_ascii=False, separators=(',', ':')),
+            input=json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False),
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
@@ -2836,8 +2998,8 @@ def _invoke_adapter(adapter_cmd, payload, *, timeout):
             f'adapter exited with code {process.returncode}: {stderr.strip()}'
         )
     try:
-        parsed = json.loads(stdout)
-    except json.JSONDecodeError as error:
+        parsed = json.loads(stdout, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as error:
         raise RuntimeError(f'adapter returned invalid JSON: {error}') from error
     if not isinstance(parsed, dict):
         raise RuntimeError('adapter response must be a JSON object')
@@ -2859,7 +3021,11 @@ def _compare_json_strict(expected, actual, path='$'):
             return (path, expected, actual)
         return None
     if isinstance(expected, float) and isinstance(actual, float):
-        if not (math.isfinite(expected) and math.isfinite(actual)) or expected != actual:
+        if (
+            not (math.isfinite(expected) and math.isfinite(actual))
+            or expected != actual
+            or math.copysign(1.0, expected) != math.copysign(1.0, actual)
+        ):
             return (path, expected, actual)
         return None
     if type(expected) is not type(actual):
@@ -2908,19 +3074,41 @@ def _compare_case_response(op, expected, actual):
             return ('$.keys', sorted(allowed_keys), sorted(actual.keys()))
         err = actual.get('error')
         valid_codes = PARSE_EVENTS_ERROR_CODES if op == 'parse_events' else VALIDATE_CONFIG_ERROR_CODES
-        if not isinstance(err, dict) or err.get('code') not in valid_codes or not isinstance(err.get('message'), str) or not err.get('message'):
+        if not isinstance(err, dict):
+            return ('$.error', {'code_in': sorted(valid_codes)}, err)
+        if set(err.keys()) != {'code', 'message'}:
+            return ('$.error.keys', ['code', 'message'], sorted(err.keys()))
+        code = err.get('code')
+        msg = err.get('message')
+        if not isinstance(code, str) or code not in valid_codes or not isinstance(msg, str) or not msg:
             return ('$.error', {'code_in': sorted(valid_codes)}, err)
         return None
 
     return _compare_json_strict(expected, actual)
 
 
+def _validate_timeout(timeout):
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ValueError(f'--timeout は有限の正数である必要があります: {timeout!r}')
+    return float(timeout)
+
+
 def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
-    selected_ops = frozenset(ops) if ops else None
-    if selected_ops is not None:
+    timeout_val = _validate_timeout(timeout)
+    if ops is not None:
+        selected_ops = frozenset(ops)
+        if not selected_ops:
+            raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
         for op in selected_ops:
             if op not in SUPPORTED_OPS:
                 raise ValueError(f'未対応の op です: {op!r}')
+    else:
+        selected_ops = None
 
     by_op = {}
     mismatches = []
@@ -2961,15 +3149,11 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
             continue
 
         op = case.get('op')
-        if selected_ops is not None and op not in selected_ops:
-            continue
-
-        op_label = op if isinstance(op, str) and op else '<missing>'
-        bucket = _op_bucket(op_label)
-        total_cases += 1
-        bucket['total'] += 1
-
         if not isinstance(op, str) or op not in SUPPORTED_OPS:
+            op_label = op if isinstance(op, str) and op else '<missing>'
+            bucket = _op_bucket(op_label)
+            total_cases += 1
+            bucket['total'] += 1
             error_cases += 1
             bucket['errors'] += 1
             mismatches.append({
@@ -2982,6 +3166,13 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
                 'error': f'unsupported or missing op: {op!r}',
             })
             continue
+
+        if selected_ops is not None and op not in selected_ops:
+            continue
+
+        bucket = _op_bucket(op)
+        total_cases += 1
+        bucket['total'] += 1
 
         inp = case.get('input')
         if not isinstance(inp, dict) or inp.get('op') != op:
@@ -3014,7 +3205,7 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
 
         expected = case['expected']
         try:
-            actual = _invoke_adapter(adapter_cmd, inp, timeout=timeout)
+            actual = _invoke_adapter(adapter_cmd, inp, timeout=timeout_val)
         except (TimeoutError, RuntimeError, OSError, ValueError) as error:
             error_cases += 1
             bucket['errors'] += 1
@@ -3073,48 +3264,81 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
 
 
 def _default_adapter_cmd():
-    release_bin = ROOT / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
-    if release_bin.is_file():
-        return [os.fspath(release_bin)]
-    debug_bin = ROOT / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter'
-    if debug_bin.is_file():
-        return [os.fspath(debug_bin)]
+    """既定の外部アダプタコマンドを返す。
+
+    探索順は (1) ビルド済み release バイナリ → (2) ビルド済み debug バイナリ →
+    (3) `cargo run --locked --offline` フォールバック。
+    `cargo run` フォールバックはケースごとに `cargo run` プロセスを起動するため低速であり、
+    通常は事前に `cargo build --release -p cue-core-adapter --locked` しておくことを推奨する。
+    """
+    target_dirs = []
+    env_target = os.environ.get('CARGO_TARGET_DIR')
+    if env_target:
+        target_dirs.append(Path(env_target).expanduser())
+    default_target = ROOT / 'core-rs' / 'target'
+    if default_target not in target_dirs:
+        target_dirs.append(default_target)
+
+    for profile in ('release', 'debug'):
+        for tdir in target_dirs:
+            candidate = tdir / profile / 'cue-core-adapter'
+            if candidate.is_file():
+                return [os.fspath(candidate)]
+
     cargo = shutil.which('cargo')
     if cargo:
         return [
             cargo, 'run', '-q', '--manifest-path',
             os.fspath(ROOT / 'core-rs' / 'Cargo.toml'),
-            '-p', 'cue-core-adapter',
+            '-p', 'cue-core-adapter', '--locked', '--offline',
         ]
     raise RuntimeError('cue-core-adapter バイナリおよび cargo が見つかりません')
 
 
+def _parse_ops_arg(raw_ops):
+    if raw_ops is None:
+        return None
+    ops = [item.strip() for item in raw_ops.split(',') if item.strip()]
+    if not ops:
+        raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
+    for op in ops:
+        if op not in SUPPORTED_OPS:
+            raise ValueError(f'未対応の op です: {op!r}')
+    return ops
+
+
 def _cmd_generate(args):
-    ops = [item.strip() for item in args.ops.split(',') if item.strip()] if args.ops else None
+    ops = _parse_ops_arg(args.ops)
+    out_path = Path(args.out).expanduser()
+    if not args.overwrite and os.path.lexists(out_path):
+        raise FileExistsError(f'出力先が既に存在します: {args.out}')
     records = generate_cases(seed=args.seed, ops=ops, random_per_op=args.random_per_op)
-    _write_jsonl(args.out, records)
+    _write_jsonl(out_path, records, overwrite=args.overwrite)
     return 0
 
 
 def _cmd_run(args):
+    timeout_val = _validate_timeout(args.timeout)
+    ops = _parse_ops_arg(args.ops)
     cases_path = Path(args.cases).expanduser()
     out_path = Path(args.out).expanduser() if args.out is not None else None
     if out_path is not None and _same_file(cases_path, out_path):
         raise ValueError(f'出力先が入力ケースと同じファイルを指しています: {args.out}')
+    if out_path is not None and not args.overwrite and os.path.lexists(out_path):
+        raise FileExistsError(f'出力先が既に存在します: {args.out}')
 
     cases = _read_jsonl(cases_path)
-    ops = [item.strip() for item in args.ops.split(',') if item.strip()] if args.ops else None
     adapter_cmd = args.adapter_cmd if args.adapter_cmd is not None else _default_adapter_cmd()
-    report = run_cases(cases, adapter_cmd=adapter_cmd, timeout=args.timeout, ops=ops)
+    report = run_cases(cases, adapter_cmd=adapter_cmd, timeout=timeout_val, ops=ops)
     for warning in report.get('warnings', []):
         print(f'core_difftest: warning: {warning}', file=sys.stderr)
-    text = json.dumps(report, ensure_ascii=False, indent=2)
+    text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     if out_path is not None:
-        _write_atomic(out_path, lambda handle: handle.write(text + '\n'))
+        _write_atomic(out_path, lambda handle: handle.write(text + '\n'), overwrite=args.overwrite)
     else:
         print(text)
     summary = report['summary']
-    return 1 if (summary['mismatched_cases'] or summary['error_cases']) else 0
+    return 1 if (summary['mismatched_cases'] or summary['error_cases'] or summary['compared_cases'] == 0) else 0
 
 
 def build_parser():
@@ -3129,6 +3353,7 @@ def build_parser():
     gen.add_argument('--ops', default=None, help='生成する op のカンマ区切りフィルタ')
     gen.add_argument('--random-per-op', type=int, default=None,
                      help='op あたりのランダムケース数上書き (省略時は op 別既定値)')
+    gen.add_argument('--overwrite', action='store_true', help='既存の出力先ファイルを上書きする')
     gen.set_defaults(func=_cmd_generate)
 
     run = sub.add_parser('run', help='ケース JSONL を外部アダプタに通して期待出力と比較する')
@@ -3139,6 +3364,7 @@ def build_parser():
     run.add_argument('--timeout', type=float, default=DEFAULT_ADAPTER_TIMEOUT,
                      help=f'1 ケースあたりのタイムアウト秒 (既定 {DEFAULT_ADAPTER_TIMEOUT})')
     run.add_argument('--ops', default=None, help='実行する op のカンマ区切りフィルタ')
+    run.add_argument('--overwrite', action='store_true', help='既存の出力先ファイルを上書きする')
     run.set_defaults(func=_cmd_run)
     return parser
 

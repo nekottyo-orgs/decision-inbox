@@ -3,10 +3,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -31,6 +33,7 @@ class CoreDifftestUnitTests(unittest.TestCase):
         self.assertIsNotNone(core_difftest._compare_json_strict(True, 1))
         self.assertIsNotNone(core_difftest._compare_json_strict(False, 0))
         self.assertIsNotNone(core_difftest._compare_json_strict(1, 1.0))
+        self.assertIsNotNone(core_difftest._compare_json_strict(-0.0, 0.0))
         self.assertIsNone(core_difftest._compare_json_strict({'a': [1, True, 'x']}, {'a': [1, True, 'x']}))
 
     def test_generate_is_deterministic_across_all_ops(self):
@@ -87,7 +90,7 @@ class CoreDifftestUnitTests(unittest.TestCase):
         self.assertEqual(rep_no_exp['summary']['error_cases'], 1)
         self.assertEqual(rep_no_exp['mismatches'][0]['kind'], 'missing_expected')
 
-        # 5. Zero compared cases emits warning via CLI
+        # 5. Zero compared cases emits warning and fails closed (returncode=1) via CLI
         with tempfile.TemporaryDirectory() as tmp:
             empty_cases = Path(tmp) / 'empty.jsonl'
             empty_cases.write_text('', encoding='utf-8')
@@ -95,11 +98,302 @@ class CoreDifftestUnitTests(unittest.TestCase):
                 [sys.executable, str(SCRIPT), 'run', '--cases', str(empty_cases), '--adapter-cmd', 'true'],
                 capture_output=True, text=True, timeout=15,
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
             self.assertIn('no_compared_cases', res.stderr)
             parsed = json.loads(res.stdout)
             self.assertEqual(parsed['summary']['compared_cases'], 0)
             self.assertTrue(any('no_compared_cases' in w for w in parsed['warnings']))
+
+    def test_rejects_nonstandard_json_and_extra_error_keys_and_non_string_code(self):
+        parse_invalid_case = {
+            'op': 'parse_events',
+            'input': {'op': 'parse_events', 'stdout_b64': 'e2JhZAo='},
+            'expected': {'ok': True, 'op': 'parse_events', 'valid': False},
+        }
+        due_case = {
+            'op': 'wake_format_reasons',
+            'input': {'op': 'wake_format_reasons', 'reasons': ['a'], 'limit': 200},
+            'expected': {
+                'ok': True,
+                'op': 'wake_format_reasons',
+                'sanitized': ['a'],
+                'formatted': ' reasons=[a]',
+                'default_limit_formatted': ' reasons=[a]',
+            },
+        }
+
+        # Extra key in valid=False error must mismatch (not match)
+        extra_key_cmd = [
+            sys.executable, '-c',
+            'print(\'{"ok":true,"op":"parse_events","valid":false,"error":{"code":"invalid_json","message":"bad","extra":1}}\')',
+        ]
+        rep_extra = core_difftest.run_cases([parse_invalid_case], adapter_cmd=extra_key_cmd)
+        self.assertEqual(rep_extra['summary']['matched_cases'], 0)
+        self.assertEqual(rep_extra['summary']['mismatched_cases'], 1)
+        self.assertEqual(rep_extra['mismatches'][0]['field'], '$.error.keys')
+
+        # Extra key + NaN value in valid=False error must fail closed as adapter_error
+        extra_nan_cmd = [
+            sys.executable, '-c',
+            'print(\'{"ok":true,"op":"parse_events","valid":false,"error":{"code":"invalid_json","message":"bad","extra":NaN}}\')',
+        ]
+        rep_extra_nan = core_difftest.run_cases([parse_invalid_case], adapter_cmd=extra_nan_cmd)
+        self.assertEqual(rep_extra_nan['summary']['matched_cases'], 0)
+        self.assertEqual(rep_extra_nan['summary']['error_cases'], 1)
+        self.assertEqual(rep_extra_nan['mismatches'][0]['kind'], 'adapter_error')
+
+        # NaN in normal op response must fail closed as adapter_error
+        nan_resp_cmd = [
+            sys.executable, '-c',
+            'print(\'{"ok":true,"op":"wake_format_reasons","sanitized":["a"],"formatted":" reasons=[a]","default_limit_formatted":NaN}\')',
+        ]
+        rep_nan = core_difftest.run_cases([due_case], adapter_cmd=nan_resp_cmd)
+        self.assertEqual(rep_nan['summary']['error_cases'], 1)
+        self.assertEqual(rep_nan['mismatches'][0]['kind'], 'adapter_error')
+
+        # Non-string / unhashable error.code must mismatch without crashing
+        diff = core_difftest._compare_case_response(
+            'parse_events',
+            parse_invalid_case['expected'],
+            {'ok': True, 'op': 'parse_events', 'valid': False, 'error': {'code': ['invalid_json'], 'message': 'bad'}},
+        )
+        self.assertIsNotNone(diff)
+        self.assertEqual(diff[0], '$.error')
+
+        # Input JSONL containing NaN / Infinity / -Infinity is rejected by _read_jsonl and CLI
+        with tempfile.TemporaryDirectory() as tmp:
+            for token in ('NaN', 'Infinity', '-Infinity'):
+                bad_jsonl = Path(tmp) / f'bad_{token}.jsonl'
+                bad_jsonl.write_text(
+                    '{"op":"wake_format_reasons","input":{"op":"wake_format_reasons","reasons":[],"limit":1},"expected":{"x":' + token + '}}\n',
+                    encoding='utf-8',
+                )
+                with self.assertRaises(ValueError):
+                    core_difftest._read_jsonl(bad_jsonl)
+                cli_res = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'run', '--cases', str(bad_jsonl), '--adapter-cmd', 'true'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(cli_res.returncode, 2)
+
+    def test_validate_config_evaluator_does_not_fall_through_to_host_fs(self):
+        env = core_difftest._ScratchEnv()
+        try:
+            # Counterexample 1: checkout_root='/', command='/bin/sh'
+            unregistered = {
+                'op': 'validate_config',
+                'config': {'checks': [{'name': 'c1', 'interval': 60, 'command': '/bin/sh', 'timeout': 10, 'skill': 's'}]},
+                'command_context': {'checkout_root': '/', 'resolved_commands': {}},
+            }
+            res_unreg = core_difftest._eval_validate_config(unregistered, env)
+            self.assertEqual(res_unreg, {'ok': True, 'op': 'validate_config', 'valid': False})
+
+            registered = {
+                'op': 'validate_config',
+                'config': {'checks': [{'name': 'c1', 'interval': 60, 'command': '/bin/sh', 'timeout': 10, 'skill': 's'}]},
+                'command_context': {
+                    'checkout_root': '/',
+                    'resolved_commands': {'/bin/sh': {'real_path': '/bin/sh', 'is_file': True}},
+                },
+            }
+            res_reg = core_difftest._eval_validate_config(registered, env)
+            self.assertTrue(res_reg['valid'])
+            self.assertEqual(res_reg['checks'][0]['argv'], ['/bin/sh'])
+
+            # Counterexample 2: checkout_root is a symlink on host FS -> Path.resolve() must not flip valid
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                real_repo = tmp_path / 'real_repo'
+                (real_repo / 'scripts').mkdir(parents=True)
+                (real_repo / 'scripts' / 'ok.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+                link_repo = tmp_path / 'link_repo'
+                link_repo.symlink_to(real_repo)
+                sym_case = {
+                    'op': 'validate_config',
+                    'config': {'checks': [{'name': 'c1', 'interval': 60, 'command': 'scripts/ok.sh', 'timeout': 10, 'skill': 's'}]},
+                    'command_context': {
+                        'checkout_root': str(link_repo),
+                        'resolved_commands': {
+                            'scripts/ok.sh': {'real_path': f'{link_repo}/scripts/ok.sh', 'is_file': True},
+                        },
+                    },
+                }
+                res_sym = core_difftest._eval_validate_config(sym_case, env)
+                self.assertTrue(res_sym['valid'])
+                self.assertEqual(res_sym['checks'][0]['argv'], [f'{link_repo}/scripts/ok.sh'])
+        finally:
+            env.close()
+
+    def test_fail_closed_cli_args_and_malformed_op_rows(self):
+        # Non-string / unhashable / missing op rows must be counted as invalid_case even with --ops
+        bad_cases = [
+            {'op': None, 'input': {}, 'expected': {}},
+            {'op': 123, 'input': {}, 'expected': {}},
+            {'op': ['wake_format_reasons'], 'input': {}, 'expected': {}},
+            {'op': 'unknown_op', 'input': {}, 'expected': {}},
+        ]
+        rep = core_difftest.run_cases(bad_cases, adapter_cmd=['true'], ops=['wake_format_reasons'])
+        self.assertEqual(rep['summary']['total_cases'], 4)
+        self.assertEqual(rep['summary']['compared_cases'], 0)
+        self.assertEqual(rep['summary']['error_cases'], 4)
+        self.assertTrue(all(m['kind'] == 'invalid_case' for m in rep['mismatches']))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cases_path = tmp_dir / 'cases.jsonl'
+            cases_path.write_text('', encoding='utf-8')
+            out_path = tmp_dir / 'out.jsonl'
+
+            for bad_ops in ('', ',', ' , ', 'unknown_op', 'due_info,unknown_op'):
+                g_res = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'generate', '--ops', bad_ops, '--out', str(out_path)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(g_res.returncode, 2, f'--ops={bad_ops!r}: {g_res.stderr}')
+
+                r_res = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'run', '--cases', str(cases_path), '--ops', bad_ops, '--adapter-cmd', 'true'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r_res.returncode, 2, f'--ops={bad_ops!r}: {r_res.stderr}')
+
+            for bad_timeout in ('inf', '-inf', 'nan', '0', '-1'):
+                t_res = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'run', '--cases', str(cases_path), '--timeout', bad_timeout, '--adapter-cmd', 'true'],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(t_res.returncode, 2, f'--timeout={bad_timeout!r}: {t_res.stderr}')
+
+    def test_finalize_tick_and_select_prune_targets_regressions(self):
+        env = core_difftest._ScratchEnv()
+        try:
+            # F1: elapsed_sec >= 90.0 with end_wake_skipped=False must not set end_wake_truncated=True
+            for unnotified, db_err in ((2, None), (None, 'database is locked')):
+                fin_case = {
+                    'op': 'finalize_tick',
+                    'tick_id': 1,
+                    'proposed_status': 'ok',
+                    'proposed_exit_code': 0,
+                    'started_at': '2023-11-14T22:13:20.000000+00:00',
+                    'finished_at': '2023-11-14T22:15:20.000000+00:00',
+                    'checks_deferred': 0,
+                    'wake_failed': 0,
+                    'unnotified_tasks': unnotified,
+                    'elapsed_sec': 120.0,
+                    'error_msg': None,
+                    'db_error': db_err,
+                    'end_wake_skipped': False,
+                }
+                res = core_difftest._eval_finalize_tick(fin_case, env)
+                self.assertFalse(res['end_wake_truncated'])
+
+            # F5: run batch overflow on tick 1 + expired empty tick 2 -> run_ids=[1,2], tick_ids=[2]
+            prune_case = {
+                'op': 'select_prune_targets',
+                'cutoff_at': '2023-11-14T22:13:20.000000+00:00',
+                'current_tick_id': 99,
+                'batch_size': 2,
+                'runs': [
+                    {'id': 1, 'tick_id': 1, 'started_at': '2023-11-14T22:13:10.000000+00:00'},
+                    {'id': 2, 'tick_id': 1, 'started_at': '2023-11-14T22:13:11.000000+00:00'},
+                    {'id': 3, 'tick_id': 1, 'started_at': '2023-11-14T22:13:12.000000+00:00'},
+                ],
+                'ticks': [
+                    {'id': 1, 'started_at': '2023-11-14T22:13:10.000000+00:00', 'has_runs': True},
+                    {'id': 2, 'started_at': '2023-11-14T22:13:11.000000+00:00', 'has_runs': False},
+                ],
+            }
+            prune_res = core_difftest._eval_select_prune_targets(prune_case, env)
+            self.assertEqual(prune_res['run_ids'], [1, 2])
+            self.assertEqual(prune_res['tick_ids'], [2])
+        finally:
+            env.close()
+
+    def test_write_atomic_refuses_overwrite_by_default_and_secures_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nested_out = tmp_path / 'priv_sub' / 'deep' / 'cases.jsonl'
+            gen1 = subprocess.run(
+                [sys.executable, str(SCRIPT), 'generate', '--ops', 'wake_format_reasons', '--random-per-op', '0', '--out', str(nested_out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(gen1.returncode, 0, gen1.stderr)
+            self.assertEqual(stat.S_IMODE((tmp_path / 'priv_sub').stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((tmp_path / 'priv_sub' / 'deep').stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(nested_out.stat().st_mode), 0o600)
+
+            # Second write without --overwrite must fail with exit code 2
+            gen2 = subprocess.run(
+                [sys.executable, str(SCRIPT), 'generate', '--ops', 'wake_format_reasons', '--random-per-op', '0', '--out', str(nested_out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(gen2.returncode, 2)
+
+            # With --overwrite it succeeds
+            gen3 = subprocess.run(
+                [sys.executable, str(SCRIPT), 'generate', '--ops', 'wake_format_reasons', '--random-per-op', '0', '--overwrite', '--out', str(nested_out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(gen3.returncode, 0, gen3.stderr)
+
+    def test_default_adapter_cmd_respects_cargo_target_dir_and_locked_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / 'custom-target'
+            (tdir / 'release').mkdir(parents=True)
+            fake_bin = tdir / 'release' / 'cue-core-adapter'
+            fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+            old = os.environ.get('CARGO_TARGET_DIR')
+            try:
+                os.environ['CARGO_TARGET_DIR'] = str(tdir)
+                cmd = core_difftest._default_adapter_cmd()
+                self.assertEqual(cmd, [str(fake_bin)])
+            finally:
+                if old is None:
+                    os.environ.pop('CARGO_TARGET_DIR', None)
+                else:
+                    os.environ['CARGO_TARGET_DIR'] = old
+
+        # When no prebuilt binaries exist, fallback uses cargo run --locked --offline
+        with mock.patch.object(Path, 'is_file', return_value=False), \
+                mock.patch('shutil.which', return_value='/usr/bin/cargo'):
+            fallback = core_difftest._default_adapter_cmd()
+            self.assertIn('--locked', fallback)
+            self.assertIn('--offline', fallback)
+
+    def test_generated_cases_have_no_duplicates_and_hit_new_boundaries(self):
+        cases = core_difftest.generate_cases(seed=848)
+        seen = set()
+        for rec in cases:
+            key = (rec['op'], json.dumps(rec['input'], ensure_ascii=False, sort_keys=True, separators=(',', ':')))
+            self.assertNotIn(key, seen)
+            seen.add(key)
+
+        stags = [r for r in cases if r['op'] == 'detect_stagnation']
+        self.assertTrue(any(
+            r['expected'].get('action') == 'created' and len(r['expected']['task']['remaining']) == 2000
+            for r in stags
+        ))
+        self.assertTrue(any(
+            len(r['input']['candidates']) > 1 and r['expected'].get('reason') == 'invalid_created_at'
+            for r in stags
+        ))
+        statuses = [r for r in cases if r['op'] == 'check_status_data']
+        self.assertTrue(any(r['expected'].get('max_overdue_check') == 'ok_tie' for r in statuses))
+        self.assertTrue(any(r['expected'].get('max_overdue_check') == 'fail_base' for r in statuses))
+        self.assertTrue(any(
+            r['input']['check_ticks'] and all('wake_disabled' not in t for t in r['input']['check_ticks'])
+            for r in statuses
+        ))
+        prunes = [r for r in cases if r['op'] == 'select_prune_targets']
+        self.assertTrue(any(
+            len(r['expected']['run_ids']) == r['input']['batch_size'] and len(r['expected']['tick_ids']) > 0
+            for r in prunes
+        ))
+        self.assertTrue(any(
+            len(r['expected']['run_ids']) == r['input']['batch_size']
+            and len(r['expected']['tick_ids']) == r['input']['batch_size']
+            for r in prunes
+        ))
 
 
 class CoreDifftestRustAdapterTests(unittest.TestCase):
@@ -111,13 +405,20 @@ class CoreDifftestRustAdapterTests(unittest.TestCase):
         if cargo is None:
             raise unittest.SkipTest('cargo が見つからないため Rust アダプタとの difftest を skip します')
         manifest = ROOT / 'core-rs' / 'Cargo.toml'
+        meta = subprocess.run(
+            [cargo, 'metadata', '--format-version', '1', '--no-deps', '--manifest-path', str(manifest)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if meta.returncode != 0:
+            raise AssertionError(f'cargo metadata failed:\n{meta.stdout}\n{meta.stderr}')
+        target_dir = Path(json.loads(meta.stdout)['target_directory'])
         build = subprocess.run(
             [cargo, 'build', '--manifest-path', str(manifest), '-p', 'cue-core-adapter', '--locked'],
             capture_output=True, text=True, timeout=300,
         )
         if build.returncode != 0:
             raise AssertionError(f'cargo build failed:\n{build.stdout}\n{build.stderr}')
-        bin_path = ROOT / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter'
+        bin_path = target_dir / 'debug' / 'cue-core-adapter'
         if not bin_path.is_file():
             raise AssertionError(f'built adapter binary missing: {bin_path}')
         cls.adapter_bin = str(bin_path)

@@ -54,7 +54,7 @@ run (比較対象の中核):
 | `exit_code`, `outcome`, `events_deferred`, `clock_anomaly` | 同上 |
 | `stdout_excerpt`, `stderr_excerpt` | 同上。再生時の入力として使う (§2 の fidelity に従う) |
 | `events` | `check_run_events` の列: `{dedup_key, outcome, task_id, suppressed_by_task_id}`。task_id はゴールデン内の対応付け専用で、内容の比較には使わない |
-| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake, created_at}`。`created_at` は滞留の最古タスク同着判定に使う。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない。ただし `title` / `request` / `task_kind` / `done_when` は作成後に `update_task` で変更され得るため、抽出時点の行の値が作成時の値と一致する保証はない (§1.3 の `content_maybe_updated`) |
+| `tasks_created` | この run が作ったタスク (event 起票 + 故障起票) の正規化した内容: `{task_id, kind ("event" / "fault"), dedup_key, title, request, lane, task_kind, done_when, skill, needs_wake, created_at}`。`created_at` は滞留の最古タスク同着判定に使う。`lane` は作成時の値 (check 起票のタスクは常に `"todo"`) とし、抽出時点の `tasks.lane` は読まない。ただし `title` / `request` / `task_kind` / `done_when` は作成後に `update_task` で変更され得るため、抽出時点の行の値が作成時の値と一致する保証はない (§1.3 の `content_maybe_updated`)。また `needs_wake` も起票時は常に `1` だが後の `run_wake_pass` で `0` に更新され得て、抽出は抽出時点の `check_tasks.needs_wake` を読む (抽出時点ドリフト) ため、実台帳の `replay` では `tasks_created[].needs_wake` の差分 (`golden=0` / `replay=1`) が `unclassified` として現れる既知の `state_reconstruction_gap` になり得る |
 | `tasks_final` | この run が作ったタスクの、抽出時点での最終状態: `{task_id, lane, updated_at}`。§2.1 の完了近似の材料であり、最終 lane が `"done"` のタスクは `updated_at` を完了近似時刻とする。タスク内容の比較には使わない |
 | `fault_task_created` | 故障タスクを作ったかどうか。故障タスクと run の対応付けは `check_tasks.kind='fault'` かつ同一 check かつ `created_at` が run の `finished_at` と一致することによる。一致で引けない場合は tick の区間内で最も近い run に付け、`fidelity` に `fault_link: "approx"` を記録する |
 
@@ -174,30 +174,36 @@ cargo build --release --manifest-path core-rs/Cargo.toml -p cue-core-adapter --l
 1. **台帳ゴールデン再生 (`scripts/difftest.py`)**:
 
 ```sh
-# 抽出 (実台帳 DB は必ず mode=ro で開き、出力先は repo 外の私的領域に置く)
+# 抽出前に repo 外の私的ディレクトリ (mode 0700) を作成する
+PRIV_DIR="$(mktemp -d)"
+
+# 抽出 (実台帳 DB は必ず mode=ro で開き、出力先は私的ディレクトリ配下に置く)
 python3 scripts/difftest.py extract \
   --db ~/.local/share/cue-muse/decisions.sqlite3 \
   --config ~/.local/share/cue-muse/checks.toml \
-  --out /tmp/cue-difftest-private/golden.jsonl
+  --out "$PRIV_DIR/golden.jsonl"
 
-# Rust アダプタで再生
+# Rust アダプタで再生 (repo ルートから相対パスまたは shlex.quote 済みの絶対パスを指定)
 python3 scripts/difftest.py replay \
-  --golden /tmp/cue-difftest-private/golden.jsonl \
-  --adapter-cmd "'$PWD/core-rs/target/release/cue-core-adapter'" \
-  --out /tmp/cue-difftest-private/replay-report.json
+  --golden "$PRIV_DIR/golden.jsonl" \
+  --adapter-cmd ./core-rs/target/release/cue-core-adapter \
+  --out "$PRIV_DIR/replay-report.json"
 ```
 
 2. **op 単位 difftest (`scripts/core_difftest.py`)**:
 
 ```sh
-# 決定的合成ケース生成 (app.py の実関数から expected を計算)
-python3 scripts/core_difftest.py generate --out /tmp/core-cases.jsonl
+# 私的ディレクトリが未作成なら作成する
+PRIV_DIR="${PRIV_DIR:-$(mktemp -d)}"
 
-# Rust アダプタに対して実行 (不一致またはエラーがあれば終了コード 1)
+# 決定的合成ケース生成 (app.py の実関数から expected を計算)
+python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
+
+# Rust アダプタに対して実行 (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1)
 python3 scripts/core_difftest.py run \
-  --cases /tmp/core-cases.jsonl \
-  --adapter-cmd "'$PWD/core-rs/target/release/cue-core-adapter'" \
-  --out /tmp/core-report.json
+  --cases "$PRIV_DIR/core-cases.jsonl" \
+  --adapter-cmd ./core-rs/target/release/cue-core-adapter \
+  --out "$PRIV_DIR/core-report.json"
 ```
 
 3. **回帰テスト一式**:
@@ -219,7 +225,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 | C6 | 起票の重複抑止 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`suppressed_by` / open fault 抑止)、op 単位 (`detect_stagnation` の通知更新、`check_event_keys`) |
 | C7 | fault 蓄積と故障起票 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (閾値到達・成功リセット)、op 単位 (`plan_mirror_sync` の `fault_count` リセット境界) |
 | C8 | task key / task id 規則 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`dedup_key` / 故障タスク仕様)、op 単位 (`parse_events` の `key` 検証、`detect_stagnation` の通知仕様) |
-| C9 | tick が起こす lane 遷移 | 台帳ゴールデン再生 (＋ op 単位) | run ケースの `tasks_created[].lane` (`'todo'`) 比較で担保 (`detect_stagnation` でも通知起票時の `lane='todo'` を比較) |
+| C9 | tick が起こす lane 遷移 | 台帳ゴールデン再生 (＋ op 単位) | run ケースの起票時 `tasks_created[].lane` (`'todo'`) 比較および `detect_stagnation` 通知起票時の `lane='todo'` 比較までを担保 (下流の Store 遷移は対象外。既知制約として `scripts/difftest.py` の外部アダプタ経路は `lane` 欠落を `'todo'` に補完する) |
 | C10 | 滞留検出 | op 単位 | **台帳再生では `--adapter-cmd` 指定時に `adapter_stagnation_unsupported` として比較対象外**のため、`detect_stagnation` で担保 |
 | C11 | wake / 通知の判断 | op 単位 | `wake_prepare`, `wake_evaluate_pass`, `wake_plan_delivery`, `wake_format_reasons` |
 | C12 | tick 確定・prune・読み取り・X1 | op 単位 | `finalize_tick` (X1 OTel 記録点含む), `select_prune_targets`, `check_event_keys`, `check_list_data`, `check_status_data` |
@@ -228,4 +234,5 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 - `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
-- アダプタの非ゼロ終了・タイムアウト・不正 JSON・`expected` 欠落・ケース形式不正はすべて `error_cases` として失敗計上し、1 件でも不一致またはエラーがあれば終了コード `1` を返す。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
+- アダプタの非ゼロ終了・タイムアウト・不正 JSON (RFC 8259 外の `NaN`/`Infinity` を含む)・`expected` 欠落・ケース形式不正はすべて `error_cases` として失敗計上し、1 件でも不一致・エラーまたは `compared_cases == 0` があれば終了コード `1` を返す (fail-closed)。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
+- `--adapter-cmd` の信頼境界は §2.2 および §4 に準ずる: CLI 等から文字列で渡されたコマンドはシェル経由で実行され、呼び出し元と同じ権限・環境変数・作業ディレクトリを継承するため、**信頼できるアダプタだけを指定すること**。アダプタが非ゼロ終了した場合の標準エラー出力はレポート (`mismatches[].error`) に中継されるため、出力ファイル (既定で既存上書きを拒否し、新規作成する親ディレクトリは mode `0700`、一時ファイルは mode `0600`) と合わせて機微情報として管理する。
