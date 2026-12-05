@@ -3,7 +3,8 @@
 decision-inbox の tick 意味論コア (C1–C12) のうち、C1 (設定検証の純粋部分
 と `checks` 鏡同期の差分計算)、C2 (due 判定)、C3 (check stdout の検証)、
 C4–C8 (commit 判断束: outcome 優先順位、イベント起票と 20 件上限、重複抑止、
-fault 蓄積、task key / id 規則)、および C10 (滞留検出の判断) を Rust で実装した純粋コア。
+fault 蓄積、task key / id 規則)、C10 (滞留検出の判断)、C11 (wake / 通知判断)、
+および C12 (tick の確定・履歴 prune・読み取り集計、計画項目 X1 の OTel 記録点) を Rust で実装した純粋コア。
 
 ## 境界
 
@@ -26,6 +27,8 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 | `cue-core/src/mirror.rs` | C1: `plan_checks_mirror_sync` (`Insert` / `Update` / `Disable`) |
 | `cue-core/src/commit.rs` | C4–C8: `commit_check_run` / `classify_outcome` / `process_events` / `excerpt_4k` |
 | `cue-core/src/stagnation.rs` | C10: `detect_task_stagnation` / `decide` / `select_oldest_candidate` / `is_exceeded` / `within_renotify` |
+| `cue-core/src/wake.rs` | C11: `select_wake_recoveries` / `select_wake_candidates` / `prepare_wake_pass` / `evaluate_wake_pass` / `plan_wake_delivery` / `should_send_wake` / `wake_delivered` / `sanitize_wake_failure_reason` / `format_wake_failure_reasons` |
+| `cue-core/src/finalize.rs` | C12 + X1: `plan_finalize_tick` / `otel_duration_bucket_index` / `select_prune_targets` / `aggregate_event_keys` / `aggregate_check_list` / `aggregate_check_status` |
 | `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
 | `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
 | `cue-core/src/timestamp.rs` | `_parse_iso_ts` 相当。ISO-8601 → epoch 秒 (`f64`) |
@@ -117,17 +120,21 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 `error.code` / `error.message` を返す。要求の解釈に失敗した場合と未対応 op は
 終了コード 1、stdin が JSON でない場合や読込上限を超えた場合は終了コード 2。
 
-stdin 読込上限は原則 `MAX_STDIN_BYTES = 1 MiB` (1,048,576 バイト)、`plan_mirror_sync`
-のみ `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES = 8 MiB` (8,388,608 バイト) とする。`parse_events`
-の正当な最大入力は 64 KiB stdout の base64 (~88 KiB)、`due_info` は ~1 KiB であり、
-多数の check を含む `select_due` / `validate_config` 入力も 1 MiB 上限で十分な余裕を
-残しつつ無制限なメモリ確保を防ぐ。一方、`validate_config` の応答 (`checks`) は引数を
-`command` / `command_identity` / `argv` に 3 重に繰り返し (`real_path` 解決による
-絶対パス展開や既定値補完も含む)、さらに `plan_mirror_sync` はそれに加えて DB の
-`existing` 行 (`command` / `prev_command` / `env` 等) も受け取るため、1 MiB 以内の
-`validate_config` 入力から生成した `checks` をそのまま handoff すると 1 MiB を超える
-ことがある。そのため `plan_mirror_sync` に限り 3 重化 + `existing` 行分を見込んだ 8 倍
-(8 MiB) を上限とし、その他の op は 1 MiB の fail-closed 上限を維持する。
+stdin 読込上限は op の入力種別に応じて次の 3 段階の有界上限を設け、無制限なメモリ確保を防ぐ:
+
+- **一般 op (`MAX_STDIN_BYTES = 1 MiB` = 1,048,576 バイト)**:
+  `parse_events`, `due_info`, `select_due`, `validate_config`, `wake_plan_delivery`, `wake_format_reasons`, `finalize_tick`, および `op` を持たない `difftest` run ケース (未知・重複 `op` / 非オブジェクト入力を含む)。`parse_events` の正当な最大入力は 64 KiB stdout の base64 (~88 KiB)、`due_info` / `wake_plan_delivery` / `finalize_tick` は ~1 KiB、`select_due` は設定済み `checks` 定義のみ (履歴行を含まず `validate_config` より行サイズが小さいため 1 MiB 内に収まる) であり、1 MiB の fail-closed 上限を維持する。
+- **`plan_mirror_sync` (`MAX_PLAN_MIRROR_SYNC_STDIN_BYTES = 8 MiB` = 8,388,608 バイト)**:
+  `validate_config` の応答 (`checks`) は引数を `command` / `command_identity` / `argv` に 3 重に繰り返し (`real_path` 解決による絶対パス展開や既定値補完も含む)、さらに `plan_mirror_sync` はそれに加えて DB の `existing` 行 (`command` / `prev_command` / `env` 等) も受け取るため、1 MiB 以内の `validate_config` 入力から生成した `checks` をそのまま handoff すると 1 MiB を超えることがある。そのため 3 重化 + `existing` 行分を見込んだ 8 倍 (8 MiB) を上限とする。
+- **スナップショット系 op (`MAX_SNAPSHOT_STDIN_BYTES = 64 MiB` = 67,108,864 バイト)**:
+  `check_status_data`, `select_prune_targets`, `check_list_data`, `check_event_keys`, `wake_prepare`, `wake_evaluate_pass`, `detect_stagnation`。
+  これらは表示件数等で入力を間引くと集計や削除対象の正確性が壊れるため、全スナップショット行をそのまま受け取る。想定ワーストケースの算定根拠は次の通り:
+  - **保持 30 日 (`CHECK_RETENTION_DAYS = 30`) × 毎分 tick (`1,440` ticks/日) = 最大約 43,200 ticks**。
+  - `check_status_data`: `check_ticks` 43,200 行 (1 行 ~215–230 バイト ≒ **9.3–9.9 MB**) + 30 日分の `check_runs` (例: 毎分 10 check 実行で 432,000 行 × ~72–75 バイト ≒ **31–32.4 MB**) + `checks` 行 (数百件で ~0.1–0.2 MB) で合計約 **41–42.5 MB**。
+  - `select_prune_targets`: `ticks` 43,200 行 (~86 バイト/行 ≒ **3.7 MB**) + `runs` 432,000 行 (~85 バイト/行 ≒ **36.7 MB**) で合計約 **40.4 MB**。
+  - `check_list_data`: `checks` (~0.5 MB) + 30 日分の `check_runs` (例: 216,000 行 × ~180 バイト ≒ **38.9 MB**) で合計約 **39.4 MB**。
+  - `check_event_keys` / `wake_prepare` / `wake_evaluate_pass` / `detect_stagnation`: prune 対象外の `check_tasks` 累積スナップショット (数万〜十数万行 × ~100–450 バイト/行 ≒ **10–45 MB**。`wake_evaluate_pass` は `wake_prepare` 出力 `candidates` + `outcomes` を受ける)。
+  - 上記 30 日ワーストケース (~40–42 MB) に対し、prune 遅延による数日分の滞留や check 名・キー長の上振れを見込んだ約 1.5 倍以上の余裕として **64 MiB** を有界上限に設定している (無制限にはしない)。
 `parse_events` は `stdout_b64` を `CHECK_STDOUT_LIMIT + 1` (65,537)
 バイトで上限付きデコードし、超過時は全量デコードせず `stdout_too_large` を返す。
 `due_info` / `select_due` の数値フィールドは有限な JSON 数値リテラルのみを受理し、
@@ -399,19 +406,34 @@ UTC 日時範囲外 (`-62_135_596_800.0 <= now_ts < 253_402_300_800.0` 外) の 
 (`reason`: `renotify_interval`) / `created` (`task` 仕様を返す)。
 
 - 入力の `task_id` はグルーが採番する UUID を前提とする (改行等を含む id の整形はしない。Python と同一の振る舞い)。
-- `candidates` は adapter の stdin 上限 (`MAX_STDIN_BYTES = 1 MiB`) で有界であり、行数が極端に多い場合は上限超過で拒否 (`invalid_request` 相当の入力拒否、終了コード 2) になる可用性境界がある。
+- `candidates` は adapter のスナップショット系 stdin 上限 (`MAX_SNAPSHOT_STDIN_BYTES = 64 MiB`) で有界であり、上限を超えた場合は拒否 (終了コード 2) になる可用性境界がある。
+
+### C11 / C12 op 群
+
+- `wake_prepare`: 回収 (`select_wake_recoveries`) と候補選択 (`select_wake_candidates`) を実行する。`delivery_enabled=false` では `selection_skipped: true`, `candidates: null` を返す。各行の `created_at` / `last_wake_attempt_at` / `notified_at` を `parse_iso_ts` で fail-closed 検証し、不正時刻による候補順序乗っ取りを防ぐ。
+- `wake_evaluate_pass`: 順序付き候補と配送結果から状態遷移・`failed_task_ids`・`truncated`・`attempted_count` を返す (`evaluate_wake_pass`)。候補の `created_at` / `last_wake_attempt_at` を `parse_iso_ts` で検証し、`outcomes` 完全性契約 (完了・予算打ち切り・CB 停止までの接頭辞と 1 対 1 一致、予算打ち切りスロットは `attempt_at=null` かつ `delivered=false` 必須、break 後の余剰 `outcomes` 拒否) を課す。
+- `wake_plan_delivery`: `check=... kind=... task_id=... skill=...` 本文構築と `issue-periodic` の fallback (`[check] --periodic check` / `[info]`) 判断を返す (`plan_wake_delivery`)。`build_wake_body` / `plan_wake_delivery` は全 4 欄の NUL と非印字制御文字 (`!is_python_printable`: `\n`/`\r`/ESC/bidi 制御等) を拒否し、`check_name` 非空白 (`is_non_blank_no_nul`)・`kind ∈ {event, fault, stagnation}`・`task_id` 非空を検証する (`skill` は `stagnation` 用の空文字のみ許容)。根拠: `run-inbox` へ渡す単一行メタデータ本文での改行・制御文字インジェクションを境界で遮断するため。
+- `wake_format_reasons`: 失敗理由のサニタイズと ` reasons=[...]` 整形を返す (`sanitize_wake_failure_reason` / `format_wake_failure_reasons`)。
+- `finalize_tick`: `tick_update`, `result_body`, `exit_code`, `end_wake_truncated`, および X1 (`otel.status`, `otel.duration_sec`, `otel.duration_buckets`) を返す (`plan_finalize_tick`)。`(proposed_status, proposed_exit_code)` の整合 (`ok`/`aborted` は `0`、`config_error`/`failed` は `1`) を検証し、`db_error` がある場合は DB 更新を適用禁止とするため `tick_update` を `null` (`None`) で返す (一方 `result_body` / `exit_code` / `otel` はフォールバック後の値を維持する)。
+- `select_prune_targets`: cutoff と batch 上限から 1 バッチ分の削除対象 `run_ids` / `tick_ids` を返す (`select_prune_targets`)。`runs` 各行に `tick_id` を必須とし、2 段階契約 (`has_runs` は期限切れ runs の削除後に採取する) を前提に、当該 batch の `run_ids` に含まれない残存 run (非期限切れ、または `batch_size` 超過で残る期限切れ run) の親 tick に `has_runs: false` が渡された場合は矛盾として拒否する。
+- `check_event_keys`: `check_tasks` テーブル欠落を `check_tasks: null` で区別し、`table_present: false`, `keys: []` を返す (キー省略は `invalid_request`)。テーブル存在時は確定済みキーを初出順で返す (`aggregate_event_keys`)。
+- `check_list_data`: `checks` / `check_runs` から一覧を返す (`include_diagnostics=false` では `fault_count` を出力しない)。`checks: null` で `checks` テーブル欠落 (`table_present: false`, `checks: []`)、`check_runs: null` で `check_runs` テーブル欠落 (`last_run: null`) を表す (キー省略は `invalid_request`)。`checks` の `name` 非空白・NUL 拒否、`interval > 0`、`timeout > 0`、`toml_order >= 0` を検証し、`checks: null` の場合も `check_runs` が非 `null` なら重複 `id` と `started_at` / `finished_at` を検証する。
+- `check_status_data`: `check_ticks` / `unnotified_tasks` / `check_runs` / `checks` から状態集計を返す。
+  - **テーブル欠落の表現 (`_table_exists` ガード対応)**: `check_status_data` は `check_tasks` 配列を入力に持たず、グルーが `SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1` を評価した結果を必須キー **`unnotified_tasks`** (`u64 | null`) として受け取る。`check_tasks` テーブルが DB に存在しない場合 (`app.py::_table_exists(connection, 'check_tasks') == False`) は **`"unnotified_tasks": null`** を渡し、コアは `app.py::check_status_data` と一致させて応答の `unnotified_tasks` を **`0`** として返す。同様に `check_ticks: null` / `check_runs: null` / `checks: null` がそれぞれのテーブル欠落を表し、空配列 (`[]`) と区別した上で Python 側の `empty` 既定値 (`last_ok_tick_at: null`, `recent_ticks: []`, `running_leftover_count: 0`, `running_in_progress_count: 0`, `last_completed_wake_failed: null`, `checks_deferred_24h: {"total": 0, "ticks": 0}`, `events_deferred_24h: 0`, `max_overdue_sec: 0.0`, `max_overdue_check: null`) を返す。なお、これら 4 つの JSON キー自体の省略は誤欠落を防ぐため許容せず、`invalid_request` で fail-closed に拒否する。
+  - `check_ticks[].status` は 6 値 (`running` / `skipped` / `ok` / `aborted` / `config_error` / `failed`)、`wake_disabled` は欠落時のみ `0` (明示 `null` 拒否、値 `0`/`1` のみ)、`checks[].name` 非空白・NUL 拒否、`checks[].interval > 0` を fail-closed 検証する。
+
+いずれも必須項目の欠落・null 混同・型違い・位置配列を拒否し、ネストしたスナップショットオブジェクトは `deny_unknown_fields` で未知フィールドを `invalid_request` として拒否する。
 
 ### 未対応 op
 
-未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due` /
-`validate_config` / `plan_mirror_sync` / `detect_stagnation` 以外の文字列 `op`) は
+未知の `op` (`{"op": "commit", ...}` 等、上記サポート済み op 以外の文字列 `op`) は
 
 ```json
 {
   "ok": false,
   "error": {
     "code": "unsupported_op",
-    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation"
+    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation, wake_prepare, wake_evaluate_pass, wake_plan_delivery, wake_format_reasons, finalize_tick, select_prune_targets, check_event_keys, check_list_data, check_status_data"
   }
 }
 ```
@@ -449,6 +471,9 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   (`adapter_stagnation_unsupported`) とする契約 (`docs/difftest.md` §2.2 / `docs/core-boundary.md` PR4 行)
   のため、C10 のゴールデン再生は対象外。C1 (`validate_config` / `plan_mirror_sync`) も
   ゴールデン生成・再生経路を持たない (`docs/difftest.md` §4 のとおり設定変更履歴は台帳に保存されない)。
+  同様に C11 (wake) と C12 (finalize / prune / 読み取り集計) も `docs/difftest.md` §0 の
+  比較対象外 (`check_ticks` は結果記録のみで予算・deadline と配送の成否/試行履歴が台帳に残らない、
+  prune / 読み取り CLI は台帳再生ケースを生成しない) であるため、ゴールデン再生の対象外。
 - `cue-core-adapter` の `validate_config` は `config` を `serde_json::value::RawValue`
   として受け取り、RFC 8259 数値文法に基づく専用パーサ (`parse_raw_config_value`) で
   `ConfigValue` へ変換することで、`serde_json` (`arbitrary_precision`) の
@@ -550,3 +575,15 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 | `stagnation_notice_is_not_candidate` | `c10_lean_stagnation_notice_is_not_candidate` |
 | `stagnation_only_never_fires` | `c10_lean_stagnation_only_never_fires` |
 | 境界例 (L180 / L185 / L189 / L194) | `c10_lean_boundary_examples` |
+
+### C11 / C12 (wake・finalize・prune・読み取り)
+
+- C11 現行実装: `app.py::run_wake_pass`、`app.py::_deliver_wake_run_inbox`、`app.py::_sanitize_wake_failure_reason`、`app.py::_format_wake_failure_reasons`。
+  形式モデル: `proofs/CheckRunner.lean` の `shouldSendWake` / `wakeDelivered` (`wake_requires_send`, `wake_stops_when_issue_fails_or_time_expires` → `wake::tests::c11_lean_should_send_wake_and_wake_delivered`)。
+  回収 (`(lane='todo' AND pane='' AND run='')` を満たさない全タスク・`notified_at` 不変)、候補順 (`COALESCE(last_wake_attempt_at, created_at)` の `parse_iso_ts` 昇順, `fault` 先, `task_id`)、CB、予算打ち切りにはモデルがないため `docs/core-boundary.md` §5.3・§6 #4 および `app.py` を正とする。
+  - `evaluate_wake_pass` の outcomes 完全性契約と `stop_on_db_contention`: `evaluate_wake_pass` は候補列の先頭から実際に検査されたスロット (全件完了、予算打ち切り、または CB 停止) と 1 対 1 対応する完全な `outcomes` 接頭辞だけを許し、余剰 `outcomes` や打ち切りスロットでの `attempt_at` / `delivered=true` を拒否する。SQLite `busy`/`locked` 競合 (`stop_on_db_contention`) は純粋コア外であり、配送後の `UPDATE check_tasks` で競合中断した場合は不完全・未コミットの末尾を `evaluate_wake_pass` へ渡さず、グルーが途中結果 (`failed_ids`, `truncated=true`, `attempted`) を直接扱う (既に完了した接頭辞がある場合はその分だけを評価または適用し、競合打ち切り分の戻り値を合成する)。
+  - `build_wake_body` / `plan_wake_delivery` の制御文字拒否: `config.rs::is_non_blank_no_nul` は `checks.toml` の `name` / `skill` で NUL のみ拒否するが、wake 配送境界 (`run-inbox` へ渡す単一行メッセージ) では全 4 欄 (`check_name` / `kind` / `task_id` / `skill`) で `!is_python_printable` な改行・制御文字・bidi 文字も fail-closed で拒否する。
+- C12 現行実装: `app.py::run_check_tick::_finalize_tick`、`app.py::prune_check_history`、`app.py::check_event_keys`、`app.py::check_list_data`、`app.py::check_status_data`。
+  形式モデルなし (`docs/core-boundary.md` §5.3)。X1 要件として `plan_finalize_tick` はフォールバック後の最終 `status` と `max(0.0, elapsed_sec)` を `otel` フィールドで返し、OTLP export 本体はグルーに残す。
+  - `select_prune_targets` の 2 段階契約: Python の `prune_check_history` は (1) 期限切れ `check_runs` を全バッチ削除完了後に (2) `NOT EXISTS (SELECT 1 FROM check_runs WHERE tick_id = check_ticks.id)` で `check_ticks` を選択・削除する。`select_prune_targets` では `PruneTickRow.has_runs` を「期限切れ `check_runs` 削除後に採取する」ことを基本契約とし、同一バッチ `run_ids` に含まれない残存 run (非期限切れ、または `batch_size` 超過の未削除期限切れ run) の親 tick に `has_runs: false` が渡された場合は `InconsistentPruneState` で拒否する。同一バッチ `run_ids` に含まれる期限切れ run の親 tick は、グルーが `run_ids` (と `check_run_events`) を削除してから `tick_ids` を削除する前提でのみ `has_runs: false` を許容するため、Python の「runs 全バッチ削除 → ticks 選択」と同等の参照整合性を保つ。
+  - `aggregate_check_status` の丸め・カットオフ・時刻検証差分: `max_overdue_sec` は 2 進中間値 `* 1000.0` の二重丸めを行わず Python `round(x, 3)` と同じ 10 進 ties-to-even で丸め、24 時間カットオフ (`now_ts - 86400`) も Python `_iso_utc` と同じマイクロ秒精度へ丸めてから比較する。なお Python の SQLite クエリ (`started_at >= cutoff_24h`) は不正な時刻文字列をエラーにせず辞書順比較するのに対し、Rust コアは `parse_iso_ts` で fail-closed に拒否する (安全側・妥当な差分)。
