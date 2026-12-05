@@ -233,6 +233,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 ### 5.4 fail-closed と比較規約
 
 - `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
+- `due_info` の curated ケースのうちオフセット後ろの小数秒 (`2023-11-14T22:13:20+00:00.500`) は CPython 3.12.3 の `datetime.fromisoformat` の癖 (gh-152079) に依存するため、`generate` は実行インタプリタの `datetime.fromisoformat` がその文字列を受理できるか事前プローブし、受理しない環境では生成対象から外す。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
 - `--cases` JSONL の読み込み段階 (`_read_jsonl`) で不正な JSON (RFC 8259 外の `NaN`/`Infinity` や `1e400` 等の非有限 float を含む) または JSON オブジェクト以外の行を検出した場合は、ケース実行・レポート生成に進む前に標準エラーへメッセージを出して終了コード `2` で失敗する (レポート JSON は出力されず、`error_cases` にも計上されない)。
 - JSON オブジェクト行として読み込まれた後の `run` 実行中におけるケース形式不正 (`op` 欠落・未対応 / `input` 不正 / `expected` 欠落または非オブジェクト) およびアダプタ応答エラー (非ゼロ終了・タイムアウト・不正 JSON / `NaN` / `Infinity` / オーバーフロー float を含む) はすべて `error_cases` として失敗計上してレポートを出力し、1 件でも不一致・エラーまたは `compared_cases == 0` があれば終了コード `1` を返す (fail-closed)。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。

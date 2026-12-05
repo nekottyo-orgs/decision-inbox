@@ -14,6 +14,7 @@ import argparse
 import base64
 import contextlib
 import copy
+from datetime import datetime
 import errno
 import io
 import json
@@ -240,6 +241,18 @@ def _read_jsonl(path):
 
 def _iso_utc(ts):
     return app._iso_utc(ts)
+
+
+_ISO_QUIRK_ZERO_OFFSET_FRACTIONAL = '2023-11-14T22:13:20+00:00.500'
+
+
+def _supports_iso_timestamp(value):
+    """現在の Python の datetime.fromisoformat が指定文字列を受理できるか判定する。"""
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _connect_rw(db_path):
@@ -1689,7 +1702,14 @@ def _gen_due_info(rng, rand_count):
     # ISO format variations (Z, offset, gh-152079 zero offset fractional)
     add(base + 270.0, 300.0, '2023-11-14T22:13:20Z', '2023-11-14T22:13:20Z', 'ok_silent')
     add(base + 270.0, 300.0, '2023-11-15T07:13:20+09:00', '2023-11-15T07:13:20+09:00', 'ok_silent')
-    add(base + 270.0, 300.0, '2023-11-14T22:13:20+00:00.500', '2023-11-14T22:13:20+00:00.500', 'ok_silent')
+    if _supports_iso_timestamp(_ISO_QUIRK_ZERO_OFFSET_FRACTIONAL):
+        add(
+            base + 270.0,
+            300.0,
+            _ISO_QUIRK_ZERO_OFFSET_FRACTIONAL,
+            _ISO_QUIRK_ZERO_OFFSET_FRACTIONAL,
+            'ok_silent',
+        )
 
     outcomes = ['ok_silent', 'fired', 'suppressed', 'mixed', 'failed_exit', 'failed_timeout', 'failed_output', None]
     for _ in range(rand_count):
