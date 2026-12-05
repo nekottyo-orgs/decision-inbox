@@ -21,6 +21,7 @@ import time
 REPO = 'nekottyo/decision-inbox'
 ARCHIVE = 'decision-inbox.tar.gz'
 PLUGIN = 'nekottyo.cue'
+ADAPTER = PurePosixPath('cue-core-adapter')
 REQUIRED = {
     'app.py', 'cue_tui.py', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
@@ -90,6 +91,8 @@ def unpack(archive, destination):
     if not REQUIRED.issubset({str(path) for path in paths}):
         raise UpdateError('Release archive is missing required files')
     (destination / 'app.py').chmod(0o755)
+    if ADAPTER in paths:
+        (destination / ADAPTER).chmod(0o755)
     return paths
 
 
@@ -340,9 +343,11 @@ def update(args):
             staged = temporary / 'release'
             files = unpack(archive, staged)
             candidate = releases / commit
+            has_adapter = ADAPTER in files
             if candidate.exists() or candidate.is_symlink():
                 if (candidate.is_symlink() or not candidate.is_dir()
                         or not os.access(candidate / 'app.py', os.X_OK)
+                        or (has_adapter and not os.access(candidate / ADAPTER, os.X_OK))
                         or any((candidate / path).resolve() != candidate / path
                                or not (candidate / path).is_file()
                                or sha256(candidate / path) != sha256(staged / path) for path in files)):

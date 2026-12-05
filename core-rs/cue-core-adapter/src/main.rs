@@ -13,7 +13,7 @@ use cue_core::{
     commit_check_run, detect_task_stagnation, evaluate_wake_pass, format_wake_failure_reasons,
     parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick, plan_wake_delivery,
     prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks, select_prune_targets,
-    validate_checks_config, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
+    validate_checks_config, CheckEvent, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
     CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
     DueCheck, DueError, EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput,
     FinalizeTickStatus, MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow,
@@ -69,6 +69,11 @@ const MAX_PLAN_MIRROR_SYNC_STDIN_BYTES: usize = 8 * 1024 * 1024;
 /// - `check_event_keys` / `wake_prepare` / `wake_evaluate_pass` /
 ///   `detect_stagnation`: cumulative `check_tasks` snapshots (and
 ///   `wake_prepare` -> `wake_evaluate_pass` handoff), which are not pruned.
+/// - `difftest_run` (`op` omitted/null with `schema` or `run`): carries the
+///   `open_tasks` snapshot from `check_tasks`/`tasks` (plus `parsed_events`
+///   and `checks`), so large check names × many events or many duplicate open
+///   tasks for a key can exceed 1 MiB while `raw_stdout` stays bounded at
+///   `CHECK_STDOUT_LIMIT` (64 KiB).
 ///
 /// Capping snapshot ops at 64 MiB (67,108,864 bytes) gives ~1.5x+ headroom
 /// above the ~40–42 MB 30-day worst case while still bounding memory.
@@ -586,6 +591,7 @@ struct DifftestRunCaseRequest {
     run: DifftestRunInput,
     checks: Vec<DifftestCheckInput>,
     open_tasks: Vec<DifftestOpenTaskInput>,
+    parsed_events: Option<Vec<DifftestParsedEventInput>>,
 }
 
 impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
@@ -594,6 +600,20 @@ impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
     run: DifftestRunInput = required,
     checks: Vec<DifftestCheckInput> = required,
     open_tasks: Vec<DifftestOpenTaskInput> = required,
+    parsed_events: Option<Vec<DifftestParsedEventInput>> = optional,
+});
+
+#[derive(Debug)]
+struct DifftestParsedEventInput {
+    dedup_key: String,
+    title: String,
+    body: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields DifftestParsedEventInput, "a parsed event object" {
+    dedup_key: String = required,
+    title: String = required,
+    body: String = required,
 });
 
 #[derive(Debug, Default)]
@@ -1616,6 +1636,15 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
                 "enabled": validated.task_stagnation.enabled,
                 "threshold_seconds": validated.task_stagnation.threshold_seconds,
             },
+            "core_engine": {
+                "c1": validated.core_engine.c1,
+                "c2": validated.core_engine.c2,
+                "c3": validated.core_engine.c3,
+                "c4_c8": validated.core_engine.c4_c8,
+                "c10": validated.core_engine.c10,
+                "c11": validated.core_engine.c11,
+                "c12": validated.core_engine.c12,
+            },
         })),
         Err(error) => Ok(json!({
             "ok": true,
@@ -2447,6 +2476,17 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         .and_then(|tick| tick.started_at.as_deref())
         .unwrap_or(actual_started);
 
+    let parsed_events: Option<Vec<CheckEvent>> = request.parsed_events.map(|items| {
+        items
+            .into_iter()
+            .map(|ev| CheckEvent {
+                dedup_key: ev.dedup_key,
+                title: ev.title,
+                body: ev.body,
+            })
+            .collect()
+    });
+
     let decision = commit_check_run(&CommitCheckRunInput {
         check_name: &request.run.check_name,
         skill: &check.skill,
@@ -2462,6 +2502,7 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         timed_out: request.run.fidelity.timed_out,
         aborted: request.run.aborted,
         open_tasks: &open_tasks,
+        parsed_events: parsed_events.as_deref(),
     })
     .map_err(map_commit_error)?;
 
@@ -2529,6 +2570,16 @@ fn max_stdin_bytes_for_op(op: Option<&str>) -> usize {
     }
 }
 
+fn max_stdin_bytes_for_header(header: Option<&RequestHeader>) -> usize {
+    match header {
+        Some(h) if h.op.is_none() && (h.schema.is_some() || h.run.is_some()) => {
+            MAX_SNAPSHOT_STDIN_BYTES
+        }
+        Some(h) => max_stdin_bytes_for_op(h.op.as_deref()),
+        None => MAX_STDIN_BYTES,
+    }
+}
+
 fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     let input = match read_bounded(reader, MAX_SNAPSHOT_STDIN_BYTES) {
         Ok(text) => text,
@@ -2542,11 +2593,12 @@ fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     }
 
     // Parse `RequestHeader` once to enforce the op-specific cap (1 MiB general,
-    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops) regardless of JSON key
-    // order, then pass the parsed header straight to dispatch. Duplicate/invalid
-    // `op` or non-object JSON falls back to `MAX_STDIN_BYTES` (1 MiB).
+    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops and `difftest_run`
+    // requests carrying `open_tasks`) regardless of JSON key order, then pass
+    // the parsed header straight to dispatch. Duplicate/invalid `op` or
+    // non-object JSON without `schema`/`run` falls back to `MAX_STDIN_BYTES` (1 MiB).
     let header_res = serde_json::from_str::<RequestHeader>(&input);
-    let limit = max_stdin_bytes_for_op(header_res.as_ref().ok().and_then(|h| h.op.as_deref()));
+    let limit = max_stdin_bytes_for_header(header_res.as_ref().ok());
     if input.len() > limit {
         return CliOutcome::StdinErr(format!("stdin exceeds {limit} byte limit"));
     }
@@ -2951,6 +3003,32 @@ mod tests {
         }]);
         assert_eq!(run_str(&empty_strings.to_string()).unwrap()["outcome"], "ok_silent");
 
+        // Pre-parsed events from C3 bypass JSON re-parse (e.g. 150-level nested ignored arrays)
+        // and reject contradictory or malformed parsed_events fail-closed.
+        let mut pre_parsed_case = base.clone();
+        pre_parsed_case["run"]["stdout_excerpt"] = json!(format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}{}}}",
+            "[".repeat(150),
+            "]".repeat(150)
+        ));
+        pre_parsed_case["parsed_events"] = json!([
+            {"dedup_key": "k-deep", "title": "t", "body": "b"}
+        ]);
+        let pre_resp = run_str(&pre_parsed_case.to_string()).unwrap();
+        assert_eq!(pre_resp["outcome"], "fired");
+        assert_eq!(pre_resp["tasks_created"][0]["dedup_key"], "k-deep");
+
+        let mut bad_pre_dup = pre_parsed_case.clone();
+        bad_pre_dup["parsed_events"] = json!([
+            {"dedup_key": "k1", "title": "t1", "body": "b1"},
+            {"dedup_key": "k1", "title": "t2", "body": "b2"}
+        ]);
+        assert_eq!(run_str(&bad_pre_dup.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut bad_pre_exit = pre_parsed_case.clone();
+        bad_pre_exit["run"]["exit_code"] = json!(1);
+        assert_eq!(run_str(&bad_pre_exit.to_string()).unwrap_err().code, "invalid_request");
+
         // M2: positional arrays (struct-from-sequence) must be rejected at every level.
         let mut checks_array_item = base.clone();
         checks_array_item["checks"] = json!([["c1", "ev-skill", 3, 0]]);
@@ -3083,6 +3161,38 @@ mod tests {
         assert_eq!(bad_stag_resp["ok"], true);
         assert_eq!(bad_stag_resp["valid"], false);
         assert_eq!(bad_stag_resp["error"]["code"], "invalid_task_stagnation_threshold");
+
+        // core_engine acceptance (absent, empty, partial with c1=rust) and rejection.
+        assert_eq!(
+            resp["core_engine"],
+            json!({"c1": "python", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "python", "c12": "python"})
+        );
+        let ce_req = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c1":"rust","c11":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_resp = run_str(ce_req).unwrap();
+        assert_eq!(ce_resp["ok"], true);
+        assert_eq!(ce_resp["valid"], true);
+        assert_eq!(
+            ce_resp["core_engine"],
+            json!({"c1": "rust", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "rust", "c12": "python"})
+        );
+
+        let ce_bad_key = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c9":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_bad_key_resp = run_str(ce_bad_key).unwrap();
+        assert_eq!(ce_bad_key_resp["ok"], true);
+        assert_eq!(ce_bad_key_resp["valid"], false);
+        assert_eq!(ce_bad_key_resp["error"]["code"], "unknown_core_engine_key");
+
+        let ce_shadow = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":"shadow"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_shadow_resp = run_str(ce_shadow).unwrap();
+        assert_eq!(ce_shadow_resp["ok"], true);
+        assert_eq!(ce_shadow_resp["valid"], false);
+        assert_eq!(ce_shadow_resp["error"]["code"], "invalid_core_engine_value");
+
+        let ce_non_str = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":true}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_non_str_resp = run_str(ce_non_str).unwrap();
+        assert_eq!(ce_non_str_resp["ok"], true);
+        assert_eq!(ce_non_str_resp["valid"], false);
+        assert_eq!(ce_non_str_resp["error"]["code"], "invalid_core_engine_value");
     }
 
     #[test]
@@ -4479,14 +4589,31 @@ mod tests {
             other => panic!("expected StdinErr above 64 MiB, got {other:?}"),
         }
 
-        // 3. Non-snapshot ops and difftest run cases stay capped at 1 MiB.
+        // 3. `difftest_run` (`op=None`) carries `open_tasks` snapshot so it gets
+        //    the 64 MiB snapshot limit (above 1 MiB succeeds, 64 MiB + 1 rejected),
+        //    while non-snapshot ops and malformed/duplicate-op inputs stay capped at 1 MiB.
+        let difftest_base = r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#;
+        let mut difftest_over_1mib = difftest_base.as_bytes().to_vec();
+        difftest_over_1mib.resize(MAX_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_1mib.as_slice()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["outcome"], "ok_silent"),
+            other => panic!("expected Ok above 1 MiB for difftest_run, got {other:?}"),
+        }
+
+        let mut difftest_over_64mib = difftest_base.as_bytes().to_vec();
+        difftest_over_64mib.resize(MAX_SNAPSHOT_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_64mib.as_slice()) {
+            CliOutcome::StdinErr(msg) => assert!(msg.contains("exceeds"), "got {msg}"),
+            other => panic!("expected StdinErr above 64 MiB for difftest_run, got {other:?}"),
+        }
+
         for base in [
             r#"{"op":"parse_events","stdout_b64":""}"#,
             r#"{"op":"select_due","tick_started_ts":1000.0,"checks":[]}"#,
             r#"{"op":"wake_plan_delivery","candidate":{"task_id":"t1","check_name":"c1","kind":"event","skill":"s1"},"issue_result":null}"#,
             r#"{"op":"wake_format_reasons","reasons":[],"limit":200}"#,
             r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":0,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":0,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{}"#,
             r#"{"op":"check_status_data","op":"due_info","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#,
         ] {
             let mut over_1mib = base.as_bytes().to_vec();

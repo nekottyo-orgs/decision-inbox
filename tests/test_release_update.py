@@ -18,7 +18,7 @@ from test_app import request_payload
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER = ROOT / 'scripts/update-release.py'
 FILES = (
-    'app.py', 'cue_tui.py', 'assets/demo-flow.svg',
+    'app.py', 'cue_tui.py', 'cue-core-adapter', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
     'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
 )
@@ -49,11 +49,13 @@ class ReleaseUpdateTest(unittest.TestCase):
             else:
                 target.write_text(name, encoding='utf-8')
         (self.payload / 'app.py').chmod(0o755)
+        (self.payload / 'cue-core-adapter').chmod(0o755)
         for name in FILES:
             target = self.old / name
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_bytes((self.payload / name).read_bytes())
         (self.old / 'app.py').chmod(0o755)
+        (self.old / 'cue-core-adapter').chmod(0o755)
         subprocess.run([sys.executable, self.old / 'app.py', '--db', self.db, 'list'],
                        check=True, stdout=subprocess.DEVNULL)
         self.baseline = self.db.read_bytes()
@@ -366,6 +368,67 @@ runpy.run_path(updater, run_name='__main__')
         self.assert_preserved()
         self.assertFalse((self.temp / 'changes').exists())
         self.assertFalse((self.temp / 'restarts').exists())
+
+    def test_unpack_sets_executable_bit_on_cue_core_adapter_and_reused_candidate_checks_x_ok(self):
+        import importlib.util
+        import stat
+
+        spec = importlib.util.spec_from_file_location('update_release_mod', UPDATER)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Build an archive where cue-core-adapter is stored as 0o644 inside tar
+        (self.payload / 'cue-core-adapter').chmod(0o644)
+        self.make_archive()
+        dest = self.temp / 'unpacked_dest'
+        mod.unpack(self.archive, dest)
+        adapter_path = dest / 'cue-core-adapter'
+        self.assertTrue(os.access(adapter_path, os.X_OK))
+        self.assertEqual(stat.S_IMODE(adapter_path.stat().st_mode), 0o755)
+
+        # Legacy pre-adapter archive (without cue-core-adapter) must be accepted by unpack & full update
+        legacy_archive = self.temp / 'legacy-no-adapter.tar.gz'
+        legacy_files = [name for name in FILES if name != 'cue-core-adapter']
+        with tarfile.open(legacy_archive, 'w:gz') as archive:
+            for name in legacy_files:
+                archive.add(self.payload / name, arcname=name)
+        legacy_dest = self.temp / 'unpacked_legacy'
+        mod.unpack(legacy_archive, legacy_dest)
+        self.assertTrue(os.access(legacy_dest / 'app.py', os.X_OK))
+        self.assertFalse((legacy_dest / 'cue-core-adapter').exists())
+
+        # Missing a base required file (e.g. cue_tui.py) must still fail unpack
+        bad_archive = self.temp / 'missing-tui.tar.gz'
+        with tarfile.open(bad_archive, 'w:gz') as archive:
+            for name in FILES:
+                if name != 'cue_tui.py':
+                    archive.add(self.payload / name, arcname=name)
+        with self.assertRaises(mod.UpdateError):
+            mod.unpack(bad_archive, self.temp / 'unpacked_missing')
+
+        # Existing candidate directory with non-executable cue-core-adapter must be rejected for new-format archive
+        existing_candidate = self.root / 'releases' / ('a' * 40)
+        shutil.copytree(dest, existing_candidate)
+        (existing_candidate / 'cue-core-adapter').chmod(0o644)
+        port = self.start_web()
+        result = self.update(port)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+
+    def test_pre_adapter_release_archive_full_update_succeeds(self):
+        legacy_files = [name for name in FILES if name != 'cue-core-adapter']
+        with tarfile.open(self.archive, 'w:gz') as archive:
+            for name in legacy_files:
+                archive.add(self.payload / name, arcname=name)
+        self.checksum.write_text(
+            hashlib.sha256(self.archive.read_bytes()).hexdigest()
+            + '  decision-inbox.tar.gz\n', encoding='ascii')
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current.resolve().name, 'a' * 40)
+        self.assertFalse((self.current.resolve() / 'cue-core-adapter').exists())
 
 
 if __name__ == '__main__':

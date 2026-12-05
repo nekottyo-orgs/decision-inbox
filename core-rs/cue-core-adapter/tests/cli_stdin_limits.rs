@@ -333,6 +333,68 @@ fn cli_allows_realistic_30d_and_near_limit_snapshots_and_caps_at_64mib() {
     let stag_resp: Value = serde_json::from_slice(&stag_out.stdout).expect("valid JSON");
     assert_eq!(stag_resp["action"], "none");
 
+    // 3b. `difftest_run` (`op` omitted, carrying `open_tasks` DB snapshot) succeeds above 1 MiB
+    //     and caps at 64 MiB, while raw_stdout > 64 KiB remains rejected as `failed_output`.
+    let long_name = "c".repeat(600);
+    let open_tasks_json: Vec<Value> = (0..1700)
+        .map(|i| {
+            json!({
+                "task_id": format!("{i:032x}"),
+                "check_name": long_name,
+                "kind": "event",
+                "dedup_key": format!("k{i:04}"),
+                "lane": "todo",
+            })
+        })
+        .collect();
+    let parsed_events_json: Vec<Value> = (0..1700)
+        .map(|i| {
+            json!({
+                "dedup_key": format!("k{i:04}"),
+                "title": "t",
+                "body": "",
+            })
+        })
+        .collect();
+    let difftest_req = json!({
+        "schema": 1,
+        "tick": {"started_at": "2023-11-14T22:00:00+00:00"},
+        "run": {
+            "check_name": long_name,
+            "started_at": "2023-11-14T22:00:01+00:00",
+            "finished_at": "2023-11-14T22:00:02+00:00",
+            "exit_code": 0,
+            "aborted": false,
+            "stdout_excerpt": "",
+            "stderr_excerpt": "",
+            "clock_anomaly": 0,
+            "fidelity": {"timed_out": false},
+        },
+        "checks": [{"name": long_name, "skill": "s1", "fault_threshold": 3, "fault_count": 0}],
+        "open_tasks": open_tasks_json,
+        "parsed_events": parsed_events_json,
+    })
+    .to_string();
+    assert!(difftest_req.len() > MAX_STDIN_BYTES);
+    assert!(difftest_req.len() < MAX_SNAPSHOT_STDIN_BYTES);
+    let difftest_out = run_adapter(difftest_req.as_bytes());
+    assert_eq!(
+        difftest_out.status.code(),
+        Some(0),
+        "difftest_run >1 MiB failed: stderr={}",
+        String::from_utf8_lossy(&difftest_out.stderr)
+    );
+    let difftest_resp: Value = serde_json::from_slice(&difftest_out.stdout).expect("valid JSON");
+    assert_eq!(difftest_resp["outcome"], "suppressed");
+
+    let mut oversized_difftest = r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#
+        .as_bytes()
+        .to_vec();
+    oversized_difftest.resize(MAX_SNAPSHOT_STDIN_BYTES + 1, b' ');
+    let difftest_over_out = run_adapter(&oversized_difftest);
+    assert_eq!(difftest_over_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&difftest_over_out.stderr).contains("exceeds"));
+
     // 4. Snapshot ops exceeding 64 MiB are rejected with exit code 2.
     let base_status = r#"{"op":"check_status_data","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#;
     let mut oversized_status = base_status.as_bytes().to_vec();

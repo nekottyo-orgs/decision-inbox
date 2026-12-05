@@ -75,6 +75,9 @@ VALIDATE_CONFIG_ERROR_CODES = frozenset({
     'unknown_task_stagnation_key',
     'invalid_task_stagnation_enabled',
     'invalid_task_stagnation_threshold',
+    'invalid_core_engine',
+    'unknown_core_engine_key',
+    'invalid_core_engine_value',
     'check_not_a_table',
     'unknown_check_key',
     'invalid_check_name',
@@ -510,7 +513,9 @@ def _eval_validate_config(inp, _env):
                 mock.patch.object(app.tomllib, 'loads', return_value=parsed_copy), \
                 mock.patch('os.path.realpath', side_effect=fake_realpath), \
                 mock.patch('os.path.isfile', side_effect=fake_os_isfile):
-            _root, _cfg_dir, validated, stagnation = app.load_and_validate_checks_config(config_path)
+            _root, _cfg_dir, validated, stagnation, core_engine = app.load_and_validate_checks_config(
+                config_path, engine='python',
+            )
     except app.CheckConfigError:
         return {'ok': True, 'op': 'validate_config', 'valid': False}
 
@@ -520,6 +525,7 @@ def _eval_validate_config(inp, _env):
         'valid': True,
         'checks': validated,
         'task_stagnation': stagnation,
+        'core_engine': core_engine,
     }
 
 
@@ -1117,7 +1123,13 @@ def _eval_finalize_tick(inp, env):
                 raise app.CheckConfigError(error_msg or 'config error')
             if proposed == 'aborted' and deferred is None:
                 phase[0] = 'mirror_abort'
-            return '/repo', Path('/repo'), [{'name': 'c0'}], {'enabled': False, 'threshold_seconds': 7200}
+            return (
+                '/repo',
+                Path('/repo'),
+                [{'name': 'c0'}],
+                {'enabled': False, 'threshold_seconds': 7200},
+                {k: 'python' for k in app.CORE_ENGINE_KEYS},
+            )
 
         def fake_sync_mirror(*_a, **_kw):
             if proposed == 'failed' and deferred is None:
@@ -1166,6 +1178,7 @@ def _eval_finalize_tick(inp, env):
 
         stderr_buf = io.StringIO()
         with mock.patch.object(app, '_otel_metrics_from_env', return_value=otel_batch), \
+                mock.patch.object(app, 'load_core_engine_config', return_value=app.default_core_engine_config()), \
                 mock.patch.object(app, 'run_wake_pass', side_effect=fake_wake_pass), \
                 mock.patch.object(app, 'load_and_validate_checks_config', side_effect=fake_load_config), \
                 mock.patch.object(app, 'sync_checks_mirror', side_effect=fake_sync_mirror), \
@@ -1566,6 +1579,7 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"a\\u0000b","body":"b"}\n')
     add_text('{"title":"\\ud800","body":"b"}\n')
     add_text('{"title":"t","body":"\\udfff"}\n')
+    add_text('{"title":"t","body":"b","extra":"\\ud800"}\n')
     add_text('{"title":123,"body":"b"}\n')
     add_text('{"title":"t","body":null}\n')
     add_text('{"body":"b"}\n')
@@ -1579,6 +1593,9 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"t","body":"b"}\nnot-json\n')
     add_text('{"title":"t","body":"b","n":NaN}\n')
     add_text('{"title":"t","title":"second","body":"b"}\n')
+    add_text('{"title":"t","body":"b","x":"\\ud800","x":"ok"}\n')
+    add_text('{"title":"\\ud800","title":"t","body":"b"}\n')
+    add_text('{"title":"t","body":"b","meta":{"a":"\\udc00","a":"clean"}}\n')
     add_raw(b'{"title":"t","body":"b"}\n\xff\xfe\n')
 
     # Exact 64 KiB boundary (65536 valid vs 65537 invalid)
@@ -1850,6 +1867,12 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(command=['scripts/ok.sh', '--flag', 'x'], env={'FOO': 'bar', '日本語': '値'}, fault_threshold=1, enabled=False)]})
     add({'checks': [base_chk(command='/repo/scripts/abs.sh', timeout=180, interval=0.5, fault_threshold=(1 << 63) - 1)], 'task_stagnation': {'enabled': True, 'threshold_seconds': 600}})
     add({'checks': [base_chk()], 'task_stagnation': {'enabled': False}})
+    add({'checks': [base_chk()], 'core_engine': {}})
+    add({'checks': [base_chk()], 'core_engine': {'c1': 'rust', 'c4_c8': 'rust', 'c12': 'python'}})
+    add({'checks': [base_chk()], 'core_engine': {k: 'rust' for k in ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')}})
+    add({'checks': [base_chk(name='daily\u00a0probe')]})
+    add({'checks': [base_chk(name='監視\u3000チェック')]})
+    add({'checks': [base_chk(skill='skill\u00a0one')]})
 
     # Policy rejections matching test_checks.py & test_stagnation.py
     add(None)
@@ -1861,6 +1884,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(name='')]})
     add({'checks': [base_chk(name='   ')]})
     add({'checks': [base_chk(name='a\x00b')]})
+    add({'checks': [base_chk(name='a\nb')]})
+    add({'checks': [base_chk(name='a\rb')]})
+    add({'checks': [base_chk(name='a\tb')]})
+    add({'checks': [base_chk(name='a\x1bb')]})
+    add({'checks': [base_chk(name='a\u202eb')]})
     add({'checks': [base_chk(name='dup'), base_chk(name='dup')]})
     add({'checks': [base_chk(timeout=0)]})
     add({'checks': [base_chk(timeout=181)]})
@@ -1873,6 +1901,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(fault_threshold=True)]})
     add({'checks': [base_chk(fault_threshold=1 << 63)]})
     add({'checks': [base_chk(skill='  ')]})
+    add({'checks': [base_chk(skill='s1\ninjected')]})
+    add({'checks': [base_chk(skill='s1\rs2')]})
+    add({'checks': [base_chk(skill='s1\ts2')]})
+    add({'checks': [base_chk(skill='s1\x1bs2')]})
+    add({'checks': [base_chk(skill='s1\u202es2')]})
     add({'checks': [base_chk(enabled='yes')]})
     add({'checks': [base_chk(env={'BAD=KEY': '1'})]})
     add({'checks': [base_chk(env={'': '1'})]})
@@ -1890,6 +1923,13 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 3.0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 1 << 63}})
+    add({'checks': [], 'core_engine': 'not-a-table'})
+    add({'checks': [], 'core_engine': {'unknown_core': 'rust'}})
+    add({'checks': [], 'core_engine': {'c2': 'shadow'}})
+    add({'checks': [], 'core_engine': {'c2': 'RUST'}})
+    add({'checks': [], 'core_engine': {'c2': True}})
+    add({'checks': [], 'core_engine': {'c2': 1}})
+    add({'checks': [], 'core_engine': {'c2': []}})
 
     # Seeded random mix of valid & invalid configs
     for i in range(rand_count):
@@ -1951,6 +1991,18 @@ def _gen_validate_config(rng, rand_count):
                     'enabled': rng.choice([True, False]),
                     'threshold_seconds': rng.choice([1, 60, 7200]),
                 }
+        if rng.random() < 0.5:
+            if rng.random() < 0.25:
+                cfg['core_engine'] = rng.choice([
+                    'bad',
+                    {'c9': 'rust'},
+                    {'c1': 'shadow'},
+                    {'c3': 123},
+                    {'c11': False},
+                ])
+            else:
+                ce_keys = rng.sample(('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12'), rng.randint(0, 7))
+                cfg['core_engine'] = {k: rng.choice(['python', 'rust']) for k in ce_keys}
         add(cfg)
 
     return cases
@@ -2388,10 +2440,12 @@ def _gen_wake_plan_delivery(rng, rand_count):
         cases.append({'op': 'wake_plan_delivery', 'candidate': cand, 'issue_result': issue_result})
 
     base_cand = {'task_id': 't1', 'check_name': 'chk', 'kind': 'event', 'skill': 'sk1'}
+    nbsp_cand = {'task_id': 't1b', 'check_name': 'daily\u00a0probe', 'kind': 'event', 'skill': 'sk\u30001'}
     stag_cand = {'task_id': 't2', 'check_name': 'task-stagnation', 'kind': 'stagnation', 'skill': ''}
     fault_cand = {'task_id': 't3', 'check_name': 'chk', 'kind': 'fault', 'skill': 'check-fault'}
 
     add(base_cand, None)
+    add(nbsp_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(stag_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(fault_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 0.0})
     add(base_cand, {'timed_out': True, 'exit_code': None, 'stderr': 'timeout', 'remaining_after_issue': 1.0})
