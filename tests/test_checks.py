@@ -695,6 +695,13 @@ sys.exit(2)
             load_and_validate_checks_config(self.config)
         note.unlink()
 
+        _git(self.repo, 'config', 'core.filemode', 'false')
+        load_and_validate_checks_config(self.config)
+        card.chmod(0o755)
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        card.chmod(0o644)
+
         self.config.write_text(config + '# draft', encoding='utf-8')
         with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
             load_and_validate_checks_config(self.config)
