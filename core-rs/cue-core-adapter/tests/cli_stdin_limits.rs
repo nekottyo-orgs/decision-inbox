@@ -19,9 +19,11 @@ fn run_adapter(stdin_bytes: &[u8]) -> Output {
 
     {
         let mut stdin = child.stdin.take().expect("open child stdin");
-        stdin
-            .write_all(stdin_bytes)
-            .expect("write request to child stdin");
+        if let Err(err) = stdin.write_all(stdin_bytes) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("write request to child stdin: {err}");
+            }
+        }
     }
 
     child

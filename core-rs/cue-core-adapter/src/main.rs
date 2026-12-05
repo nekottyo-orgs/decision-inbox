@@ -955,6 +955,8 @@ struct OpenStagnationNoticeInput {
     lane: Option<String>,
 }
 
+// `kind` and `lane` use `= optional`, following the existing adapter convention
+// where explicit JSON `null` is treated identically to omitting the field.
 impl_map_deserialize!(OpenStagnationNoticeInput, "an open stagnation notice object" {
     task_id: String = required,
     request: String = required,
@@ -1415,9 +1417,17 @@ fn handle_json(input: &str) -> Result<Result<Value, AdapterError>, serde_json::E
     Ok(handle_str(input))
 }
 
+#[cfg(test)]
 fn handle_str(input: &str) -> Result<Value, AdapterError> {
-    let header: RequestHeader =
-        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let header_res = serde_json::from_str::<RequestHeader>(input);
+    handle_str_with_header(input, header_res)
+}
+
+fn handle_str_with_header(
+    input: &str,
+    header_res: Result<RequestHeader, serde_json::Error>,
+) -> Result<Value, AdapterError> {
+    let header = header_res.map_err(AdapterError::invalid_request)?;
 
     if let Some(op) = header.op {
         return match op.as_str() {
@@ -1720,6 +1730,7 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             created_at: c.created_at,
         })
         .collect();
+    let open_notice_lane = request.open_notice.as_ref().and_then(|n| n.lane.clone());
     if let Some(notice) = &request.open_notice {
         if let Some(kind) = notice.kind.as_deref() {
             if kind != CHECK_STAGNATION_KIND {
@@ -1751,6 +1762,20 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
         last_done_at: request.last_done_at.as_deref(),
     })
     .map_err(map_stagnation_error)?;
+
+    if let (Some(notice), Some(notice_lane)) = (open_notice.as_ref(), open_notice_lane.as_deref()) {
+        if let Some(row) = candidates.iter().find(|c| c.task_id == notice.task_id) {
+            if row.lane != notice_lane {
+                return Err(AdapterError::new(
+                    "invalid_request",
+                    format!(
+                        "open_notice.lane ({notice_lane:?}) does not match candidate row lane ({:?}) for task_id {:?}",
+                        row.lane, notice.task_id
+                    ),
+                ));
+            }
+        }
+    }
 
     Ok(match decision {
         StagnationDecision::Disabled => json!({
@@ -2504,13 +2529,6 @@ fn max_stdin_bytes_for_op(op: Option<&str>) -> usize {
     }
 }
 
-fn request_stdin_limit(input: &str) -> usize {
-    let op = serde_json::from_str::<RequestHeader>(input)
-        .ok()
-        .and_then(|header| header.op);
-    max_stdin_bytes_for_op(op.as_deref())
-}
-
 fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     let input = match read_bounded(reader, MAX_SNAPSHOT_STDIN_BYTES) {
         Ok(text) => text,
@@ -2523,16 +2541,17 @@ fn execute_reader<R: Read>(reader: R) -> CliOutcome {
         return CliOutcome::StdinErr(format!("stdin is not a JSON value: {error}"));
     }
 
-    // Enforce the op-specific cap (1 MiB general, 8 MiB `plan_mirror_sync`,
-    // 64 MiB snapshot ops) by inspecting `RequestHeader` regardless of JSON
-    // key order before dispatch. Duplicate/invalid `op` or non-object JSON
-    // falls back to `MAX_STDIN_BYTES` (1 MiB).
-    let limit = request_stdin_limit(&input);
+    // Parse `RequestHeader` once to enforce the op-specific cap (1 MiB general,
+    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops) regardless of JSON key
+    // order, then pass the parsed header straight to dispatch. Duplicate/invalid
+    // `op` or non-object JSON falls back to `MAX_STDIN_BYTES` (1 MiB).
+    let header_res = serde_json::from_str::<RequestHeader>(&input);
+    let limit = max_stdin_bytes_for_op(header_res.as_ref().ok().and_then(|h| h.op.as_deref()));
     if input.len() > limit {
         return CliOutcome::StdinErr(format!("stdin exceeds {limit} byte limit"));
     }
 
-    match handle_str(&input) {
+    match handle_str_with_header(&input, header_res) {
         Ok(response) => CliOutcome::Ok(response),
         Err(error) => CliOutcome::AdapterErr(error),
     }
@@ -3592,12 +3611,38 @@ mod tests {
         assert_eq!(unchanged["request_changed"], false);
         assert!(unchanged.get("remaining").is_none());
 
-        // Optional open_notice.kind / lane accept matching open stagnation values.
+        // Optional open_notice.kind / lane accept matching open stagnation values,
+        // and explicit JSON `null` is treated identically to omitting them.
         let mut explicit_open_notice_meta = updated_req.clone();
         explicit_open_notice_meta["open_notice"]["kind"] = json!("stagnation");
         explicit_open_notice_meta["open_notice"]["lane"] = json!("doing");
         assert_eq!(
             run_str(&explicit_open_notice_meta.to_string()).unwrap()["action"],
+            "updated"
+        );
+
+        let mut null_open_notice_meta = updated_req.clone();
+        null_open_notice_meta["open_notice"]["kind"] = Value::Null;
+        null_open_notice_meta["open_notice"]["lane"] = Value::Null;
+        assert_eq!(
+            run_str(&null_open_notice_meta.to_string()).unwrap(),
+            updated
+        );
+
+        // Matching open_notice.lane and candidate row lane is accepted.
+        let mut matching_lane_req = updated_req.clone();
+        matching_lane_req["open_notice"]["lane"] = json!("doing");
+        matching_lane_req["candidates"] = json!([
+            base_req["candidates"][0],
+            {
+                "task_id": "notice-1",
+                "kind": "stagnation",
+                "lane": "doing",
+                "created_at": "2023-11-14T22:00:00.000000+00:00"
+            }
+        ]);
+        assert_eq!(
+            run_str(&matching_lane_req.to_string()).unwrap()["action"],
             "updated"
         );
 
@@ -3643,8 +3688,9 @@ mod tests {
         let disabled = run_str(&disabled_req.to_string()).unwrap();
         assert_eq!(disabled["action"], "disabled");
 
-        // 5. Fail-closed: missing required fields, wrong types, float/overflow threshold,
-        // non-finite now_ts, private::Number, positional arrays, unknown config keys.
+        // 5. Fail-closed: missing required fields, wrong field types, non-positive
+        // threshold, float/overflow threshold, non-finite now_ts, private::Number,
+        // positional arrays, duplicate JSON keys, and unknown config keys.
         for field in ["config", "now_ts", "candidates", "open_notice", "last_done_at"] {
             let mut missing = base_req.clone();
             missing.as_object_mut().unwrap().remove(field);
@@ -3685,22 +3731,33 @@ mod tests {
             );
         }
 
-        let mut zero_thresh = base_req.clone();
-        zero_thresh["config"]["threshold_seconds"] = json!(0);
-        assert_eq!(
-            run_str(&zero_thresh.to_string()).unwrap_err().code,
-            "invalid_threshold"
-        );
+        for bad_thresh in [0, -1] {
+            let mut bad_thresh_req = base_req.clone();
+            bad_thresh_req["config"]["threshold_seconds"] = json!(bad_thresh);
+            assert_eq!(
+                run_str(&bad_thresh_req.to_string()).unwrap_err().code,
+                "invalid_threshold"
+            );
+        }
 
         let raw_bad = [
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200.0},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":9223372036854775808},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200,"extra":1},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":{"$serde_json::private::Number":"7200"}},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":1,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":"1700000000.0","candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":{},"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":[],"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":123}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":{"task_id":"n1","request":"r","kind":123},"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":{"task_id":"n1","request":"r","lane":true},"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1e400,"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":{"$serde_json::private::Number":"1700000000.0"},"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":[true,7200],"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
             r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[["t1","event","todo","2023-11-14T20:13:19Z"]],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"enabled":false,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
         ];
         for raw in raw_bad {
             assert_eq!(
@@ -3710,8 +3767,9 @@ mod tests {
             );
         }
 
-        // F1 / F2 adapter fail-closed checks: open_notice.kind/lane, snapshot
-        // inconsistency, duplicate candidate task_id, and out-of-range now_ts.
+        // Snapshot consistency and semantic fail-closed checks: open_notice.kind/lane,
+        // empty/NUL open_notice.task_id, snapshot inconsistency, duplicate candidate
+        // task_id, lane mismatch between open_notice and candidate row, and out-of-range now_ts.
         let mut bad_notice_kind = updated_req.clone();
         bad_notice_kind["open_notice"]["kind"] = json!("event");
         assert_eq!(
@@ -3726,12 +3784,14 @@ mod tests {
             "invalid_request"
         );
 
-        let mut bad_notice_empty_id = updated_req.clone();
-        bad_notice_empty_id["open_notice"]["task_id"] = json!("");
-        assert_eq!(
-            run_str(&bad_notice_empty_id.to_string()).unwrap_err().code,
-            "invalid_request"
-        );
+        for bad_id in ["", "bad\0id"] {
+            let mut bad_notice_id = updated_req.clone();
+            bad_notice_id["open_notice"]["task_id"] = json!(bad_id);
+            assert_eq!(
+                run_str(&bad_notice_id.to_string()).unwrap_err().code,
+                "invalid_request"
+            );
+        }
 
         let mut dup_cand_req = base_req.clone();
         dup_cand_req["candidates"] = json!([base_req["candidates"][0], base_req["candidates"][0]]);
@@ -3759,6 +3819,42 @@ mod tests {
         notice_matches_event["open_notice"]["task_id"] = json!("old-event");
         assert_eq!(
             run_str(&notice_matches_event.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut notice_matches_done_stag = updated_req.clone();
+        notice_matches_done_stag["candidates"] = json!([
+            base_req["candidates"][0],
+            {
+                "task_id": "notice-1",
+                "kind": "stagnation",
+                "lane": "done",
+                "created_at": "2023-11-14T22:00:00.000000+00:00"
+            }
+        ]);
+        assert_eq!(
+            run_str(&notice_matches_done_stag.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut notice_lane_mismatch = updated_req.clone();
+        notice_lane_mismatch["open_notice"]["lane"] = json!("todo");
+        notice_lane_mismatch["candidates"] = json!([
+            base_req["candidates"][0],
+            {
+                "task_id": "notice-1",
+                "kind": "stagnation",
+                "lane": "doing",
+                "created_at": "2023-11-14T22:00:00.000000+00:00"
+            }
+        ]);
+        assert_eq!(
+            run_str(&notice_lane_mismatch.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+        notice_lane_mismatch["config"]["enabled"] = json!(false);
+        assert_eq!(
+            run_str(&notice_lane_mismatch.to_string()).unwrap_err().code,
             "invalid_request"
         );
 
