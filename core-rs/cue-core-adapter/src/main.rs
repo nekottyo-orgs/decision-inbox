@@ -21,15 +21,30 @@ use serde::{
 };
 use serde_json::{json, value::RawValue, Value};
 
-/// Maximum request size accepted on stdin (1 MiB).
+/// Maximum request size accepted on stdin for general operations (1 MiB).
 ///
 /// Legitimate requests are small: `parse_events` carries at most
 /// `CHECK_STDOUT_LIMIT` (64 KiB) of base64-encoded stdout (~88 KiB),
-/// `due_info` carries one row (~1 KiB), and `select_due` carries the
-/// configured checks snapshot (typically tens of rows). Capping stdin at
-/// 1 MiB leaves ample headroom for large `select_due` snapshots while
-/// preventing unbounded memory allocation on malformed input.
+/// `due_info` carries one row (~1 KiB), and `select_due` / `validate_config`
+/// carry the configured checks snapshot. Capping stdin at 1 MiB leaves ample
+/// headroom for those requests while preventing unbounded memory allocation on
+/// malformed input.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
+/// Maximum request size accepted on stdin for `plan_mirror_sync` (8 MiB).
+///
+/// `validate_config` accepts up to `MAX_STDIN_BYTES` (1 MiB) of `config` +
+/// `command_context`, and its output (`checks`) repeats each check's arguments
+/// three times across `command`, `command_identity`, and `argv` (with
+/// `command_identity` and `argv[0]` expanding relative commands to resolved
+/// `real_path` values plus defaulted fields). When those validated `checks`
+/// are handed off to `plan_mirror_sync` together with `existing` SQLite
+/// `checks` rows (`command`, `prev_command`, `env`, etc.), the combined
+/// payload grows to several times the `validate_config` input size.
+/// Capping `plan_mirror_sync` at 8 MiB (8x `MAX_STDIN_BYTES`) accommodates
+/// the ~3x `checks` triplication plus `existing` rows while keeping all other
+/// operations strictly bounded at `MAX_STDIN_BYTES` (1 MiB).
+const MAX_PLAN_MIRROR_SYNC_STDIN_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 struct AdapterError {
@@ -920,6 +935,7 @@ fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<String, String> {
     String::from_utf8(buf).map_err(|error| format!("stdin is not valid UTF-8: {error}"))
 }
 
+#[cfg(test)]
 fn handle_json(input: &str) -> Result<Result<Value, AdapterError>, serde_json::Error> {
     // First validate that stdin is syntactically valid JSON without materialising
     // a `serde_json::Value` tree (which under `arbitrary_precision` turns
@@ -1329,28 +1345,51 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
     }))
 }
 
-fn main() {
-    let input = match read_bounded(std::io::stdin().lock(), MAX_STDIN_BYTES) {
+#[derive(Debug)]
+enum CliOutcome {
+    Ok(Value),
+    AdapterErr(AdapterError),
+    StdinErr(String),
+}
+
+fn is_plan_mirror_sync_request(input: &str) -> bool {
+    serde_json::from_str::<RequestHeader>(input)
+        .ok()
+        .and_then(|header| header.op)
+        .as_deref()
+        == Some("plan_mirror_sync")
+}
+
+fn execute_reader<R: Read>(reader: R) -> CliOutcome {
+    let input = match read_bounded(reader, MAX_PLAN_MIRROR_SYNC_STDIN_BYTES) {
         Ok(text) => text,
-        Err(message) => {
-            eprintln!("cue-core-adapter: {message}");
-            std::process::exit(2);
-        }
+        Err(message) => return CliOutcome::StdinErr(message),
     };
 
-    let result = match handle_json(&input) {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("cue-core-adapter: stdin is not a JSON value: {error}");
-            std::process::exit(2);
-        }
-    };
+    // First validate that stdin is syntactically valid JSON without
+    // materializing a `serde_json::Value` tree (see `handle_json`).
+    if let Err(error) = serde_json::from_str::<IgnoredAny>(&input) {
+        return CliOutcome::StdinErr(format!("stdin is not a JSON value: {error}"));
+    }
 
-    match result {
-        Ok(response) => {
+    // Enforce the stricter 1 MiB cap for every op other than `plan_mirror_sync`,
+    // inspecting `RequestHeader` regardless of JSON key order before dispatch.
+    if input.len() > MAX_STDIN_BYTES && !is_plan_mirror_sync_request(&input) {
+        return CliOutcome::StdinErr(format!("stdin exceeds {MAX_STDIN_BYTES} byte limit"));
+    }
+
+    match handle_str(&input) {
+        Ok(response) => CliOutcome::Ok(response),
+        Err(error) => CliOutcome::AdapterErr(error),
+    }
+}
+
+fn main() {
+    match execute_reader(std::io::stdin().lock()) {
+        CliOutcome::Ok(response) => {
             println!("{}", serde_json::to_string(&response).expect("JSON is serialisable"));
         }
-        Err(error) => {
+        CliOutcome::AdapterErr(error) => {
             eprintln!("cue-core-adapter: {}", error.code);
             let response = json!({
                 "ok": false,
@@ -1361,6 +1400,10 @@ fn main() {
             });
             println!("{}", serde_json::to_string(&response).expect("JSON is serialisable"));
             std::process::exit(1);
+        }
+        CliOutcome::StdinErr(message) => {
+            eprintln!("cue-core-adapter: {message}");
+            std::process::exit(2);
         }
     }
 }
@@ -2213,5 +2256,126 @@ mod tests {
 
         let validate_top_extra = r#"{"op":"validate_config","extra_top_level":1,"config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
         assert_eq!(run_str(validate_top_extra).unwrap()["valid"], true);
+    }
+
+    #[test]
+    fn adapter_plan_mirror_sync_stdin_limit_round_trip_and_other_ops_stay_at_1mib() {
+        // Build a valid `validate_config` payload < 1 MiB whose `checks` output
+        // expands past 1 MiB due to triplicating args in `command` /
+        // `command_identity` / `argv`.
+        let arg_pad = "a".repeat(4_000);
+        let check_defs: Vec<Value> = (0..150)
+            .map(|i| {
+                json!({
+                    "name": format!("chk_{i:03}"),
+                    "interval": 60,
+                    "command": ["scripts/ok.sh", arg_pad],
+                    "timeout": 10,
+                    "skill": "s1"
+                })
+            })
+            .collect();
+        let validate_req = json!({
+            "op": "validate_config",
+            "config": {"checks": check_defs},
+            "command_context": {
+                "checkout_root": "/repo",
+                "resolved_commands": {
+                    "scripts/ok.sh": {
+                        "real_path": "/repo/scripts/ok.sh",
+                        "is_file": true
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert!(
+            validate_req.len() < MAX_STDIN_BYTES,
+            "validate_config input ({}) must fit under 1 MiB",
+            validate_req.len()
+        );
+
+        let validated = match execute_reader(validate_req.as_bytes()) {
+            CliOutcome::Ok(resp) => resp,
+            other => panic!("expected Ok for validate_config, got {other:?}"),
+        };
+        assert_eq!(validated["valid"], true);
+
+        // Handoff to `plan_mirror_sync` exceeds 1 MiB but fits under 8 MiB.
+        let plan_req = json!({
+            "op": "plan_mirror_sync",
+            "existing": [],
+            "checks": validated["checks"],
+        })
+        .to_string();
+        assert!(
+            plan_req.len() > MAX_STDIN_BYTES && plan_req.len() < MAX_PLAN_MIRROR_SYNC_STDIN_BYTES,
+            "plan_mirror_sync payload ({}) must sit between 1 MiB and 8 MiB",
+            plan_req.len()
+        );
+
+        let plan_resp = match execute_reader(plan_req.as_bytes()) {
+            CliOutcome::Ok(resp) => resp,
+            other => panic!("expected Ok for >1 MiB plan_mirror_sync, got {other:?}"),
+        };
+        assert_eq!(plan_resp["ok"], true);
+        assert_eq!(plan_resp["count"], 150);
+        assert_eq!(plan_resp["ops"][0]["action"], "insert");
+
+        // Same >1 MiB payload when `"op"` appears after `"checks"` (e.g. sort_keys=True).
+        let checks_json = serde_json::to_string(&validated["checks"]).unwrap();
+        let op_last_req = format!(
+            r#"{{"checks":{checks_json},"existing":[],"op":"plan_mirror_sync"}}"#
+        );
+        assert!(op_last_req.len() > MAX_STDIN_BYTES);
+        match execute_reader(op_last_req.as_bytes()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["count"], 150),
+            other => panic!("expected Ok for op-last >1 MiB plan_mirror_sync, got {other:?}"),
+        }
+
+        // Exact `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES` boundary is accepted for `plan_mirror_sync`.
+        let small_plan = r#"{"op":"plan_mirror_sync","existing":[],"checks":[]}"#;
+        let mut exact_plan = small_plan.to_string();
+        exact_plan.push_str(&" ".repeat(MAX_PLAN_MIRROR_SYNC_STDIN_BYTES - small_plan.len()));
+        assert_eq!(exact_plan.len(), MAX_PLAN_MIRROR_SYNC_STDIN_BYTES);
+        match execute_reader(exact_plan.as_bytes()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["count"], 0),
+            other => panic!("expected Ok at exact 8 MiB boundary, got {other:?}"),
+        }
+
+        // Exceeding `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES` is rejected as StdinErr.
+        exact_plan.push(' ');
+        assert_eq!(exact_plan.len(), MAX_PLAN_MIRROR_SYNC_STDIN_BYTES + 1);
+        match execute_reader(exact_plan.as_bytes()) {
+            CliOutcome::StdinErr(msg) => assert!(msg.contains("exceeds"), "got {msg}"),
+            other => panic!("expected StdinErr above 8 MiB, got {other:?}"),
+        }
+
+        // Other ops (`validate_config`, `due_info`) and duplicate `"op"` stay capped at 1 MiB.
+        for base in [
+            r#"{"op":"validate_config","config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+            r#"{"op":"due_info","tick_started_ts":1000.0,"row":{"interval":60}}"#,
+            r#"{"op":"plan_mirror_sync","op":"due_info","existing":[],"checks":[]}"#,
+        ] {
+            let mut over_1mib = base.to_string();
+            over_1mib.push_str(&" ".repeat(MAX_STDIN_BYTES + 1 - base.len()));
+            assert_eq!(over_1mib.len(), MAX_STDIN_BYTES + 1);
+            match execute_reader(over_1mib.as_bytes()) {
+                CliOutcome::StdinErr(msg) => assert!(
+                    msg.contains(&MAX_STDIN_BYTES.to_string()),
+                    "expected 1 MiB limit error for {base}, got {msg}"
+                ),
+                other => panic!("expected StdinErr >1 MiB for {base}, got {other:?}"),
+            }
+        }
+
+        // Exact 1 MiB boundary remains accepted for non-`plan_mirror_sync` ops.
+        let small_due = r#"{"op":"due_info","tick_started_ts":1000.0,"row":{"interval":60}}"#;
+        let mut exact_1mib = small_due.to_string();
+        exact_1mib.push_str(&" ".repeat(MAX_STDIN_BYTES - small_due.len()));
+        match execute_reader(exact_1mib.as_bytes()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["is_due"], true),
+            other => panic!("expected Ok at exact 1 MiB boundary, got {other:?}"),
+        }
     }
 }

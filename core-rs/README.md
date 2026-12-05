@@ -116,10 +116,18 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 `error.code` / `error.message` を返す。要求の解釈に失敗した場合と未対応 op は
 終了コード 1、stdin が JSON でない場合や読込上限を超えた場合は終了コード 2。
 
-stdin 読込上限は `MAX_STDIN_BYTES = 1 MiB` (1,048,576 バイト)。`parse_events`
+stdin 読込上限は原則 `MAX_STDIN_BYTES = 1 MiB` (1,048,576 バイト)、`plan_mirror_sync`
+のみ `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES = 8 MiB` (8,388,608 バイト) とする。`parse_events`
 の正当な最大入力は 64 KiB stdout の base64 (~88 KiB)、`due_info` は ~1 KiB であり、
-多数の check を含む `select_due` 入力に十分な余裕を残しつつ無制限なメモリ確保を
-防ぐ。`parse_events` は `stdout_b64` を `CHECK_STDOUT_LIMIT + 1` (65,537)
+多数の check を含む `select_due` / `validate_config` 入力も 1 MiB 上限で十分な余裕を
+残しつつ無制限なメモリ確保を防ぐ。一方、`validate_config` の応答 (`checks`) は引数を
+`command` / `command_identity` / `argv` に 3 重に繰り返し (`real_path` 解決による
+絶対パス展開や既定値補完も含む)、さらに `plan_mirror_sync` はそれに加えて DB の
+`existing` 行 (`command` / `prev_command` / `env` 等) も受け取るため、1 MiB 以内の
+`validate_config` 入力から生成した `checks` をそのまま handoff すると 1 MiB を超える
+ことがある。そのため `plan_mirror_sync` に限り 3 重化 + `existing` 行分を見込んだ 8 倍
+(8 MiB) を上限とし、その他の op は 1 MiB の fail-closed 上限を維持する。
+`parse_events` は `stdout_b64` を `CHECK_STDOUT_LIMIT + 1` (65,537)
 バイトで上限付きデコードし、超過時は全量デコードせず `stdout_too_large` を返す。
 `due_info` / `select_due` の数値フィールドは有限な JSON 数値リテラルのみを受理し、
 `1e400` 等の非有限数や `$serde_json::private::Number` 形式のオブジェクトは
@@ -351,7 +359,10 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 `existing` (`checks` テーブルの既存行スナップショット。`enabled` は真偽値または
 `0`/`1` 整数) と `checks` (`validate_config` 済みの check 定義列) を受け取り、
 `ops` (`"action": "insert" | "update" | "disable"`) を返す。既存行と一致して
-変更が不要な場合は `"count": 0, "ops": []` になる。
+変更が不要な場合は `"count": 0, "ops": []` になる。stdin 入力上限は
+`validate_config` 応答の `command` / `command_identity` / `argv` 3 重化と
+`existing` 行の加算を見込み `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES = 8 MiB`
+(8,388,608 バイト) としている。
 
 ### 未対応 op
 

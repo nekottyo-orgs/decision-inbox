@@ -201,10 +201,10 @@ fn validate_configured_check(item: &ValidatedCheck) -> Result<(), MirrorError> {
             detail: "argv must be non-empty",
         });
     }
-    if !is_clean_absolute_path(&item.argv[0]) {
+    if item.argv[0] == "/" || !is_clean_absolute_path(&item.argv[0]) {
         return Err(MirrorError::InvalidConfiguredCheck {
             name: item.name.clone(),
-            detail: "argv[0] must be a clean absolute path",
+            detail: "argv[0] must be a clean non-root absolute path",
         });
     }
     if item.argv[1..].iter().any(|arg| arg.contains('\0')) {
@@ -929,6 +929,29 @@ mod tests {
         );
         let ops = plan_checks_mirror_sync(&[], &[one, multi]).unwrap();
         assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn c1_mirror_sync_rejects_root_argv0() {
+        // `is_clean_absolute_path("/")` stays true for `checkout_root`,
+        // while `validate_configured_check` rejects `argv[0] == "/"` because
+        // `validate_config` requires executables strictly inside the checkout.
+        assert!(is_clean_absolute_path("/"));
+
+        for bad_argv in [vec!["/"], vec!["/", "--flag"]] {
+            let cmd = format_json_string_array(
+                &bad_argv.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+            );
+            let bad = cfg_check("root_cmd", &cmd, &bad_argv, 0);
+            let err = plan_checks_mirror_sync(&[], &[bad]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MirrorError::InvalidConfiguredCheck { ref name, .. } if name == "root_cmd"
+                ),
+                "expected InvalidConfiguredCheck for argv={bad_argv:?}, got {err:?}"
+            );
+        }
     }
 
     #[test]
