@@ -1,9 +1,9 @@
 # cue-core
 
 decision-inbox の tick 意味論コア (C1–C12) のうち、C1 (設定検証の純粋部分
-と `checks` 鏡同期の差分計算)、C2 (due 判定)、C3 (check stdout の検証)、および
+と `checks` 鏡同期の差分計算)、C2 (due 判定)、C3 (check stdout の検証)、
 C4–C8 (commit 判断束: outcome 優先順位、イベント起票と 20 件上限、重複抑止、
-fault 蓄積、task key / id 規則) を Rust で実装した純粋コア。
+fault 蓄積、task key / id 規則)、および C10 (滞留検出の判断) を Rust で実装した純粋コア。
 
 ## 境界
 
@@ -25,6 +25,7 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 | `cue-core/src/config.rs` | C1: `validate_checks_config` / `parse_task_stagnation_config` / `is_strictly_inside_checkout` |
 | `cue-core/src/mirror.rs` | C1: `plan_checks_mirror_sync` (`Insert` / `Update` / `Disable`) |
 | `cue-core/src/commit.rs` | C4–C8: `commit_check_run` / `classify_outcome` / `process_events` / `excerpt_4k` |
+| `cue-core/src/stagnation.rs` | C10: `detect_task_stagnation` / `decide` / `select_oldest_candidate` / `is_exceeded` / `within_renotify` |
 | `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
 | `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
 | `cue-core/src/timestamp.rs` | `_parse_iso_ts` 相当。ISO-8601 → epoch 秒 (`f64`) |
@@ -364,17 +365,45 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 `existing` 行の加算を見込み `MAX_PLAN_MIRROR_SYNC_STDIN_BYTES = 8 MiB`
 (8,388,608 バイト) としている。
 
+### `detect_stagnation`
+
+```json
+{
+  "op": "detect_stagnation",
+  "config": {"enabled": true, "threshold_seconds": 7200},
+  "now_ts": 1700000000.0,
+  "candidates": [
+    {
+      "task_id": "old-event",
+      "kind": "event",
+      "lane": "todo",
+      "created_at": "2023-11-14T20:13:19.000000+00:00"
+    }
+  ],
+  "open_notice": null,
+  "last_done_at": null
+}
+```
+
+必須項目 (`config`, `now_ts`, `candidates`, `open_notice`, `last_done_at` と
+その内側フィールド) の欠落・型違い・`threshold_seconds < 1`・非有限 `now_ts`
+はデフォルトで埋めず fail-closed で拒否する (`invalid_request` または
+`invalid_threshold`)。`action` は `disabled` / `none` (`reason`:
+`no_candidates` / `invalid_created_at` / `within_threshold`) / `updated`
+(`request_changed` を返し、`remaining` は更新しない契約) / `suppressed`
+(`reason`: `renotify_interval`) / `created` (`task` 仕様を返す)。
+
 ### 未対応 op
 
 未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due` /
-`validate_config` / `plan_mirror_sync` 以外の文字列 `op`) は
+`validate_config` / `plan_mirror_sync` / `detect_stagnation` 以外の文字列 `op`) は
 
 ```json
 {
   "ok": false,
   "error": {
     "code": "unsupported_op",
-    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync"
+    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation"
   }
 }
 ```
@@ -408,9 +437,10 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   システムコールはグルー (`app.py`) 側に残し、コアは `ConfigValue` と
   `CommandResolutionContext` の純粋な検証だけを行う。
 - `scripts/difftest.py` は台帳 DB の `check_runs` (C4–C8) と `stagnation` (C10)
-  のみを抽出・再生対象としており、C1 (`validate_config` / `plan_mirror_sync`) の
-  ゴールデン生成・再生経路は持たない (`docs/difftest.md` §4 のとおり設定変更履歴は
-  台帳に保存されない)。
+  を抽出・再生対象とするが、`--adapter-cmd` 指定時は C10 滞留レコードを比較対象外
+  (`adapter_stagnation_unsupported`) とする契約 (`docs/difftest.md` §2.2 / `docs/core-boundary.md` PR4 行)
+  のため、C10 のゴールデン再生は対象外。C1 (`validate_config` / `plan_mirror_sync`) も
+  ゴールデン生成・再生経路を持たない (`docs/difftest.md` §4 のとおり設定変更履歴は台帳に保存されない)。
 - `cue-core-adapter` の `validate_config` は `config` を `serde_json::value::RawValue`
   として受け取り、RFC 8259 数値文法に基づく専用パーサ (`parse_raw_config_value`) で
   `ConfigValue` へ変換することで、`serde_json` (`arbitrary_precision`) の
@@ -477,3 +507,38 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 | C7 fault 蓄積 | 成功で `fault_count=0`。失敗時に未完了の `fault` (`dedup_key=""`, `lane != 'done'`) があれば `fault_count=0` で起票なし。無ければ `fault_count + 1` し `fault_threshold` 以上で故障タスクを 1 件起票して `fault_count=0` | `has_open_fault` / `commit_check_run` | `c7_fault_threshold_exact_boundaries_and_lowered_threshold` / `c7_open_fault_blocks_counter_and_duplicate_while_event_empty_key_does_not` |
 | C8 key / id・本文 | `event`: `dedup_key` を写し、`request` は NUL 除去・1000 文字上限、`done_when` は `skill:<skill> ...` 1000 文字上限。`fault`: `dedup_key=""`、`skill="check-fault"`、`title` 200 文字、`request` (`exit_code=None` を含む) は Python 空白 `strip` 後 1000 文字。UUID は採番せずグルーへ委譲 (`lane="todo"`, `task_kind="monitor"`, `needs_wake=1`) | `build_event_task_spec` / `build_fault_task_spec` | `c8_event_task_spec_strips_nul_and_truncates_by_code_points` / `c8_fault_task_spec_strips_trailing_whitespace_and_truncates_title_and_body` |
 | 抜粋・fail-closed | `raw_stdout` / `raw_stderr` は 4 KiB UTF-8 抜粋 (`excerpt_4k`)。空 `check_name`・`fault_threshold < 1`・`fault_count` オーバーフローは `Err` | `excerpt_4k` / `commit_check_run` | `excerpt_4k_handles_utf8_boundary_and_replacement_overflow` / `commit_check_run_rejects_invalid_inputs_fail_closed` |
+
+### C10 (滞留検出の判断)
+
+現行実装: `app.py::detect_task_stagnation`、`app.py::CHECK_STAGNATION_*` 定数。
+形式モデル: `proofs/TaskStagnation.lean` (`decide` / `isExceeded` / `withinRenotify` /
+`candidateAges` / `oldestCandidateAge` と定理群)。設定型は C1 の `TaskStagnationConfig`
+をそのまま利用する。
+
+- `last_done_at` が `None`・空文字・または ISO-8601 解釈不能のときは、Python 実装の
+  「通知を落とさない側 (起票)」に合わせ、`since_done = None` (done 通知なし) として
+  扱う (`detect_task_stagnation` → `decide`)。
+- 最古候補の選択は SQL の `ORDER BY ct.created_at ASC, t.id ASC LIMIT 1` (`kind != 'stagnation'`
+  かつ `lane = 'todo'`) と一致させ、最古 1 件の `created_at` が解釈不能なら後続に有効行が
+  あっても `action=none` / `reason=invalid_created_at` とする。
+- 未完了通知 (`open_notice`) がある場合は再通知間隔より更新が優先し、`request_changed`
+  フラグを返す (グルーは変化時のみ `request` と `updated_at` を更新し、`remaining` は上書きしない)。
+
+| `proofs/TaskStagnation.lean` 定理 / 例 | Rust テスト (`stagnation::tests`) |
+| --- | --- |
+| `disabled_no_action` | `c10_lean_disabled_no_action` |
+| `no_candidates_no_action` | `c10_lean_no_candidates_no_action` |
+| `within_threshold_no_action` | `c10_lean_within_threshold_no_action` |
+| `exceeded_without_notice_creates` | `c10_lean_exceeded_without_notice_creates` |
+| `exceeded_with_notice_updates` | `c10_lean_exceeded_with_notice_updates` |
+| `recovery_no_create` | `c10_lean_recovery_no_create` |
+| `repeated_detection_does_not_create_second` | `c10_lean_repeated_detection_does_not_create_second` |
+| `done_within_interval_suppresses` | `c10_lean_done_within_interval_suppresses` |
+| `done_within_interval_no_create` | `c10_lean_done_within_interval_no_create` |
+| `done_after_interval_creates` | `c10_lean_done_after_interval_creates` |
+| `open_notice_updates_within_interval` | `c10_lean_open_notice_updates_within_interval` |
+| `oldestCandidateAge_example` | `c10_lean_oldest_candidate_age_example` |
+| 全経路例 (`TaskStagnation.lean:157`) | `c10_lean_full_pipeline_example` |
+| `stagnation_notice_is_not_candidate` | `c10_lean_stagnation_notice_is_not_candidate` |
+| `stagnation_only_never_fires` | `c10_lean_stagnation_only_never_fires` |
+| 境界例 (L180 / L185 / L189 / L194) | `c10_lean_boundary_examples` |
