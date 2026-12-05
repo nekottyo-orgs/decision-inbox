@@ -3053,8 +3053,18 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
         rel = fields[8]
         if not rel.startswith((b'handovers/', b'kanban/')) or not rel.endswith(b'.md'):
             raise CheckConfigError(dirty_error)
-        dirty_ledger_files.add(file_identity(os.path.join(checkout_root, os.fsdecode(rel))))
-    dirty_ledger_files.discard(None)
+        # ステージ済みの削除の跡にできた未追跡ファイルは status に現れない。
+        try:
+            info = os.lstat(os.path.join(checkout_root, os.fsdecode(rel)))
+        except (FileNotFoundError, NotADirectoryError):
+            if fields[5] == b'000000':
+                continue
+            raise CheckConfigError(dirty_error) from None
+        except OSError:
+            raise CheckConfigError(dirty_error) from None
+        if fields[5] != b'100644' or not stat.S_ISREG(info.st_mode):
+            raise CheckConfigError(dirty_error)
+        dirty_ledger_files.add((info.st_dev, info.st_ino))
 
     # 表記違いや別名を通じて同じ台帳ファイルを設定・コマンドとして使う場合も拒否する。
     if dirty_ledger_files and file_identity(real_config) in dirty_ledger_files:

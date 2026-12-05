@@ -688,6 +688,13 @@ sys.exit(2)
         self.assertEqual(tick.returncode, 0, tick.stderr)
         self.assertEqual(json.loads(tick.stdout)['status'], 'ok')
 
+        _git(self.repo, 'add', '--update', '--', str(note))
+        load_and_validate_checks_config(self.config)
+        note.symlink_to(note.parent / 'missing')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        note.unlink()
+
         self.config.write_text(config + '# draft', encoding='utf-8')
         with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
             load_and_validate_checks_config(self.config)
