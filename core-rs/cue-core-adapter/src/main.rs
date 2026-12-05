@@ -50,9 +50,29 @@ const MAX_STDIN_BYTES: usize = 1024 * 1024;
 /// `checks` rows (`command`, `prev_command`, `env`, etc.), the combined
 /// payload grows to several times the `validate_config` input size.
 /// Capping `plan_mirror_sync` at 8 MiB (8x `MAX_STDIN_BYTES`) accommodates
-/// the ~3x `checks` triplication plus `existing` rows while keeping all other
+/// the ~3x `checks` triplication plus `existing` rows while keeping non-snapshot
 /// operations strictly bounded at `MAX_STDIN_BYTES` (1 MiB).
 const MAX_PLAN_MIRROR_SYNC_STDIN_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum request size accepted on stdin for DB snapshot operations (64 MiB).
+///
+/// Snapshot ops receive full table rows without display-limit truncation so
+/// pure aggregation matches SQLite semantics:
+/// - `check_status_data`: 30 days (`CHECK_RETENTION_DAYS`) × 1 tick/min =
+///   43,200 `check_ticks` rows (~215–230 B/row ≈ 9.3–9.9 MB) + 30 days of
+///   `check_runs` (e.g. 10 runs/min = 432,000 rows × ~72–75 B/row ≈ 31–32.4 MB)
+///   + `checks` rows (~0.1–0.2 MB) ≈ 41–42.5 MB worst case.
+/// - `select_prune_targets`: 43,200 `ticks` (~3.7 MB) + 432,000 `runs`
+///   (~36.7 MB) ≈ 40.4 MB worst case (with headroom for prune backlog).
+/// - `check_list_data`: `checks` (~0.5 MB) + 30 days of `check_runs`
+///   (~180 B/row × 216,000 rows ≈ 38.9 MB) ≈ 39.4 MB.
+/// - `check_event_keys` / `wake_prepare` / `wake_evaluate_pass` /
+///   `detect_stagnation`: cumulative `check_tasks` snapshots (and
+///   `wake_prepare` -> `wake_evaluate_pass` handoff), which are not pruned.
+///
+/// Capping snapshot ops at 64 MiB (67,108,864 bytes) gives ~1.5x+ headroom
+/// above the ~40–42 MB 30-day worst case while still bounding memory.
+const MAX_SNAPSHOT_STDIN_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 struct AdapterError {
@@ -2468,16 +2488,31 @@ enum CliOutcome {
     StdinErr(String),
 }
 
-fn is_plan_mirror_sync_request(input: &str) -> bool {
-    serde_json::from_str::<RequestHeader>(input)
+fn max_stdin_bytes_for_op(op: Option<&str>) -> usize {
+    match op {
+        Some("plan_mirror_sync") => MAX_PLAN_MIRROR_SYNC_STDIN_BYTES,
+        Some(
+            "check_status_data"
+            | "select_prune_targets"
+            | "check_list_data"
+            | "check_event_keys"
+            | "wake_prepare"
+            | "wake_evaluate_pass"
+            | "detect_stagnation",
+        ) => MAX_SNAPSHOT_STDIN_BYTES,
+        _ => MAX_STDIN_BYTES,
+    }
+}
+
+fn request_stdin_limit(input: &str) -> usize {
+    let op = serde_json::from_str::<RequestHeader>(input)
         .ok()
-        .and_then(|header| header.op)
-        .as_deref()
-        == Some("plan_mirror_sync")
+        .and_then(|header| header.op);
+    max_stdin_bytes_for_op(op.as_deref())
 }
 
 fn execute_reader<R: Read>(reader: R) -> CliOutcome {
-    let input = match read_bounded(reader, MAX_PLAN_MIRROR_SYNC_STDIN_BYTES) {
+    let input = match read_bounded(reader, MAX_SNAPSHOT_STDIN_BYTES) {
         Ok(text) => text,
         Err(message) => return CliOutcome::StdinErr(message),
     };
@@ -2488,10 +2523,13 @@ fn execute_reader<R: Read>(reader: R) -> CliOutcome {
         return CliOutcome::StdinErr(format!("stdin is not a JSON value: {error}"));
     }
 
-    // Enforce the stricter 1 MiB cap for every op other than `plan_mirror_sync`,
-    // inspecting `RequestHeader` regardless of JSON key order before dispatch.
-    if input.len() > MAX_STDIN_BYTES && !is_plan_mirror_sync_request(&input) {
-        return CliOutcome::StdinErr(format!("stdin exceeds {MAX_STDIN_BYTES} byte limit"));
+    // Enforce the op-specific cap (1 MiB general, 8 MiB `plan_mirror_sync`,
+    // 64 MiB snapshot ops) by inspecting `RequestHeader` regardless of JSON
+    // key order before dispatch. Duplicate/invalid `op` or non-object JSON
+    // falls back to `MAX_STDIN_BYTES` (1 MiB).
+    let limit = request_stdin_limit(&input);
+    if input.len() > limit {
+        return CliOutcome::StdinErr(format!("stdin exceeds {limit} byte limit"));
     }
 
     match handle_str(&input) {
@@ -4186,5 +4224,184 @@ mod tests {
             .code,
             "invalid_request"
         );
+    }
+
+    #[test]
+    fn adapter_check_status_data_missing_tables_and_required_keys() {
+        // G2: missing check_tasks table is represented as `"unnotified_tasks": null`
+        // (matching `app.py::check_status_data`'s `_table_exists` guard) and yields 0.
+        let missing_all = run_str(
+            &json!({
+                "op": "check_status_data",
+                "now_ts": 1700000500.0,
+                "limit": 20,
+                "check_ticks": null,
+                "unnotified_tasks": null,
+                "check_runs": null,
+                "checks": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(missing_all["ok"], true);
+        assert_eq!(missing_all["last_ok_tick_at"], Value::Null);
+        assert_eq!(missing_all["recent_ticks"], json!([]));
+        assert_eq!(missing_all["running_leftover_count"], 0);
+        assert_eq!(missing_all["running_in_progress_count"], 0);
+        assert_eq!(missing_all["unnotified_tasks"], 0);
+        assert_eq!(missing_all["last_completed_wake_failed"], Value::Null);
+        assert_eq!(missing_all["checks_deferred_24h"], json!({"total": 0, "ticks": 0}));
+        assert_eq!(missing_all["events_deferred_24h"], 0);
+        assert_eq!(missing_all["max_overdue_sec"], 0.0);
+        assert_eq!(missing_all["max_overdue_check"], Value::Null);
+
+        // Omitting any of the four snapshot keys is rejected fail-closed (`invalid_request`).
+        for omitted in ["check_ticks", "unnotified_tasks", "check_runs", "checks"] {
+            let mut req = json!({
+                "op": "check_status_data",
+                "now_ts": 1700000500.0,
+                "limit": 20,
+                "check_ticks": null,
+                "unnotified_tasks": null,
+                "check_runs": null,
+                "checks": null
+            });
+            req.as_object_mut().unwrap().remove(omitted);
+            assert_eq!(
+                run_str(&req.to_string()).unwrap_err().code,
+                "invalid_request",
+                "omitting {omitted} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_snapshot_ops_stdin_limit_round_trip_and_caps() {
+        // 1. Realistic 30-day check_ticks snapshot (43,200 rows, > 8 MiB) succeeds through execute_reader
+        //    both when `"op"` appears first and when `"op"` appears after `"check_ticks"`.
+        let tick_count = 43_200_usize;
+        let mut ticks_json = String::with_capacity(tick_count * 220);
+        ticks_json.push('[');
+        for i in 1..=tick_count {
+            if i > 1 {
+                ticks_json.push(',');
+            }
+            let day = 1 + ((i - 1) / 1440);
+            let min_of_day = (i - 1) % 1440;
+            let hour = min_of_day / 60;
+            let minute = min_of_day % 60;
+            use std::fmt::Write as _;
+            write!(
+                &mut ticks_json,
+                r#"{{"id":{i},"started_at":"2026-10-{day:02}T{hour:02}:{minute:02}:00.000000+00:00","finished_at":"2026-10-{day:02}T{hour:02}:{minute:02}:05.000000+00:00","status":"ok","wake_failed":0,"unnotified_tasks":0,"checks_deferred":0,"wake_disabled":0}}"#,
+            )
+            .unwrap();
+        }
+        ticks_json.push(']');
+        assert!(
+            ticks_json.len() > MAX_PLAN_MIRROR_SYNC_STDIN_BYTES,
+            "43,200 ticks ({}) should exceed 8 MiB",
+            ticks_json.len()
+        );
+
+        let now_ts = 1_793_404_800.0; // 2026-10-31T00:00:00Z
+        let op_first = format!(
+            r#"{{"op":"check_status_data","now_ts":{now_ts},"limit":20,"check_ticks":{ticks_json},"unnotified_tasks":null,"check_runs":[],"checks":[]}}"#
+        );
+        let resp_first = match execute_reader(op_first.as_bytes()) {
+            CliOutcome::Ok(resp) => resp,
+            other => panic!("expected Ok for 43,200-row check_status_data, got {other:?}"),
+        };
+        assert_eq!(resp_first["ok"], true);
+        assert_eq!(resp_first["recent_ticks"].as_array().unwrap().len(), 20);
+        assert_eq!(resp_first["recent_ticks"][19]["id"], 43_200);
+        assert_eq!(resp_first["unnotified_tasks"], 0);
+
+        let op_last = format!(
+            r#"{{"check_runs":[],"check_ticks":{ticks_json},"checks":[],"limit":5,"now_ts":{now_ts},"unnotified_tasks":3,"op":"check_status_data"}}"#
+        );
+        let resp_last = match execute_reader(op_last.as_bytes()) {
+            CliOutcome::Ok(resp) => resp,
+            other => panic!("expected Ok for op-last 43,200-row check_status_data, got {other:?}"),
+        };
+        assert_eq!(resp_last["recent_ticks"].as_array().unwrap().len(), 5);
+        assert_eq!(resp_last["unnotified_tasks"], 3);
+
+        // 2. All snapshot ops accept payloads above 8 MiB (`MAX_PLAN_MIRROR_SYNC_STDIN_BYTES + 1`),
+        //    and the exact 64 MiB boundary is accepted while 64 MiB + 1 is rejected as StdinErr.
+        let snapshot_bases = [
+            (
+                "check_status_data",
+                r#"{"op":"check_status_data","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#,
+            ),
+            (
+                "select_prune_targets",
+                r#"{"op":"select_prune_targets","cutoff_at":"2023-11-14T22:13:20.000000+00:00","current_tick_id":10,"batch_size":200,"runs":[],"ticks":[]}"#,
+            ),
+            (
+                "check_list_data",
+                r#"{"op":"check_list_data","include_diagnostics":false,"checks":null,"check_runs":null}"#,
+            ),
+            (
+                "check_event_keys",
+                r#"{"op":"check_event_keys","check_name":"c1","keys":[],"check_tasks":null}"#,
+            ),
+            (
+                "wake_prepare",
+                r#"{"op":"wake_prepare","rows":[],"skip_task_ids":[],"delivery_enabled":true}"#,
+            ),
+            (
+                "wake_evaluate_pass",
+                r#"{"op":"wake_evaluate_pass","candidates":[],"outcomes":[],"item_timeout_sec":5.0,"cb_limit":2}"#,
+            ),
+            (
+                "detect_stagnation",
+                r#"{"op":"detect_stagnation","config":{"enabled":false,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            ),
+        ];
+        for (op_name, base) in snapshot_bases {
+            assert_eq!(max_stdin_bytes_for_op(Some(op_name)), MAX_SNAPSHOT_STDIN_BYTES);
+            let mut above_8mib = base.as_bytes().to_vec();
+            above_8mib.resize(MAX_PLAN_MIRROR_SYNC_STDIN_BYTES + 1, b' ');
+            match execute_reader(above_8mib.as_slice()) {
+                CliOutcome::Ok(resp) => assert_eq!(resp["ok"], true),
+                other => panic!("expected Ok above 8 MiB for {op_name}, got {other:?}"),
+            }
+        }
+
+        let mut exact_64mib = snapshot_bases[0].1.as_bytes().to_vec();
+        exact_64mib.resize(MAX_SNAPSHOT_STDIN_BYTES, b' ');
+        match execute_reader(exact_64mib.as_slice()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["ok"], true),
+            other => panic!("expected Ok at exact 64 MiB boundary, got {other:?}"),
+        }
+
+        exact_64mib.push(b' ');
+        assert_eq!(exact_64mib.len(), MAX_SNAPSHOT_STDIN_BYTES + 1);
+        match execute_reader(exact_64mib.as_slice()) {
+            CliOutcome::StdinErr(msg) => assert!(msg.contains("exceeds"), "got {msg}"),
+            other => panic!("expected StdinErr above 64 MiB, got {other:?}"),
+        }
+
+        // 3. Non-snapshot ops and difftest run cases stay capped at 1 MiB.
+        for base in [
+            r#"{"op":"parse_events","stdout_b64":""}"#,
+            r#"{"op":"select_due","tick_started_ts":1000.0,"checks":[]}"#,
+            r#"{"op":"wake_plan_delivery","candidate":{"task_id":"t1","check_name":"c1","kind":"event","skill":"s1"},"issue_result":null}"#,
+            r#"{"op":"wake_format_reasons","reasons":[],"limit":200}"#,
+            r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":0,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":0,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#,
+            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{"op":"check_status_data","op":"due_info","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#,
+        ] {
+            let mut over_1mib = base.as_bytes().to_vec();
+            over_1mib.resize(MAX_STDIN_BYTES + 1, b' ');
+            match execute_reader(over_1mib.as_slice()) {
+                CliOutcome::StdinErr(msg) => assert!(
+                    msg.contains(&MAX_STDIN_BYTES.to_string()),
+                    "expected 1 MiB limit error for {base}, got {msg}"
+                ),
+                other => panic!("expected StdinErr >1 MiB for {base}, got {other:?}"),
+            }
+        }
     }
 }
