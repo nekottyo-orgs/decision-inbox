@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
 import sqlite3
 import stat
@@ -1253,31 +1254,27 @@ class OTelMetricsTests(unittest.TestCase):
 
         old_started = threading.Event()
         old_release = threading.Event()
-        old_finished = threading.Event()
         new_started = threading.Event()
         new_release = threading.Event()
-        new_finished = threading.Event()
         self.addCleanup(old_release.set)
         self.addCleanup(new_release.set)
 
         call_num = 0
+        old_thread = None
+        new_thread = None
 
         def staged_post(url, body, *, timeout):
-            nonlocal call_num
+            nonlocal call_num, old_thread, new_thread
             call_num += 1
             idx = call_num
             if idx == 1:
+                old_thread = threading.current_thread()
                 old_started.set()
-                try:
-                    old_release.wait(timeout=10.0)
-                finally:
-                    old_finished.set()
+                old_release.wait(timeout=10.0)
             elif idx == 2:
+                new_thread = threading.current_thread()
                 new_started.set()
-                try:
-                    new_release.wait(timeout=10.0)
-                finally:
-                    new_finished.set()
+                new_release.wait(timeout=10.0)
             return None
 
         url = 'http://127.0.0.1:4318/v1/metrics'
@@ -1288,7 +1285,8 @@ class OTelMetricsTests(unittest.TestCase):
             # 1 回目: 旧スレッドが戻りきらないまま deadline 超過
             with self.assertRaises(TimeoutError):
                 app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
-            self.assertTrue(old_started.is_set())
+            self.assertTrue(old_started.wait(timeout=2.0))
+            self.assertIsNotNone(old_thread)
             self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
 
             # stale 到達前は通常どおり skip される
@@ -1304,30 +1302,32 @@ class OTelMetricsTests(unittest.TestCase):
             with _capture_stderr(err_stale):
                 with self.assertRaises(TimeoutError):
                     app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
-            self.assertTrue(new_started.is_set())
+            self.assertTrue(new_started.wait(timeout=2.0))
+            self.assertIsNotNone(new_thread)
             self.assertEqual(post_mock.call_count, 2)
             self.assertIn('stale', err_stale.getvalue())
             self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
 
-            # 旧スレッドが遅れて終了しても、世代番号ガードにより新 export の in-flight フラグは消えない
+            # 旧ワーカーを join して世代チェック通過済みを確認してから、置換側がブロック中のままフラグ・skip を検証する
             old_release.set()
-            self.assertTrue(old_finished.wait(timeout=2.0))
-            time.sleep(0.05)
+            old_thread.join(timeout=2.0)
+            self.assertFalse(old_thread.is_alive())
             self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 1)
 
             # 新 export が依然 in-flight なので、次の呼び出しは skip される
             err_after_old = io.StringIO()
             with _capture_stderr(err_after_old):
                 self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline))
             self.assertEqual(post_mock.call_count, 2)
+            self.assertIn('OTel export skipped', err_after_old.getvalue())
 
             # 新 export が終了すれば通常状態へ戻る
             new_release.set()
-            self.assertTrue(new_finished.wait(timeout=2.0))
-            wait_until = time.monotonic() + 5.0
-            while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
-                time.sleep(0.01)
+            new_thread.join(timeout=2.0)
+            self.assertFalse(new_thread.is_alive())
             self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
             self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline))
             self.assertEqual(post_mock.call_count, 3)
 
@@ -1389,7 +1389,6 @@ class OTelMetricsTests(unittest.TestCase):
         partial_srv = _RecordingOTLPServer(status=200, response_body=b'{}')
         self.addCleanup(partial_srv.close)
         partial_metrics_url = f'{partial_srv.endpoint}{token_path}/v1/metrics'
-        upper_srv_url = partial_metrics_url.replace('http://', 'HTTP://', 1)
         partial_srv.response_body = json.dumps({
             'partialSuccess': {
                 'rejectedDataPoints': 2,
@@ -1406,19 +1405,22 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertIn('<endpoint>', partial_warn)
         self.assertNotIn(token, partial_warn)
         self.assertNotIn(token_path, partial_warn)
+        self.assertNotIn(partial_metrics_url, partial_warn)
         # 大文字ホスト/スキーム差や repr エスケープを含む errorMessage も直接呼び出し経路で伏字化される
         from app import _parse_otlp_partial_success_warning
         special_partial_body = json.dumps({
             'partialSuccess': {
                 'rejectedDataPoints': 1,
-                'errorMessage': f'bad "q" at http://collector.example.com:4318/ingest/{special_token}/v1/metrics',
+                'errorMessage': f'bad "q" at {lower_url}',
             },
         }).encode('utf-8')
         scrubbed_partial = _parse_otlp_partial_success_warning(special_partial_body, endpoint=upper_endpoint)
         self.assertIn('<endpoint>', scrubbed_partial)
+        self.assertNotIn(special_token, scrubbed_partial)
         self.assertNotIn("tok'quote", scrubbed_partial)
         self.assertNotIn("tok\\'quote", scrubbed_partial)
-        self.assertNotIn(upper_srv_url, scrubbed_partial)
+        self.assertNotIn(lower_url, scrubbed_partial)
+        self.assertNotIn('collector.example.com', scrubbed_partial.lower())
 
     def test_otel_endpoint_validation_accepts_and_rejects_expected_forms(self):
         accepted = (
@@ -1553,13 +1555,31 @@ class OTelMetricsTests(unittest.TestCase):
                 os.close(w_fd)
             os.close(r_fd)
 
+        def _read_fd_until(fd, *, stop_on_newline=False, timeout=10.0, chunk_size=65536, label='pipe'):
+            os.set_blocking(fd, False)
+            buf = bytearray()
+            deadline = time.monotonic() + timeout
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                while not (stop_on_newline and b'\n' in buf):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not sel.select(timeout=remaining):
+                        self.fail(f'timed out reading {label}')
+                    try:
+                        chunk = os.read(fd, chunk_size)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            return bytes(buf)
+
         # (b) 途中でパイプを読み出して backpressure を解消しても rc=0 のままで警告が届くこと
         r_fd, w_fd, filled = _fill_blocking_pipe()
-        drained = bytearray()
         proc = None
         try:
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'task', 'add',
+                [sys.executable, '-u', str(ROOT / 'app.py'), '--db', str(self.db), 'task', 'add',
                  '--id', 't-pipe-drain', '--title', 'Pipe Drain', '--kind', 'research', '--done-when', 'done'],
                 stdout=subprocess.PIPE,
                 stderr=w_fd,
@@ -1567,19 +1587,24 @@ class OTelMetricsTests(unittest.TestCase):
             )
             os.close(w_fd)
             w_fd = -1
-            # worker が満杯の pipe へ write で詰まる時間を少し置いてから読み出す
-            time.sleep(0.15)
-            while True:
-                chunk = os.read(r_fd, 65536)
-                if not chunk:
-                    break
-                drained.extend(chunk)
-            out, _ = proc.communicate(timeout=10)
+            # 警告キュー投入後に子が出す stdout JSON 1 行を読んでからパイプを抜く (詰まり→解消を決定論的に踏む)
+            out_bytes = _read_fd_until(
+                proc.stdout.fileno(),
+                stop_on_newline=True,
+                chunk_size=4096,
+                label='child stdout checkpoint',
+            )
+            self.assertIn(b'\n', out_bytes)
+            drained = _read_fd_until(r_fd, label='stderr pipe')
+            proc.wait(timeout=10)
             self.assertEqual(proc.returncode, 0)
-            self.assertEqual(json.loads(out.decode('utf-8'))['id'], 't-pipe-drain')
-            tail = bytes(drained[filled:])
+            out_line = out_bytes.splitlines()[0]
+            self.assertEqual(json.loads(out_line.decode('utf-8'))['id'], 't-pipe-drain')
+            tail = drained[filled:]
             self.assertIn(b'warning: invalid OTEL_EXPORTER_OTLP_ENDPOINT; disabling OTel', tail)
         finally:
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
             if proc is not None and proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
@@ -1800,6 +1825,63 @@ class OTelMetricsTests(unittest.TestCase):
                 wait_until = time.monotonic() + 5.0
                 while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
                     time.sleep(0.01)
+
+    def test_export_stale_release_warn_base_exception_rolls_back_state(self):
+        import app as app_module
+
+        wait_until = time.monotonic() + 5.0
+        while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
+
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        first_thread = None
+
+        def blocking_post(url, body, *, timeout):
+            nonlocal first_thread
+            first_thread = threading.current_thread()
+            started.set()
+            release.wait(timeout=10.0)
+            return None
+
+        class _AbortWarn(BaseException):
+            pass
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        short_deadline = 0.03
+        stale_wait = short_deadline * app_module.OTEL_EXPORT_STALE_DEADLINE_FACTOR + 0.05
+
+        with mock.patch.object(app_module, '_post_otlp_json', side_effect=blocking_post) as post_mock:
+            with self.assertRaises(TimeoutError):
+                app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertIsNotNone(first_thread)
+            self.assertTrue(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 1)
+
+            time.sleep(stale_wait)
+            with mock.patch.object(app_module, '_otel_warn', side_effect=_AbortWarn('abort warn')) as warn_mock:
+                with self.assertRaises(_AbortWarn):
+                    app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
+            warn_mock.assert_called_once()
+            self.assertIn('stale', warn_mock.call_args.args[0])
+            self.assertEqual(post_mock.call_count, 1)
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 1)
+
+            release.set()
+            first_thread.join(timeout=2.0)
+            self.assertFalse(first_thread.is_alive())
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
+
+            self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline))
+            self.assertEqual(post_mock.call_count, 2)
+            self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
 
 
 if __name__ == '__main__':

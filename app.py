@@ -2387,8 +2387,6 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
             _OTEL_EXPORT_STARTED_AT = time.monotonic()
             _OTEL_EXPORT_DEADLINE = deadline
             _OTEL_EXPORT_LIVE_THREADS += 1
-    if stale_released:
-        _otel_warn('OTel export in-flight flag was stale; releasing it and starting a new export')
     if skipped:
         # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す
         if skipped == 1 or skipped % 100 == 0:
@@ -2412,6 +2410,8 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
                     _OTEL_EXPORT_IN_FLIGHT = False
 
     try:
+        if stale_released:
+            _otel_warn('OTel export in-flight flag was stale; releasing it and starting a new export')
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
     except BaseException:
