@@ -567,26 +567,22 @@ class CoreDifftestUnitTests(unittest.TestCase):
                     raise ValueError(f'Invalid isoformat string: {date_string!r}')
                 return real_datetime.fromisoformat(date_string)
 
-        with mock.patch.object(core_difftest, 'datetime', _AcceptingDatetime), \
-                mock.patch.object(core_difftest.app, 'datetime', _AcceptingDatetime):
+        with mock.patch.object(core_difftest.app, 'datetime', _AcceptingDatetime):
             self.assertTrue(core_difftest._supports_iso_timestamp(quirk_ts))
-            accepted = core_difftest.generate_cases(seed=848)
+            accepted = core_difftest.generate_cases(seed=848, ops=('due_info',))
 
         self.assertEqual(sum(1 for rec in accepted if _is_quirk_case(rec)), 1)
 
-        with mock.patch.object(core_difftest, 'datetime', _RejectingDatetime), \
-                mock.patch.object(core_difftest.app, 'datetime', _RejectingDatetime):
+        with mock.patch.object(core_difftest.app, 'datetime', _RejectingDatetime):
             self.assertFalse(core_difftest._supports_iso_timestamp(quirk_ts))
-            rejected = core_difftest.generate_cases(seed=848)
             with tempfile.TemporaryDirectory() as tmp:
                 out_path = Path(tmp) / 'rejected.jsonl'
                 rc = core_difftest.main([
-                    'generate', '--seed', '848', '--out', str(out_path),
+                    'generate', '--seed', '848', '--ops', 'due_info', '--out', str(out_path),
                 ])
                 self.assertEqual(rc, 0)
-                cli_cases = core_difftest._read_jsonl(out_path)
+                rejected = core_difftest._read_jsonl(out_path)
 
-        self.assertEqual(cli_cases, rejected)
         self.assertEqual(len(rejected), len(accepted) - 1)
         self.assertFalse(any(_is_quirk_case(rec) for rec in rejected))
         self.assertEqual(rejected, [rec for rec in accepted if not _is_quirk_case(rec)])

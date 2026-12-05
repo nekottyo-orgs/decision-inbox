@@ -14,7 +14,6 @@ import argparse
 import base64
 import contextlib
 import copy
-from datetime import datetime
 import errno
 import io
 import json
@@ -243,13 +242,17 @@ def _iso_utc(ts):
     return app._iso_utc(ts)
 
 
+# 2 つの CPython fromisoformat の癖が複合した文字列:
+# (a) 秒を省略したオフセット小数 (+HH:MM.fff) の受理 (gh-115225 系)
+# (b) ゼロオフセット時の小数部無視 (gh-152079)
+# 将来 +00:00:00.500 ((b) のみ) を追加する際も、本定数のゲートとは別個に扱うこと。
 _ISO_QUIRK_ZERO_OFFSET_FRACTIONAL = '2023-11-14T22:13:20+00:00.500'
 
 
 def _supports_iso_timestamp(value):
-    """現在の Python の datetime.fromisoformat が指定文字列を受理できるか判定する。"""
+    """評価器 (app._parse_iso_ts) が指定文字列を受理できるか判定する。"""
     try:
-        datetime.fromisoformat(value)
+        app._parse_iso_ts(value)
     except ValueError:
         return False
     return True
@@ -1699,7 +1702,7 @@ def _gen_due_info(rng, rand_count):
     add(base + 290.0, 300.0, iso, _iso_utc(base + 20.0), 'failed_output')
     add(base + 290.0, 300.0, iso, _iso_utc(base + 20.0), 'custom_unknown')
 
-    # ISO format variations (Z, offset, gh-152079 zero offset fractional)
+    # ISO format variations (Z, offset, gh-115225 + gh-152079 zero offset fractional)
     add(base + 270.0, 300.0, '2023-11-14T22:13:20Z', '2023-11-14T22:13:20Z', 'ok_silent')
     add(base + 270.0, 300.0, '2023-11-15T07:13:20+09:00', '2023-11-15T07:13:20+09:00', 'ok_silent')
     if _supports_iso_timestamp(_ISO_QUIRK_ZERO_OFFSET_FRACTIONAL):
