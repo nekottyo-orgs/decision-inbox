@@ -13,7 +13,7 @@ use cue_core::{
     commit_check_run, detect_task_stagnation, evaluate_wake_pass, format_wake_failure_reasons,
     parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick, plan_wake_delivery,
     prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks, select_prune_targets,
-    validate_checks_config, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
+    validate_checks_config, CheckEvent, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
     CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
     DueCheck, DueError, EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput,
     FinalizeTickStatus, MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow,
@@ -586,6 +586,7 @@ struct DifftestRunCaseRequest {
     run: DifftestRunInput,
     checks: Vec<DifftestCheckInput>,
     open_tasks: Vec<DifftestOpenTaskInput>,
+    parsed_events: Option<Vec<DifftestParsedEventInput>>,
 }
 
 impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
@@ -594,6 +595,20 @@ impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
     run: DifftestRunInput = required,
     checks: Vec<DifftestCheckInput> = required,
     open_tasks: Vec<DifftestOpenTaskInput> = required,
+    parsed_events: Option<Vec<DifftestParsedEventInput>> = optional,
+});
+
+#[derive(Debug)]
+struct DifftestParsedEventInput {
+    dedup_key: String,
+    title: String,
+    body: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields DifftestParsedEventInput, "a parsed event object" {
+    dedup_key: String = required,
+    title: String = required,
+    body: String = required,
 });
 
 #[derive(Debug, Default)]
@@ -2456,6 +2471,17 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         .and_then(|tick| tick.started_at.as_deref())
         .unwrap_or(actual_started);
 
+    let parsed_events: Option<Vec<CheckEvent>> = request.parsed_events.map(|items| {
+        items
+            .into_iter()
+            .map(|ev| CheckEvent {
+                dedup_key: ev.dedup_key,
+                title: ev.title,
+                body: ev.body,
+            })
+            .collect()
+    });
+
     let decision = commit_check_run(&CommitCheckRunInput {
         check_name: &request.run.check_name,
         skill: &check.skill,
@@ -2471,6 +2497,7 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         timed_out: request.run.fidelity.timed_out,
         aborted: request.run.aborted,
         open_tasks: &open_tasks,
+        parsed_events: parsed_events.as_deref(),
     })
     .map_err(map_commit_error)?;
 
@@ -2959,6 +2986,32 @@ mod tests {
             "lane": "todo",
         }]);
         assert_eq!(run_str(&empty_strings.to_string()).unwrap()["outcome"], "ok_silent");
+
+        // Pre-parsed events from C3 bypass JSON re-parse (e.g. 150-level nested ignored arrays)
+        // and reject contradictory or malformed parsed_events fail-closed.
+        let mut pre_parsed_case = base.clone();
+        pre_parsed_case["run"]["stdout_excerpt"] = json!(format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}{}}}",
+            "[".repeat(150),
+            "]".repeat(150)
+        ));
+        pre_parsed_case["parsed_events"] = json!([
+            {"dedup_key": "k-deep", "title": "t", "body": "b"}
+        ]);
+        let pre_resp = run_str(&pre_parsed_case.to_string()).unwrap();
+        assert_eq!(pre_resp["outcome"], "fired");
+        assert_eq!(pre_resp["tasks_created"][0]["dedup_key"], "k-deep");
+
+        let mut bad_pre_dup = pre_parsed_case.clone();
+        bad_pre_dup["parsed_events"] = json!([
+            {"dedup_key": "k1", "title": "t1", "body": "b1"},
+            {"dedup_key": "k1", "title": "t2", "body": "b2"}
+        ]);
+        assert_eq!(run_str(&bad_pre_dup.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut bad_pre_exit = pre_parsed_case.clone();
+        bad_pre_exit["run"]["exit_code"] = json!(1);
+        assert_eq!(run_str(&bad_pre_exit.to_string()).unwrap_err().code, "invalid_request");
 
         // M2: positional arrays (struct-from-sequence) must be rejected at every level.
         let mut checks_array_item = base.clone();

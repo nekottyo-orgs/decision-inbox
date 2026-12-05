@@ -835,7 +835,7 @@ fn is_unicode_space_separator(ch: char) -> bool {
     )
 }
 
-fn is_wake_body_char(ch: char) -> bool {
+pub(crate) fn is_wake_body_char(ch: char) -> bool {
     is_python_printable(ch) || is_unicode_space_separator(ch)
 }
 

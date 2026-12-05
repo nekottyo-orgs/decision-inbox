@@ -180,7 +180,7 @@ pub(crate) fn is_python_whitespace(c: char) -> bool {
 /// Python's `len()` counts code points, which matches `chars().count()`.
 /// Surrogates cannot appear in a Rust `String`; a lone surrogate in JSON
 /// input is rejected by the JSON parser before it reaches this function.
-fn valid_title(title: &str) -> bool {
+pub(crate) fn valid_title(title: &str) -> bool {
     let count = title.chars().count();
     (1..=CHECK_TITLE_MAX_CHARS).contains(&count) && !title.contains('\0')
 }
@@ -191,7 +191,7 @@ fn valid_body(_body: &str) -> bool {
 }
 
 /// Key: `^[A-Za-z0-9._/-]{1,200}$`.
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_key(key: &str) -> bool {
     let count = key.chars().count();
     (1..=CHECK_KEY_MAX_CHARS).contains(&count)
         && key.chars().all(|c| {

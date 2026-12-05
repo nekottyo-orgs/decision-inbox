@@ -1867,6 +1867,8 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk()], 'core_engine': {}})
     add({'checks': [base_chk()], 'core_engine': {'c1': 'rust', 'c4_c8': 'rust', 'c12': 'python'}})
     add({'checks': [base_chk()], 'core_engine': {k: 'rust' for k in ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')}})
+    add({'checks': [base_chk(name='daily\u00a0probe')]})
+    add({'checks': [base_chk(name='監視\u3000チェック')]})
 
     # Policy rejections matching test_checks.py & test_stagnation.py
     add(None)
@@ -1878,6 +1880,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(name='')]})
     add({'checks': [base_chk(name='   ')]})
     add({'checks': [base_chk(name='a\x00b')]})
+    add({'checks': [base_chk(name='a\nb')]})
+    add({'checks': [base_chk(name='a\rb')]})
+    add({'checks': [base_chk(name='a\tb')]})
+    add({'checks': [base_chk(name='a\x1bb')]})
+    add({'checks': [base_chk(name='a\u202eb')]})
     add({'checks': [base_chk(name='dup'), base_chk(name='dup')]})
     add({'checks': [base_chk(timeout=0)]})
     add({'checks': [base_chk(timeout=181)]})

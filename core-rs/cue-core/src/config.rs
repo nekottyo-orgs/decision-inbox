@@ -311,7 +311,10 @@ impl fmt::Display for ConfigError {
                 write!(f, "checks[{index}] has unknown keys: {}", keys.join(", "))
             }
             ConfigError::InvalidCheckName { index } => {
-                write!(f, "checks[{index}].name must be a non-empty string without NUL")
+                write!(
+                    f,
+                    "checks[{index}].name must be a non-empty printable/Zs string without NUL or control characters"
+                )
             }
             ConfigError::DuplicateCheckName { index, name } => {
                 write!(f, "checks[{index}] duplicates check name {name:?}")
@@ -490,7 +493,7 @@ pub fn validate_checks_config(
         let name = entry
             .get("name")
             .and_then(ConfigValue::as_str)
-            .filter(|s| is_non_blank_no_nul(s))
+            .filter(|s| is_valid_check_name(s))
             .ok_or(ConfigError::InvalidCheckName { index })?;
         if !seen_names.insert(name) {
             return Err(ConfigError::DuplicateCheckName {
@@ -688,6 +691,10 @@ fn validate_env_table(
 
 pub(crate) fn is_non_blank_no_nul(s: &str) -> bool {
     !s.contains('\0') && !s.chars().all(is_python_whitespace)
+}
+
+pub(crate) fn is_valid_check_name(s: &str) -> bool {
+    is_non_blank_no_nul(s) && s.chars().all(crate::wake::is_wake_body_char)
 }
 
 pub(crate) fn is_valid_env_key(k: &str) -> bool {
@@ -1577,6 +1584,53 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 "invalid_core_engine_value"
+            );
+        }
+    }
+
+    #[test]
+    fn c1_check_name_rejects_control_chars_and_accepts_printable_and_zs() {
+        let mut resolved = BTreeMap::new();
+        resolved.insert(
+            "scripts/ok.sh".into(),
+            ResolvedCommandTarget {
+                real_path: "/repo/scripts/ok.sh".into(),
+                is_file: true,
+            },
+        );
+        let ctx = CommandResolutionContext {
+            checkout_root: "/repo".into(),
+            resolved_commands: resolved,
+        };
+
+        for good_name in ["c1", "daily probe", "daily\u{00a0}probe", "監視\u{3000}チェック"] {
+            let mut chk = BTreeMap::new();
+            chk.insert("name".into(), ConfigValue::String(good_name.into()));
+            chk.insert("interval".into(), ConfigValue::Int(60));
+            chk.insert("command".into(), ConfigValue::String("scripts/ok.sh".into()));
+            chk.insert("timeout".into(), ConfigValue::Int(10));
+            chk.insert("skill".into(), ConfigValue::String("s1".into()));
+            let mut root = BTreeMap::new();
+            root.insert("checks".into(), ConfigValue::Array(vec![ConfigValue::Table(chk)]));
+            let res = validate_checks_config(&ConfigValue::Table(root), &ctx).unwrap();
+            assert_eq!(res.checks[0].name, good_name);
+        }
+
+        for bad_name in ["a\nb", "a\rb", "a\tb", "a\x1bb", "a\u{202e}b", "a\u{2028}b"] {
+            let mut chk = BTreeMap::new();
+            chk.insert("name".into(), ConfigValue::String(bad_name.into()));
+            chk.insert("interval".into(), ConfigValue::Int(60));
+            chk.insert("command".into(), ConfigValue::String("scripts/ok.sh".into()));
+            chk.insert("timeout".into(), ConfigValue::Int(10));
+            chk.insert("skill".into(), ConfigValue::String("s1".into()));
+            let mut root = BTreeMap::new();
+            root.insert("checks".into(), ConfigValue::Array(vec![ConfigValue::Table(chk)]));
+            assert_eq!(
+                validate_checks_config(&ConfigValue::Table(root), &ctx)
+                    .unwrap_err()
+                    .code(),
+                "invalid_check_name",
+                "expected control char name {bad_name:?} to be rejected"
             );
         }
     }
