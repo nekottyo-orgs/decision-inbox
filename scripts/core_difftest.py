@@ -94,6 +94,7 @@ VALIDATE_CONFIG_ERROR_CODES = frozenset({
 
 DEFAULT_SEED = 848
 DEFAULT_ADAPTER_TIMEOUT = 30.0
+MAX_ADAPTER_TIMEOUT = 86400.0
 
 DEFAULT_RANDOM_COUNTS = {
     'parse_events': 95,
@@ -200,6 +201,13 @@ def _reject_json_constant(token):
     raise ValueError(f'RFC 8259 で禁止された JSON 定数です: {token}')
 
 
+def _parse_finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f'非有限の JSON 浮動小数点数です: {token}')
+    return value
+
+
 def _write_jsonl(path, records, *, overwrite=False):
     def _write(handle):
         for record in records:
@@ -217,7 +225,11 @@ def _read_jsonl(path):
             if not stripped:
                 continue
             try:
-                obj = json.loads(stripped, parse_constant=_reject_json_constant)
+                obj = json.loads(
+                    stripped,
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_finite_float,
+                )
             except (json.JSONDecodeError, ValueError) as error:
                 raise ValueError(f'ケース JSONL の {line_no} 行目が不正な JSON です: {error}') from error
             if not isinstance(obj, dict):
@@ -2913,17 +2925,25 @@ GENERATORS = {
 }
 
 
+def _normalize_ops(ops):
+    if ops is None:
+        return None
+    normalized = []
+    seen = set()
+    for op in ops:
+        if not isinstance(op, str) or op not in SUPPORTED_OPS:
+            raise ValueError(f'未対応の op です: {op!r}')
+        if op not in seen:
+            seen.add(op)
+            normalized.append(op)
+    if not normalized:
+        raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
+    return tuple(normalized)
+
+
 def generate_cases(*, seed=DEFAULT_SEED, ops=None, random_per_op=None):
     """op ごとに決定的ケースを生成し、app.py の実関数で expected を付与して返す。"""
-    if ops is not None:
-        selected_ops = tuple(ops)
-        if not selected_ops:
-            raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
-    else:
-        selected_ops = SUPPORTED_OPS
-    for op in selected_ops:
-        if op not in SUPPORTED_OPS:
-            raise ValueError(f'未対応の op です: {op!r}')
+    selected_ops = _normalize_ops(ops) if ops is not None else SUPPORTED_OPS
 
     master_rng = random.Random(seed)
     env = _ScratchEnv()
@@ -2998,7 +3018,11 @@ def _invoke_adapter(adapter_cmd, payload, *, timeout):
             f'adapter exited with code {process.returncode}: {stderr.strip()}'
         )
     try:
-        parsed = json.loads(stdout, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            stdout,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
     except (json.JSONDecodeError, ValueError) as error:
         raise RuntimeError(f'adapter returned invalid JSON: {error}') from error
     if not isinstance(parsed, dict):
@@ -3088,27 +3112,27 @@ def _compare_case_response(op, expected, actual):
 
 
 def _validate_timeout(timeout):
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(float(timeout))
-        or float(timeout) <= 0
-    ):
-        raise ValueError(f'--timeout は有限の正数である必要があります: {timeout!r}')
-    return float(timeout)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(
+            f'--timeout は 0 より大きく {MAX_ADAPTER_TIMEOUT:g} 以下の有限数である必要があります: {timeout!r}'
+        )
+    try:
+        value = float(timeout)
+    except OverflowError as error:
+        raise ValueError(
+            f'--timeout は 0 より大きく {MAX_ADAPTER_TIMEOUT:g} 以下の有限数である必要があります: {timeout!r}'
+        ) from error
+    if not math.isfinite(value) or value <= 0 or value > MAX_ADAPTER_TIMEOUT:
+        raise ValueError(
+            f'--timeout は 0 より大きく {MAX_ADAPTER_TIMEOUT:g} 以下の有限数である必要があります: {timeout!r}'
+        )
+    return value
 
 
 def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
     timeout_val = _validate_timeout(timeout)
-    if ops is not None:
-        selected_ops = frozenset(ops)
-        if not selected_ops:
-            raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
-        for op in selected_ops:
-            if op not in SUPPORTED_OPS:
-                raise ValueError(f'未対応の op です: {op!r}')
-    else:
-        selected_ops = None
+    normalized_ops = _normalize_ops(ops)
+    selected_ops = frozenset(normalized_ops) if normalized_ops is not None else None
 
     by_op = {}
     mismatches = []
@@ -3266,21 +3290,21 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
 def _default_adapter_cmd():
     """既定の外部アダプタコマンドを返す。
 
+    `CARGO_TARGET_DIR` が設定されていればその配下のみ、未設定時は `core-rs/target` を探索対象とし、
     探索順は (1) ビルド済み release バイナリ → (2) ビルド済み debug バイナリ →
     (3) `cargo run --locked --offline` フォールバック。
     `cargo run` フォールバックはケースごとに `cargo run` プロセスを起動するため低速であり、
-    通常は事前に `cargo build --release -p cue-core-adapter --locked` しておくことを推奨する。
+    通常は事前に `cargo build --release --manifest-path core-rs/Cargo.toml -p cue-core-adapter --locked`
+    しておくことを推奨する。
     """
-    target_dirs = []
-    env_target = os.environ.get('CARGO_TARGET_DIR')
+    env_target = os.environ.get('CARGO_TARGET_DIR', '').strip()
     if env_target:
-        target_dirs.append(Path(env_target).expanduser())
-    default_target = ROOT / 'core-rs' / 'target'
-    if default_target not in target_dirs:
-        target_dirs.append(default_target)
+        target_dirs = [Path(env_target).expanduser()]
+    else:
+        target_dirs = [ROOT / 'core-rs' / 'target']
 
-    for profile in ('release', 'debug'):
-        for tdir in target_dirs:
+    for tdir in target_dirs:
+        for profile in ('release', 'debug'):
             candidate = tdir / profile / 'cue-core-adapter'
             if candidate.is_file():
                 return [os.fspath(candidate)]
@@ -3299,12 +3323,7 @@ def _parse_ops_arg(raw_ops):
     if raw_ops is None:
         return None
     ops = [item.strip() for item in raw_ops.split(',') if item.strip()]
-    if not ops:
-        raise ValueError('--ops には 1 件以上の有効な op 名を指定してください')
-    for op in ops:
-        if op not in SUPPORTED_OPS:
-            raise ValueError(f'未対応の op です: {op!r}')
-    return ops
+    return list(_normalize_ops(ops))
 
 
 def _cmd_generate(args):

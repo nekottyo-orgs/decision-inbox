@@ -142,14 +142,38 @@ class CoreDifftestUnitTests(unittest.TestCase):
         self.assertEqual(rep_extra_nan['summary']['error_cases'], 1)
         self.assertEqual(rep_extra_nan['mismatches'][0]['kind'], 'adapter_error')
 
-        # NaN in normal op response must fail closed as adapter_error
-        nan_resp_cmd = [
-            sys.executable, '-c',
-            'print(\'{"ok":true,"op":"wake_format_reasons","sanitized":["a"],"formatted":" reasons=[a]","default_limit_formatted":NaN}\')',
-        ]
-        rep_nan = core_difftest.run_cases([due_case], adapter_cmd=nan_resp_cmd)
-        self.assertEqual(rep_nan['summary']['error_cases'], 1)
-        self.assertEqual(rep_nan['mismatches'][0]['kind'], 'adapter_error')
+        # NaN / overflow float (1e400, -1e400) in normal op response must fail closed as adapter_error
+        # and still write a valid JSON report with exit code 1
+        with tempfile.TemporaryDirectory() as tmp:
+            cases_file = Path(tmp) / 'due.jsonl'
+            cases_file.write_text(
+                json.dumps(due_case, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            for idx, literal in enumerate(('NaN', '1e400', '-1e400')):
+                bad_resp_cmd = [
+                    sys.executable, '-c',
+                    'print(\'{"ok":true,"op":"wake_format_reasons","sanitized":["a"],"formatted":" reasons=[a]","default_limit_formatted":' + literal + '}\')',
+                ]
+                rep_bad = core_difftest.run_cases([due_case], adapter_cmd=bad_resp_cmd)
+                self.assertEqual(rep_bad['summary']['error_cases'], 1)
+                self.assertEqual(rep_bad['mismatches'][0]['kind'], 'adapter_error')
+
+                report_file = Path(tmp) / f'report_{idx}.json'
+                cli_rep = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT), 'run',
+                        '--cases', str(cases_file),
+                        '--adapter-cmd', shlex.join(bad_resp_cmd),
+                        '--out', str(report_file),
+                    ],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(cli_rep.returncode, 1, f'literal={literal}: stderr={cli_rep.stderr}')
+                self.assertTrue(report_file.is_file())
+                written = json.loads(report_file.read_text(encoding='utf-8'))
+                self.assertEqual(written['summary']['error_cases'], 1)
+                self.assertEqual(written['mismatches'][0]['kind'], 'adapter_error')
 
         # Non-string / unhashable error.code must mismatch without crashing
         diff = core_difftest._compare_case_response(
@@ -160,9 +184,9 @@ class CoreDifftestUnitTests(unittest.TestCase):
         self.assertIsNotNone(diff)
         self.assertEqual(diff[0], '$.error')
 
-        # Input JSONL containing NaN / Infinity / -Infinity is rejected by _read_jsonl and CLI
+        # Input JSONL containing NaN / Infinity / -Infinity / 1e400 / -1e400 is rejected by _read_jsonl and CLI
         with tempfile.TemporaryDirectory() as tmp:
-            for token in ('NaN', 'Infinity', '-Infinity'):
+            for token in ('NaN', 'Infinity', '-Infinity', '1e400', '-1e400'):
                 bad_jsonl = Path(tmp) / f'bad_{token}.jsonl'
                 bad_jsonl.write_text(
                     '{"op":"wake_format_reasons","input":{"op":"wake_format_reasons","reasons":[],"limit":1},"expected":{"x":' + token + '}}\n',
@@ -257,12 +281,38 @@ class CoreDifftestUnitTests(unittest.TestCase):
                 )
                 self.assertEqual(r_res.returncode, 2, f'--ops={bad_ops!r}: {r_res.stderr}')
 
-            for bad_timeout in ('inf', '-inf', 'nan', '0', '-1'):
+            for bad_timeout in ('inf', '-inf', 'nan', '0', '-1', '1e10', '86401'):
                 t_res = subprocess.run(
                     [sys.executable, str(SCRIPT), 'run', '--cases', str(cases_path), '--timeout', bad_timeout, '--adapter-cmd', 'true'],
                     capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(t_res.returncode, 2, f'--timeout={bad_timeout!r}: {t_res.stderr}')
+
+            self.assertEqual(core_difftest._validate_timeout(86400), 86400.0)
+            with self.assertRaises(ValueError):
+                core_difftest._validate_timeout(10 ** 400)
+
+            # Duplicate --ops entries are deduplicated preserving first-seen order
+            dedup_api = core_difftest.generate_cases(
+                seed=848, ops=['due_info', 'wake_format_reasons', 'due_info'], random_per_op=1,
+            )
+            single_api = core_difftest.generate_cases(
+                seed=848, ops=['due_info', 'wake_format_reasons'], random_per_op=1,
+            )
+            self.assertEqual(dedup_api, single_api)
+
+            dedup_out = tmp_dir / 'dedup.jsonl'
+            clean_out = tmp_dir / 'clean.jsonl'
+            for ops_str, target in (
+                ('due_info,wake_format_reasons,due_info', dedup_out),
+                ('due_info,wake_format_reasons', clean_out),
+            ):
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'generate', '--seed', '848', '--random-per-op', '1', '--ops', ops_str, '--out', str(target)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(dedup_out.read_text(encoding='utf-8'), clean_out.read_text(encoding='utf-8'))
 
     def test_finalize_tick_and_select_prune_targets_regressions(self):
         env = core_difftest._ScratchEnv()
@@ -338,20 +388,38 @@ class CoreDifftestUnitTests(unittest.TestCase):
 
     def test_default_adapter_cmd_respects_cargo_target_dir_and_locked_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tdir = Path(tmp) / 'custom-target'
-            (tdir / 'release').mkdir(parents=True)
-            fake_bin = tdir / 'release' / 'cue-core-adapter'
-            fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
-            old = os.environ.get('CARGO_TARGET_DIR')
-            try:
-                os.environ['CARGO_TARGET_DIR'] = str(tdir)
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / 'repo'
+            repo_release = fake_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
+            repo_release.parent.mkdir(parents=True)
+            repo_release.write_text('#!/bin/sh\n', encoding='utf-8')
+
+            tdir = tmp_path / 'custom-target'
+            (tdir / 'debug').mkdir(parents=True)
+            custom_debug = tdir / 'debug' / 'cue-core-adapter'
+            custom_debug.write_text('#!/bin/sh\n', encoding='utf-8')
+
+            with mock.patch.object(core_difftest, 'ROOT', fake_root), \
+                    mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(tdir)}):
+                # CARGO_TARGET_DIR debug binary takes precedence over repo release binary
+                self.assertEqual(core_difftest._default_adapter_cmd(), [str(custom_debug)])
+
+                # CARGO_TARGET_DIR release binary takes precedence over CARGO_TARGET_DIR debug binary
+                (tdir / 'release').mkdir(parents=True)
+                custom_release = tdir / 'release' / 'cue-core-adapter'
+                custom_release.write_text('#!/bin/sh\n', encoding='utf-8')
+                self.assertEqual(core_difftest._default_adapter_cmd(), [str(custom_release)])
+
+            # Empty CARGO_TARGET_DIR dir does not fall back to stale repo release binary
+            empty_tdir = tmp_path / 'empty-target'
+            empty_tdir.mkdir(parents=True)
+            with mock.patch.object(core_difftest, 'ROOT', fake_root), \
+                    mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(empty_tdir)}), \
+                    mock.patch('shutil.which', return_value='/usr/bin/cargo'):
                 cmd = core_difftest._default_adapter_cmd()
-                self.assertEqual(cmd, [str(fake_bin)])
-            finally:
-                if old is None:
-                    os.environ.pop('CARGO_TARGET_DIR', None)
-                else:
-                    os.environ['CARGO_TARGET_DIR'] = old
+                self.assertEqual(cmd[0], '/usr/bin/cargo')
+                self.assertIn('--locked', cmd)
+                self.assertIn('--offline', cmd)
 
         # When no prebuilt binaries exist, fallback uses cargo run --locked --offline
         with mock.patch.object(Path, 'is_file', return_value=False), \
