@@ -9,12 +9,19 @@ use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    check_due_info, commit_check_run, detect_task_stagnation, parse_check_jsonl,
-    plan_checks_mirror_sync, select_due_checks, validate_checks_config, CheckRow,
+    aggregate_check_list, aggregate_check_status, aggregate_event_keys, check_due_info,
+    commit_check_run, detect_task_stagnation, evaluate_wake_pass, format_wake_failure_reasons,
+    parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick, plan_wake_delivery,
+    prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks, select_prune_targets,
+    validate_checks_config, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
     CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
-    DueCheck, DueError, ExistingCheckRow, MirrorCheckValues, MirrorOp, OpenStagnationNotice,
-    OpenTask, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
-    TaskStagnationConfig, ValidatedCheck, CHECK_STAGNATION_KIND, CHECK_STDOUT_LIMIT,
+    DueCheck, DueError, EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput,
+    FinalizeTickStatus, MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow,
+    PruneTickRow, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
+    StatusCheckRow, StatusRunRow, StatusTickRow, TaskStagnationConfig, ValidatedCheck,
+    WakeCandidate, WakeCandidateSelection, WakeCandidateTransition, WakeCheckTaskRow,
+    WakeDeliveryOutcome, WakeError, WakeIssueResult, WakeTaskState, CHECK_STAGNATION_KIND,
+    CHECK_STDOUT_LIMIT, OTEL_DURATION_BUCKETS,
 };
 use serde::{
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -952,6 +959,389 @@ impl_map_deserialize!(DetectStagnationRequest, "a detect_stagnation request obje
     last_done_at: Option<String> = required,
 });
 
+#[derive(Debug)]
+struct WakeTaskStateInput {
+    lane: String,
+    pane: String,
+    run: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeTaskStateInput, "a wake task state object" {
+    lane: String = required,
+    pane: String = required,
+    run: String = required,
+});
+
+#[derive(Debug)]
+struct WakeCheckTaskRowInput {
+    task_id: String,
+    check_name: String,
+    kind: String,
+    dedup_key: String,
+    skill: String,
+    needs_wake: bool,
+    notified_at: Option<String>,
+    last_wake_attempt_at: Option<String>,
+    created_at: String,
+    task: Option<WakeTaskStateInput>,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeCheckTaskRowInput, "a wake check_task row object" {
+    task_id: String = required,
+    check_name: String = required,
+    kind: String = required,
+    dedup_key: String = required,
+    skill: String = required,
+    needs_wake: bool => ClockAnomaly = required,
+    notified_at: Option<String> = required,
+    last_wake_attempt_at: Option<String> = required,
+    created_at: String = required,
+    task: Option<WakeTaskStateInput> = required,
+});
+
+#[derive(Debug)]
+struct WakePrepareRequest {
+    rows: Vec<WakeCheckTaskRowInput>,
+    skip_task_ids: Vec<String>,
+    delivery_enabled: bool,
+}
+
+impl_map_deserialize!(WakePrepareRequest, "a wake_prepare request object" {
+    rows: Vec<WakeCheckTaskRowInput> = required,
+    skip_task_ids: Vec<String> = required,
+    delivery_enabled: bool = required,
+});
+
+#[derive(Debug)]
+struct WakeCandidateInput {
+    task_id: String,
+    check_name: String,
+    kind: String,
+    dedup_key: String,
+    skill: String,
+    created_at: String,
+    last_wake_attempt_at: Option<String>,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeCandidateInput, "a wake candidate object" {
+    task_id: String = required,
+    check_name: String = required,
+    kind: String = required,
+    dedup_key: String = required,
+    skill: String = required,
+    created_at: String = required,
+    last_wake_attempt_at: Option<String> = required,
+});
+
+#[derive(Debug)]
+struct WakeDeliveryOutcomeInput {
+    task_id: String,
+    delivered: bool,
+    attempt_at: Option<String>,
+    remaining_budget_sec: f64,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeDeliveryOutcomeInput, "a wake delivery outcome object" {
+    task_id: String = required,
+    delivered: bool = required,
+    attempt_at: Option<String> = required,
+    remaining_budget_sec: f64 => FiniteF64 = required,
+});
+
+#[derive(Debug)]
+struct WakeEvaluatePassRequest {
+    candidates: Vec<WakeCandidateInput>,
+    outcomes: Vec<WakeDeliveryOutcomeInput>,
+    item_timeout_sec: f64,
+    cb_limit: usize,
+}
+
+impl_map_deserialize!(WakeEvaluatePassRequest, "a wake_evaluate_pass request object" {
+    candidates: Vec<WakeCandidateInput> = required,
+    outcomes: Vec<WakeDeliveryOutcomeInput> = required,
+    item_timeout_sec: f64 => FiniteF64 = required,
+    cb_limit: usize = required,
+});
+
+#[derive(Debug)]
+struct WakeDeliveryCandidateInput {
+    task_id: String,
+    check_name: String,
+    kind: String,
+    skill: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeDeliveryCandidateInput, "a wake delivery candidate object" {
+    task_id: String = required,
+    check_name: String = required,
+    kind: String = required,
+    skill: String = required,
+});
+
+#[derive(Debug)]
+struct WakeIssueResultInput {
+    timed_out: bool,
+    exit_code: Option<i64>,
+    stderr: String,
+    remaining_after_issue: f64,
+}
+
+impl_map_deserialize!(deny_unknown_fields WakeIssueResultInput, "a wake issue result object" {
+    timed_out: bool = required,
+    exit_code: Option<i64> = required,
+    stderr: String = required,
+    remaining_after_issue: f64 => FiniteF64 = required,
+});
+
+#[derive(Debug)]
+struct WakePlanDeliveryRequest {
+    candidate: WakeDeliveryCandidateInput,
+    issue_result: Option<WakeIssueResultInput>,
+}
+
+impl_map_deserialize!(WakePlanDeliveryRequest, "a wake_plan_delivery request object" {
+    candidate: WakeDeliveryCandidateInput = required,
+    issue_result: Option<WakeIssueResultInput> = required,
+});
+
+#[derive(Debug)]
+struct WakeFormatReasonsRequest {
+    reasons: Vec<String>,
+    limit: usize,
+}
+
+impl_map_deserialize!(WakeFormatReasonsRequest, "a wake_format_reasons request object" {
+    reasons: Vec<String> = required,
+    limit: usize = required,
+});
+
+#[derive(Debug)]
+struct FinalizeTickRequest {
+    tick_id: i64,
+    proposed_status: String,
+    proposed_exit_code: i64,
+    started_at: String,
+    finished_at: String,
+    checks_deferred: Option<u64>,
+    wake_failed: u64,
+    unnotified_tasks: Option<u64>,
+    elapsed_sec: f64,
+    error_msg: Option<String>,
+    db_error: Option<String>,
+    end_wake_skipped: bool,
+}
+
+impl_map_deserialize!(FinalizeTickRequest, "a finalize_tick request object" {
+    tick_id: i64 = required,
+    proposed_status: String = required,
+    proposed_exit_code: i64 = required,
+    started_at: String = required,
+    finished_at: String = required,
+    checks_deferred: Option<u64> = required,
+    wake_failed: u64 = required,
+    unnotified_tasks: Option<u64> = required,
+    elapsed_sec: f64 => FiniteF64 = required,
+    error_msg: Option<String> = required,
+    db_error: Option<String> = required,
+    end_wake_skipped: bool = required,
+});
+
+#[derive(Debug)]
+struct PruneRunRowInput {
+    id: i64,
+    started_at: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields PruneRunRowInput, "a prune run row object" {
+    id: i64 = required,
+    started_at: String = required,
+});
+
+#[derive(Debug)]
+struct PruneTickRowInput {
+    id: i64,
+    started_at: String,
+    has_runs: bool,
+}
+
+impl_map_deserialize!(deny_unknown_fields PruneTickRowInput, "a prune tick row object" {
+    id: i64 = required,
+    started_at: String = required,
+    has_runs: bool = required,
+});
+
+#[derive(Debug)]
+struct SelectPruneTargetsRequest {
+    cutoff_at: String,
+    current_tick_id: i64,
+    batch_size: usize,
+    runs: Vec<PruneRunRowInput>,
+    ticks: Vec<PruneTickRowInput>,
+}
+
+impl_map_deserialize!(SelectPruneTargetsRequest, "a select_prune_targets request object" {
+    cutoff_at: String = required,
+    current_tick_id: i64 = required,
+    batch_size: usize = required,
+    runs: Vec<PruneRunRowInput> = required,
+    ticks: Vec<PruneTickRowInput> = required,
+});
+
+#[derive(Debug)]
+struct EventKeyTaskRowInput {
+    check_name: String,
+    kind: String,
+    dedup_key: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields EventKeyTaskRowInput, "an event key task row object" {
+    check_name: String = required,
+    kind: String = required,
+    dedup_key: String = required,
+});
+
+#[derive(Debug)]
+struct CheckEventKeysRequest {
+    check_name: String,
+    keys: Vec<String>,
+    check_tasks: Option<Vec<EventKeyTaskRowInput>>,
+}
+
+impl_map_deserialize!(CheckEventKeysRequest, "a check_event_keys request object" {
+    check_name: String = required,
+    keys: Vec<String> = required,
+    check_tasks: Option<Vec<EventKeyTaskRowInput>> = required,
+});
+
+#[derive(Debug)]
+struct CheckListRowInput {
+    name: String,
+    enabled: bool,
+    interval: f64,
+    command: String,
+    skill: String,
+    timeout: f64,
+    fault_threshold: i64,
+    fault_count: i64,
+    toml_order: i64,
+}
+
+impl_map_deserialize!(deny_unknown_fields CheckListRowInput, "a check_list row object" {
+    name: String = required,
+    enabled: bool => ClockAnomaly = required,
+    interval: f64 => FiniteF64 = required,
+    command: String = required,
+    skill: String = required,
+    timeout: f64 => FiniteF64 = required,
+    fault_threshold: i64 = required,
+    fault_count: i64 = required,
+    toml_order: i64 = required,
+});
+
+#[derive(Debug)]
+struct CheckListRunRowInput {
+    id: i64,
+    check_name: String,
+    started_at: String,
+    finished_at: String,
+    exit_code: Option<i64>,
+    outcome: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields CheckListRunRowInput, "a check_list run row object" {
+    id: i64 = required,
+    check_name: String = required,
+    started_at: String = required,
+    finished_at: String = required,
+    exit_code: Option<i64> = required,
+    outcome: String = required,
+});
+
+#[derive(Debug)]
+struct CheckListDataRequest {
+    include_diagnostics: bool,
+    checks: Option<Vec<CheckListRowInput>>,
+    check_runs: Option<Vec<CheckListRunRowInput>>,
+}
+
+impl_map_deserialize!(CheckListDataRequest, "a check_list_data request object" {
+    include_diagnostics: bool = required,
+    checks: Option<Vec<CheckListRowInput>> = required,
+    check_runs: Option<Vec<CheckListRunRowInput>> = required,
+});
+
+#[derive(Debug)]
+struct StatusTickRowInput {
+    id: i64,
+    started_at: String,
+    finished_at: Option<String>,
+    status: String,
+    wake_failed: u64,
+    unnotified_tasks: u64,
+    checks_deferred: Option<u64>,
+    wake_disabled: Option<i64>,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusTickRowInput, "a status tick row object" {
+    id: i64 = required,
+    started_at: String = required,
+    finished_at: Option<String> = required,
+    status: String = required,
+    wake_failed: u64 = required,
+    unnotified_tasks: u64 = required,
+    checks_deferred: Option<u64> = required,
+    wake_disabled: Option<i64> = optional,
+});
+
+#[derive(Debug)]
+struct StatusRunRowInput {
+    started_at: String,
+    events_deferred: Option<u64>,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusRunRowInput, "a status run row object" {
+    started_at: String = required,
+    events_deferred: Option<u64> = required,
+});
+
+#[derive(Debug)]
+struct StatusCheckRowInput {
+    name: String,
+    enabled: bool,
+    interval: f64,
+    last_started: Option<String>,
+    last_actual_started_at: Option<String>,
+    last_outcome: Option<String>,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusCheckRowInput, "a status check row object" {
+    name: String = required,
+    enabled: bool => ClockAnomaly = required,
+    interval: f64 => FiniteF64 = required,
+    last_started: Option<String> = required,
+    last_actual_started_at: Option<String> = required,
+    last_outcome: Option<String> = required,
+});
+
+#[derive(Debug)]
+struct CheckStatusDataRequest {
+    now_ts: f64,
+    limit: i64,
+    check_ticks: Option<Vec<StatusTickRowInput>>,
+    unnotified_tasks: Option<u64>,
+    check_runs: Option<Vec<StatusRunRowInput>>,
+    checks: Option<Vec<StatusCheckRowInput>>,
+}
+
+impl_map_deserialize!(CheckStatusDataRequest, "a check_status_data request object" {
+    now_ts: f64 => FiniteF64 = required,
+    limit: i64 = required,
+    check_ticks: Option<Vec<StatusTickRowInput>> = required,
+    unnotified_tasks: Option<u64> = required,
+    check_runs: Option<Vec<StatusRunRowInput>> = required,
+    checks: Option<Vec<StatusCheckRowInput>> = required,
+});
+
 impl RowInput {
     fn into_check_row(self) -> CheckRow {
         CheckRow {
@@ -1015,10 +1405,19 @@ fn handle_str(input: &str) -> Result<Value, AdapterError> {
             "validate_config" => handle_validate_config(input),
             "plan_mirror_sync" => handle_plan_mirror_sync(input),
             "detect_stagnation" => handle_detect_stagnation(input),
+            "wake_prepare" => handle_wake_prepare(input),
+            "wake_evaluate_pass" => handle_wake_evaluate_pass(input),
+            "wake_plan_delivery" => handle_wake_plan_delivery(input),
+            "wake_format_reasons" => handle_wake_format_reasons(input),
+            "finalize_tick" => handle_finalize_tick(input),
+            "select_prune_targets" => handle_select_prune_targets(input),
+            "check_event_keys" => handle_check_event_keys(input),
+            "check_list_data" => handle_check_list_data(input),
+            "check_status_data" => handle_check_status_data(input),
             other => Err(AdapterError::new(
                 "unsupported_op",
                 format!(
-                    "unsupported op {other:?}; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation"
+                    "unsupported op {other:?}; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation, wake_prepare, wake_evaluate_pass, wake_plan_delivery, wake_format_reasons, finalize_tick, select_prune_targets, check_event_keys, check_list_data, check_status_data"
                 ),
             )),
         };
@@ -1400,6 +1799,532 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             },
         }),
     })
+}
+
+fn map_wake_error(error: WakeError) -> AdapterError {
+    AdapterError::new(error.code(), error.to_string())
+}
+
+fn map_finalize_error(error: FinalizeError) -> AdapterError {
+    AdapterError::new(error.code(), error.to_string())
+}
+
+fn wake_candidate_json(c: &WakeCandidate) -> Value {
+    json!({
+        "task_id": c.task_id,
+        "check_name": c.check_name,
+        "kind": c.kind,
+        "dedup_key": c.dedup_key,
+        "skill": c.skill,
+        "created_at": c.created_at,
+        "last_wake_attempt_at": c.last_wake_attempt_at,
+    })
+}
+
+fn handle_wake_prepare(input: &str) -> Result<Value, AdapterError> {
+    let request: WakePrepareRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let rows: Vec<WakeCheckTaskRow> = request
+        .rows
+        .into_iter()
+        .map(|row| WakeCheckTaskRow {
+            task_id: row.task_id,
+            check_name: row.check_name,
+            kind: row.kind,
+            dedup_key: row.dedup_key,
+            skill: row.skill,
+            needs_wake: row.needs_wake,
+            notified_at: row.notified_at,
+            last_wake_attempt_at: row.last_wake_attempt_at,
+            created_at: row.created_at,
+            task: row.task.map(|t| WakeTaskState {
+                lane: t.lane,
+                pane: t.pane,
+                run: t.run,
+            }),
+        })
+        .collect();
+
+    let plan = prepare_wake_pass(&rows, &request.skip_task_ids, request.delivery_enabled)
+        .map_err(map_wake_error)?;
+
+    let recovery_task_ids: Vec<&str> = plan
+        .recovery
+        .items
+        .iter()
+        .map(|i| i.task_id.as_str())
+        .collect();
+    let recovery_items: Vec<Value> = plan
+        .recovery
+        .items
+        .iter()
+        .map(|i| {
+            json!({
+                "task_id": i.task_id,
+                "needs_wake": i.needs_wake,
+                "preserves_notified_at": i.preserves_notified_at,
+            })
+        })
+        .collect();
+
+    let (selection_skipped, candidates_json) = match &plan.selection {
+        WakeCandidateSelection::DeliveryDisabled => (true, Value::Null),
+        WakeCandidateSelection::Enabled { candidates } => (
+            false,
+            Value::Array(candidates.iter().map(wake_candidate_json).collect()),
+        ),
+    };
+
+    Ok(json!({
+        "ok": true,
+        "op": "wake_prepare",
+        "recovery": {
+            "task_ids": recovery_task_ids,
+            "items": recovery_items,
+            "sets_notified_at": plan.recovery.sets_notified_at,
+        },
+        "delivery_enabled": request.delivery_enabled,
+        "selection_skipped": selection_skipped,
+        "candidates": candidates_json,
+    }))
+}
+
+fn handle_wake_evaluate_pass(input: &str) -> Result<Value, AdapterError> {
+    let request: WakeEvaluatePassRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let candidates: Vec<WakeCandidate> = request
+        .candidates
+        .into_iter()
+        .map(|c| WakeCandidate {
+            task_id: c.task_id,
+            check_name: c.check_name,
+            kind: c.kind,
+            dedup_key: c.dedup_key,
+            skill: c.skill,
+            created_at: c.created_at,
+            last_wake_attempt_at: c.last_wake_attempt_at,
+        })
+        .collect();
+    let outcomes: Vec<WakeDeliveryOutcome> = request
+        .outcomes
+        .into_iter()
+        .map(|o| WakeDeliveryOutcome {
+            task_id: o.task_id,
+            delivered: o.delivered,
+            attempt_at: o.attempt_at,
+            remaining_budget_sec: o.remaining_budget_sec,
+        })
+        .collect();
+
+    let decision = evaluate_wake_pass(
+        &candidates,
+        &outcomes,
+        request.item_timeout_sec,
+        request.cb_limit,
+    )
+    .map_err(map_wake_error)?;
+
+    let transitions: Vec<Value> = decision
+        .transitions
+        .iter()
+        .map(|t| match t {
+            WakeCandidateTransition::Delivered {
+                task_id,
+                needs_wake,
+                notified_at,
+                last_wake_attempt_at,
+            } => json!({
+                "task_id": task_id,
+                "delivered": true,
+                "needs_wake": needs_wake,
+                "notified_at": notified_at,
+                "last_wake_attempt_at": last_wake_attempt_at,
+                "preserves_notified_at": false,
+            }),
+            WakeCandidateTransition::Failed {
+                task_id,
+                needs_wake,
+                last_wake_attempt_at,
+                preserves_notified_at,
+            } => json!({
+                "task_id": task_id,
+                "delivered": false,
+                "needs_wake": needs_wake,
+                "notified_at": null,
+                "last_wake_attempt_at": last_wake_attempt_at,
+                "preserves_notified_at": preserves_notified_at,
+            }),
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "op": "wake_evaluate_pass",
+        "transitions": transitions,
+        "failed_task_ids": decision.failed_task_ids,
+        "truncated": decision.truncated,
+        "attempted_count": decision.attempted_count,
+    }))
+}
+
+fn handle_wake_plan_delivery(input: &str) -> Result<Value, AdapterError> {
+    let request: WakePlanDeliveryRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let issue_result = request.issue_result.map(|r| WakeIssueResult {
+        timed_out: r.timed_out,
+        exit_code: r.exit_code,
+        stderr: r.stderr,
+        remaining_after_issue: r.remaining_after_issue,
+    });
+
+    let plan = plan_wake_delivery(
+        &request.candidate.check_name,
+        &request.candidate.kind,
+        &request.candidate.task_id,
+        &request.candidate.skill,
+        issue_result.as_ref(),
+    )
+    .map_err(map_wake_error)?;
+
+    let post_issue = plan.post_issue.map(|p| {
+        json!({
+            "issue_status": p.issue_status.as_str(),
+            "should_send": p.should_send,
+            "send_periodic_args": p.send_periodic_args,
+            "send_message": p.send_message,
+            "error": p.error,
+        })
+    });
+
+    Ok(json!({
+        "ok": true,
+        "op": "wake_plan_delivery",
+        "body": plan.body,
+        "issue_periodic_args": plan.issue_periodic_args,
+        "issue_message": plan.issue_message,
+        "post_issue": post_issue,
+    }))
+}
+
+fn handle_wake_format_reasons(input: &str) -> Result<Value, AdapterError> {
+    let request: WakeFormatReasonsRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let sanitized: Vec<String> = request
+        .reasons
+        .iter()
+        .map(|r| sanitize_wake_failure_reason(r, request.limit))
+        .collect();
+    let formatted = if sanitized.is_empty() {
+        String::new()
+    } else {
+        format!(" reasons=[{}]", sanitized.join("; "))
+    };
+    let default_formatted = format_wake_failure_reasons(&request.reasons);
+    Ok(json!({
+        "ok": true,
+        "op": "wake_format_reasons",
+        "sanitized": sanitized,
+        "formatted": formatted,
+        "default_limit_formatted": default_formatted,
+    }))
+}
+
+fn handle_finalize_tick(input: &str) -> Result<Value, AdapterError> {
+    let request: FinalizeTickRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let proposed_status = FinalizeTickStatus::parse(&request.proposed_status).ok_or_else(|| {
+        AdapterError::new(
+            "invalid_request",
+            format!("invalid proposed_status {:?}", request.proposed_status),
+        )
+    })?;
+
+    let decision = plan_finalize_tick(&FinalizeTickInput {
+        tick_id: request.tick_id,
+        proposed_status,
+        proposed_exit_code: request.proposed_exit_code,
+        started_at: request.started_at,
+        finished_at: request.finished_at,
+        checks_deferred: request.checks_deferred,
+        wake_failed: request.wake_failed,
+        unnotified_tasks: request.unnotified_tasks,
+        elapsed_sec: request.elapsed_sec,
+        error_msg: request.error_msg,
+        db_error: request.db_error,
+        end_wake_skipped: request.end_wake_skipped,
+    })
+    .map_err(map_finalize_error)?;
+
+    let mut result_body = serde_json::Map::new();
+    result_body.insert("tick_id".to_string(), json!(decision.result_body.tick_id));
+    result_body.insert(
+        "status".to_string(),
+        json!(decision.result_body.status.as_str()),
+    );
+    result_body.insert(
+        "started_at".to_string(),
+        json!(decision.result_body.started_at),
+    );
+    result_body.insert(
+        "finished_at".to_string(),
+        json!(decision.result_body.finished_at),
+    );
+    result_body.insert(
+        "wake_failed".to_string(),
+        json!(decision.result_body.wake_failed),
+    );
+    result_body.insert(
+        "unnotified_tasks".to_string(),
+        json!(decision.result_body.unnotified_tasks),
+    );
+    result_body.insert(
+        "checks_deferred".to_string(),
+        json!(decision.result_body.checks_deferred),
+    );
+    if let Some(err) = &decision.result_body.error {
+        result_body.insert("error".to_string(), json!(err));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "op": "finalize_tick",
+        "tick_update": {
+            "tick_id": decision.tick_update.tick_id,
+            "finished_at": decision.tick_update.finished_at,
+            "status": decision.tick_update.status.as_str(),
+            "wake_failed": decision.tick_update.wake_failed,
+            "unnotified_tasks": decision.tick_update.unnotified_tasks,
+            "checks_deferred": decision.tick_update.checks_deferred,
+        },
+        "result_body": Value::Object(result_body),
+        "exit_code": decision.exit_code,
+        "end_wake_truncated": decision.end_wake_truncated,
+        "otel": {
+            "status": decision.otel.status.as_str(),
+            "duration_sec": decision.otel.duration_sec,
+            "duration_buckets": OTEL_DURATION_BUCKETS,
+        },
+    }))
+}
+
+fn handle_select_prune_targets(input: &str) -> Result<Value, AdapterError> {
+    let request: SelectPruneTargetsRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let runs: Vec<PruneRunRow> = request
+        .runs
+        .into_iter()
+        .map(|r| PruneRunRow {
+            id: r.id,
+            started_at: r.started_at,
+        })
+        .collect();
+    let ticks: Vec<PruneTickRow> = request
+        .ticks
+        .into_iter()
+        .map(|t| PruneTickRow {
+            id: t.id,
+            started_at: t.started_at,
+            has_runs: t.has_runs,
+        })
+        .collect();
+
+    let selection = select_prune_targets(
+        &request.cutoff_at,
+        request.current_tick_id,
+        request.batch_size,
+        &runs,
+        &ticks,
+    )
+    .map_err(map_finalize_error)?;
+
+    Ok(json!({
+        "ok": true,
+        "op": "select_prune_targets",
+        "run_ids": selection.run_ids,
+        "tick_ids": selection.tick_ids,
+    }))
+}
+
+fn handle_check_event_keys(input: &str) -> Result<Value, AdapterError> {
+    let request: CheckEventKeysRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let task_rows: Option<Vec<EventKeyTaskRow>> = request.check_tasks.map(|rows| {
+        rows.into_iter()
+            .map(|r| EventKeyTaskRow {
+                check_name: r.check_name,
+                kind: r.kind,
+                dedup_key: r.dedup_key,
+            })
+            .collect()
+    });
+
+    let res = aggregate_event_keys(&request.check_name, &request.keys, task_rows.as_deref())
+        .map_err(map_finalize_error)?;
+
+    Ok(json!({
+        "ok": true,
+        "op": "check_event_keys",
+        "table_present": res.table_present,
+        "keys": res.keys,
+    }))
+}
+
+fn handle_check_list_data(input: &str) -> Result<Value, AdapterError> {
+    let request: CheckListDataRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let check_rows: Option<Vec<CheckListRow>> = request.checks.map(|rows| {
+        rows.into_iter()
+            .map(|r| CheckListRow {
+                name: r.name,
+                enabled: r.enabled,
+                interval: r.interval,
+                command: r.command,
+                skill: r.skill,
+                timeout: r.timeout,
+                fault_threshold: r.fault_threshold,
+                fault_count: r.fault_count,
+                toml_order: r.toml_order,
+            })
+            .collect()
+    });
+    let run_rows: Option<Vec<CheckRunSummaryRow>> = request.check_runs.map(|rows| {
+        rows.into_iter()
+            .map(|r| CheckRunSummaryRow {
+                id: r.id,
+                check_name: r.check_name,
+                started_at: r.started_at,
+                finished_at: r.finished_at,
+                exit_code: r.exit_code,
+                outcome: r.outcome,
+            })
+            .collect()
+    });
+
+    let data = aggregate_check_list(
+        check_rows.as_deref(),
+        run_rows.as_deref(),
+        request.include_diagnostics,
+    )
+    .map_err(map_finalize_error)?;
+
+    let checks_json: Vec<Value> = data
+        .checks
+        .into_iter()
+        .map(|item| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_string(), json!(item.name));
+            obj.insert("enabled".to_string(), json!(item.enabled));
+            obj.insert("interval".to_string(), json!(item.interval));
+            obj.insert("command".to_string(), json!(item.command));
+            obj.insert("skill".to_string(), json!(item.skill));
+            obj.insert("timeout".to_string(), json!(item.timeout));
+            obj.insert("fault_threshold".to_string(), json!(item.fault_threshold));
+            let last_run_val = item.last_run.map(|lr| {
+                json!({
+                    "started_at": lr.started_at,
+                    "finished_at": lr.finished_at,
+                    "exit_code": lr.exit_code,
+                    "outcome": lr.outcome,
+                })
+            });
+            obj.insert("last_run".to_string(), json!(last_run_val));
+            if let Some(fc) = item.fault_count {
+                obj.insert("fault_count".to_string(), json!(fc));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "op": "check_list_data",
+        "table_present": data.table_present,
+        "checks": checks_json,
+    }))
+}
+
+fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
+    let request: CheckStatusDataRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let tick_rows: Option<Vec<StatusTickRow>> = request.check_ticks.map(|rows| {
+        rows.into_iter()
+            .map(|r| StatusTickRow {
+                id: r.id,
+                started_at: r.started_at,
+                finished_at: r.finished_at,
+                status: r.status,
+                wake_failed: r.wake_failed,
+                unnotified_tasks: r.unnotified_tasks,
+                checks_deferred: r.checks_deferred,
+                wake_disabled: r.wake_disabled,
+            })
+            .collect()
+    });
+    let run_rows: Option<Vec<StatusRunRow>> = request.check_runs.map(|rows| {
+        rows.into_iter()
+            .map(|r| StatusRunRow {
+                started_at: r.started_at,
+                events_deferred: r.events_deferred,
+            })
+            .collect()
+    });
+    let check_rows: Option<Vec<StatusCheckRow>> = request.checks.map(|rows| {
+        rows.into_iter()
+            .map(|r| StatusCheckRow {
+                name: r.name,
+                enabled: r.enabled,
+                interval: r.interval,
+                last_started: r.last_started,
+                last_actual_started_at: r.last_actual_started_at,
+                last_outcome: r.last_outcome,
+            })
+            .collect()
+    });
+
+    let status = aggregate_check_status(&CheckStatusInput {
+        now_ts: request.now_ts,
+        limit: request.limit,
+        check_ticks: tick_rows.as_deref(),
+        unnotified_tasks: request.unnotified_tasks,
+        check_runs: run_rows.as_deref(),
+        checks: check_rows.as_deref(),
+    })
+    .map_err(map_finalize_error)?;
+
+    let recent_ticks_json: Vec<Value> = status
+        .recent_ticks
+        .into_iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "started_at": t.started_at,
+                "finished_at": t.finished_at,
+                "status": t.status,
+                "wake_failed": t.wake_failed,
+                "unnotified_tasks": t.unnotified_tasks,
+                "checks_deferred": t.checks_deferred,
+                "wake_disabled": t.wake_disabled,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "op": "check_status_data",
+        "last_ok_tick_at": status.last_ok_tick_at,
+        "recent_ticks": recent_ticks_json,
+        "running_leftover_count": status.running_leftover_count,
+        "running_in_progress_count": status.running_in_progress_count,
+        "unnotified_tasks": status.unnotified_tasks,
+        "last_completed_wake_failed": status.last_completed_wake_failed,
+        "checks_deferred_24h": {
+            "total": status.checks_deferred_24h.total,
+            "ticks": status.checks_deferred_24h.ticks,
+        },
+        "events_deferred_24h": status.events_deferred_24h,
+        "max_overdue_sec": status.max_overdue_sec,
+        "max_overdue_check": status.max_overdue_check,
+    }))
 }
 
 fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
@@ -2801,5 +3726,267 @@ mod tests {
                 "expected invalid_request for now_ts={bad_now}"
             );
         }
+    }
+
+    #[test]
+    fn adapter_c11_wake_ops_and_fail_closed_validation() {
+        let prep_req = json!({
+            "op": "wake_prepare",
+            "rows": [
+                {
+                    "task_id": "t_claimed",
+                    "check_name": "w",
+                    "kind": "event",
+                    "dedup_key": "k1",
+                    "skill": "s1",
+                    "needs_wake": 1,
+                    "notified_at": null,
+                    "last_wake_attempt_at": null,
+                    "created_at": "2023-11-14T22:00:00.000000+00:00",
+                    "task": {"lane": "todo", "pane": "w1:p2", "run": ""}
+                },
+                {
+                    "task_id": "t_ok",
+                    "check_name": "w",
+                    "kind": "fault",
+                    "dedup_key": "",
+                    "skill": "check-fault",
+                    "needs_wake": true,
+                    "notified_at": null,
+                    "last_wake_attempt_at": null,
+                    "created_at": "2023-11-14T22:00:00.000000+00:00",
+                    "task": {"lane": "todo", "pane": "", "run": ""}
+                }
+            ],
+            "skip_task_ids": [],
+            "delivery_enabled": true
+        });
+        let prep = run_str(&prep_req.to_string()).unwrap();
+        assert_eq!(prep["recovery"]["task_ids"], json!(["t_claimed"]));
+        assert_eq!(prep["recovery"]["sets_notified_at"], false);
+        assert_eq!(prep["selection_skipped"], false);
+        assert_eq!(prep["candidates"][0]["task_id"], "t_ok");
+
+        let mut prep_disabled = prep_req.clone();
+        prep_disabled["delivery_enabled"] = json!(false);
+        let prep_off = run_str(&prep_disabled.to_string()).unwrap();
+        assert_eq!(prep_off["recovery"]["task_ids"], json!(["t_claimed"]));
+        assert_eq!(prep_off["selection_skipped"], true);
+        assert_eq!(prep_off["candidates"], Value::Null);
+
+        let eval_req = json!({
+            "op": "wake_evaluate_pass",
+            "candidates": prep["candidates"],
+            "outcomes": [
+                {
+                    "task_id": "t_ok",
+                    "delivered": false,
+                    "attempt_at": "2023-11-14T22:01:00.000000+00:00",
+                    "remaining_budget_sec": 5.0
+                }
+            ],
+            "item_timeout_sec": 5.0,
+            "cb_limit": 2
+        });
+        let eval = run_str(&eval_req.to_string()).unwrap();
+        assert_eq!(eval["attempted_count"], 1);
+        assert_eq!(eval["truncated"], false);
+        assert_eq!(eval["failed_task_ids"], json!(["t_ok"]));
+        assert_eq!(eval["transitions"][0]["needs_wake"], 1);
+        assert_eq!(eval["transitions"][0]["notified_at"], Value::Null);
+        assert_eq!(eval["transitions"][0]["preserves_notified_at"], true);
+
+        let deliv = run_str(
+            &json!({
+                "op": "wake_plan_delivery",
+                "candidate": {"task_id": "t1", "check_name": "w", "kind": "event", "skill": "wake-skill"},
+                "issue_result": {
+                    "timed_out": false,
+                    "exit_code": 2,
+                    "stderr": "--periodic は health / drift / review\nusage",
+                    "remaining_after_issue": 4.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(deliv["post_issue"]["issue_status"], "unsupported");
+        assert_eq!(deliv["post_issue"]["should_send"], true);
+        assert_eq!(deliv["post_issue"]["send_periodic_args"], json!([]));
+        assert_eq!(
+            deliv["post_issue"]["send_message"],
+            "[info] check=w kind=event task_id=t1 skill=wake-skill"
+        );
+
+        let reasons = run_str(
+            &json!({
+                "op": "wake_format_reasons",
+                "reasons": ["t1: a\nb"],
+                "limit": 200
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reasons["formatted"], " reasons=[t1: a b]");
+
+        // Fail-closed: missing required field, unknown field in strict sub-object, positional array, private::Number
+        let mut missing_task = prep_req.clone();
+        missing_task["rows"][0].as_object_mut().unwrap().remove("task");
+        assert_eq!(run_str(&missing_task.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut unknown_row_key = prep_req.clone();
+        unknown_row_key["rows"][0]["extra"] = json!(1);
+        assert_eq!(run_str(&unknown_row_key.to_string()).unwrap_err().code, "invalid_request");
+
+        assert_eq!(
+            run_str(r#"{"op":"wake_evaluate_pass","candidates":[],"outcomes":[],"item_timeout_sec":1e400,"cb_limit":2}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            run_str(r#"{"op":"wake_evaluate_pass","candidates":[],"outcomes":[],"item_timeout_sec":{"$serde_json::private::Number":"5"},"cb_limit":2}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            run_str(r#"{"op":"wake_plan_delivery","candidate":["t1","w","event","s"],"issue_result":null}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn adapter_c12_finalize_prune_and_read_ops_with_fail_closed_validation() {
+        let fin = run_str(
+            &json!({
+                "op": "finalize_tick",
+                "tick_id": 7,
+                "proposed_status": "ok",
+                "proposed_exit_code": 0,
+                "started_at": "2023-11-14T22:13:20.000000+00:00",
+                "finished_at": "2023-11-14T22:13:22.000000+00:00",
+                "checks_deferred": 0,
+                "wake_failed": 0,
+                "unnotified_tasks": null,
+                "elapsed_sec": 2.0,
+                "error_msg": null,
+                "db_error": "database is locked",
+                "end_wake_skipped": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fin["result_body"]["status"], "failed");
+        assert_eq!(fin["exit_code"], 1);
+        assert_eq!(fin["result_body"]["unnotified_tasks"], Value::Null);
+        assert_eq!(fin["result_body"]["error"], "database is locked");
+        assert_eq!(fin["end_wake_truncated"], true);
+        assert_eq!(fin["otel"]["status"], "failed");
+        assert_eq!(fin["otel"]["duration_sec"], 2.0);
+        assert_eq!(fin["otel"]["duration_buckets"].as_array().unwrap().len(), 10);
+
+        let prune = run_str(
+            &json!({
+                "op": "select_prune_targets",
+                "cutoff_at": "2023-11-14T22:13:20.000000+00:00",
+                "current_tick_id": 10,
+                "batch_size": 200,
+                "runs": [{"id": 2, "started_at": "2023-10-01T00:00:00.000000+00:00"}],
+                "ticks": [
+                    {"id": 1, "started_at": "2023-10-01T00:00:00.000000+00:00", "has_runs": true},
+                    {"id": 2, "started_at": "2023-10-01T00:00:00.000000+00:00", "has_runs": false}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(prune["run_ids"], json!([2]));
+        assert_eq!(prune["tick_ids"], json!([2]));
+
+        let ev_keys = run_str(
+            &json!({
+                "op": "check_event_keys",
+                "check_name": "c1",
+                "keys": ["k2", "k1", "k2"],
+                "check_tasks": [{"check_name": "c1", "kind": "event", "dedup_key": "k1"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(ev_keys["table_present"], true);
+        assert_eq!(ev_keys["keys"], json!(["k1"]));
+
+        let lst = run_str(
+            &json!({
+                "op": "check_list_data",
+                "include_diagnostics": false,
+                "checks": [{
+                    "name": "c1",
+                    "enabled": 1,
+                    "interval": 60.0,
+                    "command": "[\"scripts/ok.sh\"]",
+                    "skill": "s1",
+                    "timeout": 10.0,
+                    "fault_threshold": 3,
+                    "fault_count": 2,
+                    "toml_order": 0
+                }],
+                "check_runs": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(lst["table_present"], true);
+        assert!(lst["checks"][0].get("fault_count").is_none());
+        assert_eq!(lst["checks"][0]["enabled"], true);
+        assert_eq!(lst["checks"][0]["last_run"], Value::Null);
+
+        let st = run_str(
+            &json!({
+                "op": "check_status_data",
+                "now_ts": 1700000500.0,
+                "limit": 0,
+                "check_ticks": [{
+                    "id": 1,
+                    "started_at": "2023-11-14T22:13:20.000000+00:00",
+                    "finished_at": "2023-11-14T22:13:21.000000+00:00",
+                    "status": "ok",
+                    "wake_failed": 0,
+                    "unnotified_tasks": 0,
+                    "checks_deferred": 1
+                }],
+                "unnotified_tasks": 0,
+                "check_runs": [],
+                "checks": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(st["recent_ticks"].as_array().unwrap().len(), 1);
+        assert_eq!(st["recent_ticks"][0]["wake_disabled"], 0);
+        assert_eq!(st["checks_deferred_24h"], json!({"total": 1, "ticks": 1}));
+
+        // Fail-closed: negative counts, missing fields, unknown strict fields, positional arrays
+        assert_eq!(
+            run_str(r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":0,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":-1,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            run_str(r#"{"op":"check_list_data","include_diagnostics":false,"checks":[{"name":"c1","enabled":1,"interval":60,"command":"[]","skill":"s","timeout":10,"fault_threshold":3,"fault_count":0,"toml_order":0,"env":"{}"}],"check_runs":null}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            run_str(r#"{"op":"select_prune_targets","cutoff_at":"2023-11-14T22:13:20Z","current_tick_id":1,"batch_size":200,"runs":[[1,"2023-11-14T22:13:20Z"]],"ticks":[]}"#)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
     }
 }

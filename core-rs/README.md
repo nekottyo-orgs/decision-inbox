@@ -3,7 +3,8 @@
 decision-inbox の tick 意味論コア (C1–C12) のうち、C1 (設定検証の純粋部分
 と `checks` 鏡同期の差分計算)、C2 (due 判定)、C3 (check stdout の検証)、
 C4–C8 (commit 判断束: outcome 優先順位、イベント起票と 20 件上限、重複抑止、
-fault 蓄積、task key / id 規則)、および C10 (滞留検出の判断) を Rust で実装した純粋コア。
+fault 蓄積、task key / id 規則)、C10 (滞留検出の判断)、C11 (wake / 通知判断)、
+および C12 (tick の確定・履歴 prune・読み取り集計、計画項目 X1 の OTel 記録点) を Rust で実装した純粋コア。
 
 ## 境界
 
@@ -26,6 +27,8 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 | `cue-core/src/mirror.rs` | C1: `plan_checks_mirror_sync` (`Insert` / `Update` / `Disable`) |
 | `cue-core/src/commit.rs` | C4–C8: `commit_check_run` / `classify_outcome` / `process_events` / `excerpt_4k` |
 | `cue-core/src/stagnation.rs` | C10: `detect_task_stagnation` / `decide` / `select_oldest_candidate` / `is_exceeded` / `within_renotify` |
+| `cue-core/src/wake.rs` | C11: `select_wake_recoveries` / `select_wake_candidates` / `prepare_wake_pass` / `evaluate_wake_pass` / `plan_wake_delivery` / `should_send_wake` / `wake_delivered` / `sanitize_wake_failure_reason` / `format_wake_failure_reasons` |
+| `cue-core/src/finalize.rs` | C12 + X1: `plan_finalize_tick` / `otel_duration_bucket_index` / `select_prune_targets` / `aggregate_event_keys` / `aggregate_check_list` / `aggregate_check_status` |
 | `cue-core/src/events.rs` | C3: `parse_check_jsonl` |
 | `cue-core/src/due.rs` | C2: `check_due_info` / `select_due_checks` / `check_grace_seconds` |
 | `cue-core/src/timestamp.rs` | `_parse_iso_ts` 相当。ISO-8601 → epoch 秒 (`f64`) |
@@ -401,17 +404,30 @@ UTC 日時範囲外 (`-62_135_596_800.0 <= now_ts < 253_402_300_800.0` 外) の 
 - 入力の `task_id` はグルーが採番する UUID を前提とする (改行等を含む id の整形はしない。Python と同一の振る舞い)。
 - `candidates` は adapter の stdin 上限 (`MAX_STDIN_BYTES = 1 MiB`) で有界であり、行数が極端に多い場合は上限超過で拒否 (`invalid_request` 相当の入力拒否、終了コード 2) になる可用性境界がある。
 
+### C11 / C12 op 群
+
+- `wake_prepare`: 回収 (`select_wake_recoveries`) と候補選択 (`select_wake_candidates`) を実行する。`delivery_enabled=false` では `selection_skipped: true`, `candidates: null` を返す。
+- `wake_evaluate_pass`: 順序付き候補と配送結果から状態遷移・`failed_task_ids`・`truncated`・`attempted_count` を返す (`evaluate_wake_pass`)。
+- `wake_plan_delivery`: `check=... kind=... task_id=... skill=...` 本文構築と `issue-periodic` の fallback (`[check] --periodic check` / `[info]`) 判断を返す (`plan_wake_delivery`)。
+- `wake_format_reasons`: 失敗理由のサニタイズと ` reasons=[...]` 整形を返す (`sanitize_wake_failure_reason` / `format_wake_failure_reasons`)。
+- `finalize_tick`: `tick_update`, `result_body`, `exit_code`, `end_wake_truncated`, および X1 (`otel.status`, `otel.duration_sec`, `otel.duration_buckets`) を返す (`plan_finalize_tick`)。
+- `select_prune_targets`: cutoff と batch 上限から 1 バッチ分の削除対象 `run_ids` / `tick_ids` を返す (`select_prune_targets`)。
+- `check_event_keys`: `check_tasks` 欠落を `table_present: false` で区別し確定済みキーを初出順で返す (`aggregate_event_keys`)。
+- `check_list_data`: `checks` / `check_runs` から一覧を返す (`include_diagnostics=false` では `fault_count` を出力しない)。
+- `check_status_data`: `check_ticks` / `check_runs` / `checks` / 未通知数から状態集計を返す (`wake_disabled` 欠落時は `0`)。
+
+いずれも必須項目の欠落・null 混同・型違い・位置配列を拒否し、ネストしたスナップショットオブジェクトは `deny_unknown_fields` で未知フィールドを `invalid_request` として拒否する。
+
 ### 未対応 op
 
-未知の `op` (`{"op": "commit", ...}` 等、`parse_events` / `due_info` / `select_due` /
-`validate_config` / `plan_mirror_sync` / `detect_stagnation` 以外の文字列 `op`) は
+未知の `op` (`{"op": "commit", ...}` 等、上記サポート済み op 以外の文字列 `op`) は
 
 ```json
 {
   "ok": false,
   "error": {
     "code": "unsupported_op",
-    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation"
+    "message": "unsupported op \"commit\"; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation, wake_prepare, wake_evaluate_pass, wake_plan_delivery, wake_format_reasons, finalize_tick, select_prune_targets, check_event_keys, check_list_data, check_status_data"
   }
 }
 ```
@@ -449,6 +465,9 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   (`adapter_stagnation_unsupported`) とする契約 (`docs/difftest.md` §2.2 / `docs/core-boundary.md` PR4 行)
   のため、C10 のゴールデン再生は対象外。C1 (`validate_config` / `plan_mirror_sync`) も
   ゴールデン生成・再生経路を持たない (`docs/difftest.md` §4 のとおり設定変更履歴は台帳に保存されない)。
+  同様に C11 (wake) と C12 (finalize / prune / 読み取り集計) も `docs/difftest.md` §0 の
+  比較対象外 (`check_ticks` は結果記録のみで予算・deadline と配送の成否/試行履歴が台帳に残らない、
+  prune / 読み取り CLI は台帳再生ケースを生成しない) であるため、ゴールデン再生の対象外。
 - `cue-core-adapter` の `validate_config` は `config` を `serde_json::value::RawValue`
   として受け取り、RFC 8259 数値文法に基づく専用パーサ (`parse_raw_config_value`) で
   `ConfigValue` へ変換することで、`serde_json` (`arbitrary_precision`) の
@@ -550,3 +569,11 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 | `stagnation_notice_is_not_candidate` | `c10_lean_stagnation_notice_is_not_candidate` |
 | `stagnation_only_never_fires` | `c10_lean_stagnation_only_never_fires` |
 | 境界例 (L180 / L185 / L189 / L194) | `c10_lean_boundary_examples` |
+
+### C11 / C12 (wake・finalize・prune・読み取り)
+
+- C11 現行実装: `app.py::run_wake_pass`、`app.py::_deliver_wake_run_inbox`、`app.py::_sanitize_wake_failure_reason`、`app.py::_format_wake_failure_reasons`。
+  形式モデル: `proofs/CheckRunner.lean` の `shouldSendWake` / `wakeDelivered` (`wake_requires_send`, `wake_stops_when_issue_fails_or_time_expires` → `wake::tests::c11_lean_should_send_wake_and_wake_delivered`)。
+  回収 (`(lane='todo' AND pane='' AND run='')` を満たさない全タスク・`notified_at` 不変)、候補順 (`COALESCE(last_wake_attempt_at, created_at)`, `fault` 先, `task_id`)、CB、予算打ち切りにはモデルがないため `docs/core-boundary.md` §5.3・§6 #4 および `app.py` を正とする。`stop_on_db_contention` による早期終了はグルー境界に留める。
+- C12 現行実装: `app.py::run_check_tick::_finalize_tick`、`app.py::prune_check_history`、`app.py::check_event_keys`、`app.py::check_list_data`、`app.py::check_status_data`。
+  形式モデルなし (`docs/core-boundary.md` §5.3)。X1 要件として `plan_finalize_tick` はフォールバック後の最終 `status` と `max(0.0, elapsed_sec)` を `otel` フィールドで返し、OTLP export 本体はグルーに残す。

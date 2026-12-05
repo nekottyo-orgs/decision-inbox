@@ -8,9 +8,11 @@ pub mod commit;
 pub mod config;
 pub mod due;
 pub mod events;
+pub mod finalize;
 pub mod mirror;
 pub mod stagnation;
 pub mod timestamp;
+pub mod wake;
 
 pub use commit::{
     classify_outcome, commit_check_run, excerpt_4k, find_open_task, has_open_fault, process_events,
@@ -35,6 +37,16 @@ pub use events::{
     parse_check_jsonl, CheckEvent, ParseError, CHECK_KEY_MAX_CHARS, CHECK_STDOUT_LIMIT,
     CHECK_TITLE_MAX_CHARS,
 };
+pub use finalize::{
+    aggregate_check_list, aggregate_check_status, aggregate_event_keys,
+    otel_duration_bucket_index, plan_finalize_tick, select_prune_targets, CheckListData,
+    CheckListItem, CheckListRow, CheckRunSummaryRow, CheckStatusData, CheckStatusInput,
+    ChecksDeferredSummary, EventKeyTaskRow, EventKeysResult, FinalizeError, FinalizeResultBody,
+    FinalizeTickDecision, FinalizeTickInput, FinalizeTickStatus, LatestCheckRun,
+    PruneBatchSelection, PruneRunRow, PruneTickRow, StatusCheckRow, StatusRecentTick,
+    StatusRunRow, StatusTickRow, TickFinalizeUpdate, TickOtelPoint, CHECK_LIST_FIELDS,
+    CHECK_PRUNE_BATCH, CHECK_RETENTION_DAYS, OTEL_DURATION_BUCKETS, STATUS_RECENT_WINDOW_SECONDS,
+};
 pub use mirror::{
     plan_checks_mirror_sync, ExistingCheckRow, MirrorCheckValues, MirrorError, MirrorOp,
 };
@@ -48,3 +60,14 @@ pub use stagnation::{
     TASK_LIMIT_REMAINING,
 };
 pub use timestamp::{parse_iso_ts, TimestampError};
+pub use wake::{
+    build_wake_body, evaluate_wake_pass, format_wake_failure_reasons, plan_wake_delivery,
+    prepare_wake_pass, sanitize_wake_failure_reason, select_wake_candidates,
+    select_wake_recoveries, should_send_wake, wake_delivered, WakeCandidate,
+    WakeCandidateSelection, WakeCandidateTransition, WakeCheckTaskRow, WakeDeliveryOutcome,
+    WakeDeliveryPlan, WakeError, WakeIssue, WakeIssueResult, WakePassDecision, WakePostIssuePlan,
+    WakePreparationPlan, WakeRecoveryItem, WakeRecoveryPlan, WakeTaskState,
+    CHECK_WAKE_CB_LIMIT, CHECK_WAKE_ITEM_TIMEOUT_SEC, CHECK_WAKE_PASS_BUDGET_SEC,
+    CHECK_WAKE_REASON_LOG_LIMIT, WAKE_LEGACY_UNKNOWN_OPTION_ERR,
+    WAKE_LEGACY_UNSUPPORTED_PERIODIC_ERR,
+};
