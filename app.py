@@ -2,6 +2,7 @@
 """Local decision inbox, using only the Python standard library."""
 import argparse
 import atexit
+import base64
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -2628,10 +2629,61 @@ CHECK_STAGNATION_MAX_THRESHOLD_SEC = (1 << 63) - 1
 CHECK_STAGNATION_ALLOWED_KEYS = frozenset({'enabled', 'threshold_seconds'})
 CHECK_STAGNATION_TITLE = '[task-stagnation] check 由来の todo タスクが滞留しています'
 CHECK_STAGNATION_DONE_WHEN = '滞留している check 由来の todo タスクを処理して done にする'
+CORE_ENGINE_KEYS = ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')
+CORE_ENGINE_VALUES = frozenset({'python', 'rust'})
+CHECK_ADAPTER_TIMEOUT_SEC = 30.0
+CHECK_ADAPTER_STDOUT_LIMIT = 64 * 1024 * 1024
+CHECK_ADAPTER_STDERR_LIMIT = 65536
 
 
 class CheckConfigError(Exception):
     """checkout 検査または checks.toml の検証失敗。tick 全体を config_error として止める。"""
+
+
+class CoreAdapterError(Exception):
+    """cue-core-adapter の呼び出し失敗・不正応答・ok=false 応答。"""
+
+
+def default_core_engine_config():
+    return {key: 'python' for key in CORE_ENGINE_KEYS}
+
+
+def parse_core_engine_config(raw):
+    """checks.toml の [core_engine] を厳密に検査する。省略時は全て python。"""
+    if raw is None:
+        return default_core_engine_config()
+    if not isinstance(raw, dict):
+        raise CheckConfigError('checks.toml の core_engine はテーブルである必要があります')
+    unknown_keys = set(raw) - set(CORE_ENGINE_KEYS)
+    if unknown_keys:
+        raise CheckConfigError(f'core_engine に未知の項目があります: {", ".join(sorted(unknown_keys))}')
+    result = default_core_engine_config()
+    for key, value in raw.items():
+        if type(value) is not str or value not in CORE_ENGINE_VALUES:
+            raise CheckConfigError(f'core_engine.{key} は "python" または "rust" である必要があります')
+        result[key] = value
+    return result
+
+
+def _validate_core_engine_arg(engine):
+    if engine not in CORE_ENGINE_VALUES:
+        raise ValueError(f'invalid core engine {engine!r}; expected "python" or "rust"')
+    return engine
+
+
+def load_core_engine_config(config_path):
+    """[core_engine] だけを読む軽量ローダ (git 検査なし)。失敗時は全て python に倒す。"""
+    if not config_path:
+        return default_core_engine_config()
+    try:
+        path = Path(config_path).expanduser()
+        raw_text = path.read_text(encoding='utf-8')
+        parsed = tomllib.loads(raw_text)
+        if not isinstance(parsed, dict):
+            return default_core_engine_config()
+        return parse_core_engine_config(parsed.get('core_engine'))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, CheckConfigError, ValueError, TypeError):
+        return default_core_engine_config()
 
 
 def parse_task_stagnation_config(raw):
@@ -2993,6 +3045,144 @@ def _run_subprocess_bounded(argv, *, cwd=None, env=None, timeout=5.0, kill_grace
         raise
 
 
+def resolve_core_adapter_path():
+    """cue-core-adapter バイナリのパスを解決する。"""
+    override = os.environ.get('DECISION_INBOX_CORE_ADAPTER')
+    if override:
+        return Path(override).expanduser()
+    return ROOT / 'cue-core-adapter'
+
+
+def _reject_adapter_json_constant(value):
+    raise ValueError(f'non-standard JSON constant: {value}')
+
+
+def _parse_adapter_finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f'non-finite JSON float: {token}')
+    return value
+
+
+def _write_stdin_pipe(stream, data, state):
+    try:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(data):
+            written = stream.write(view[offset:offset + 65536])
+            if written is None:
+                written = len(view[offset:offset + 65536])
+            offset += written
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError) as error:
+        state['error'] = error
+    finally:
+        with suppress(OSError, ValueError):
+            stream.close()
+
+
+def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC):
+    """cue-core-adapter を有界なプロセス寿命と出力上限で起動し、JSON 1 件をやり取りする。"""
+    try:
+        payload_bytes = json.dumps(
+            payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False,
+        ).encode('utf-8')
+    except (TypeError, ValueError) as error:
+        raise CoreAdapterError(f'failed to encode core adapter request: {error}') from error
+
+    adapter_path = resolve_core_adapter_path()
+    try:
+        process = subprocess.Popen(
+            [str(adapter_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except (OSError, ValueError) as error:
+        raise CoreAdapterError(f'failed to launch core adapter {adapter_path}: {error}') from error
+
+    in_state = {'error': None}
+    out_state = {'chunks': [], 'eof': False, 'error': False}
+    err_state = {'chunks': [], 'eof': False, 'error': False}
+    in_thread = threading.Thread(target=_write_stdin_pipe, args=(process.stdin, payload_bytes, in_state), daemon=True)
+    out_thread = threading.Thread(target=_drain_pipe, args=(process.stdout, CHECK_ADAPTER_STDOUT_LIMIT + 1, out_state), daemon=True)
+    err_thread = threading.Thread(target=_drain_pipe, args=(process.stderr, CHECK_ADAPTER_STDERR_LIMIT, err_state), daemon=True)
+    in_thread.start()
+    out_thread.start()
+    err_thread.start()
+
+    timeout_val = max(0.05, float(timeout))
+    real_deadline = time.monotonic() + timeout_val
+
+    def _cleanup_adapter_group(grace):
+        _terminate_process_group(process, grace)
+        for thread, stream in ((out_thread, process.stdout), (err_thread, process.stderr), (in_thread, process.stdin)):
+            if thread.is_alive():
+                thread.join(timeout=CHECK_DRAIN_JOIN_SEC)
+            with suppress(OSError, ValueError):
+                if stream is not None:
+                    stream.close()
+
+    try:
+        wait_rem = max(0.01, real_deadline - time.monotonic())
+        try:
+            process.wait(timeout=wait_rem)
+        except subprocess.TimeoutExpired as error:
+            _cleanup_adapter_group(0.5)
+            raise CoreAdapterError(f'core adapter timed out after {timeout_val:.2f}s') from error
+
+        for thread in (out_thread, err_thread, in_thread):
+            rem_join = max(0.05, min(CHECK_DRAIN_JOIN_SEC, real_deadline - time.monotonic()))
+            thread.join(timeout=rem_join)
+        if out_thread.is_alive() or err_thread.is_alive():
+            _cleanup_adapter_group(0.2)
+            raise CoreAdapterError('core adapter kept stdout/stderr open after process exit')
+    except CoreAdapterError:
+        raise
+    except BaseException:
+        _cleanup_adapter_group(CHECK_INTERRUPT_KILL_GRACE_SEC)
+        raise
+
+    raw_stdout = b''.join(out_state['chunks'])
+    raw_stderr = b''.join(err_state['chunks'])
+    if out_state['error'] or not out_state['eof']:
+        raise CoreAdapterError('failed to read complete stdout from core adapter')
+    if len(raw_stdout) > CHECK_ADAPTER_STDOUT_LIMIT:
+        raise CoreAdapterError('core adapter stdout exceeded size limit')
+    if process.returncode != 0:
+        detail = raw_stderr.decode('utf-8', errors='replace').strip()
+        raise CoreAdapterError(f'core adapter exited with code {process.returncode}: {detail or "no stderr"}')
+
+    try:
+        stdout_text = raw_stdout.decode('utf-8')
+        parsed = json.loads(
+            stdout_text,
+            parse_constant=_reject_adapter_json_constant,
+            parse_float=_parse_adapter_finite_float,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise CoreAdapterError(f'core adapter returned invalid JSON: {error}') from error
+
+    if not isinstance(parsed, dict):
+        raise CoreAdapterError('core adapter response must be a JSON object')
+
+    if op is not None:
+        if parsed.get('ok') is not True:
+            err_obj = parsed.get('error')
+            if isinstance(err_obj, dict):
+                msg = f"{err_obj.get('code', 'error')}: {err_obj.get('message', '')}"
+            else:
+                msg = repr(parsed)
+            raise CoreAdapterError(f'core adapter {op} failed: {msg}')
+        if parsed.get('op') != op:
+            raise CoreAdapterError(f'core adapter op mismatch: expected {op!r}, got {parsed.get("op")!r}')
+    else:
+        if parsed.get('ok') is False or not isinstance(parsed.get('outcome'), str):
+            raise CoreAdapterError(f'core adapter difftest run case failed: {parsed!r}')
+    return parsed
+
+
 def _run_git_checked(args, cwd, deadline, mono_fn):
     remaining = deadline - mono_fn()
     if remaining <= 0:
@@ -3006,7 +3196,7 @@ def _run_git_checked(args, cwd, deadline, mono_fn):
     return out.decode('utf-8', errors='replace')
 
 
-def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_timeout=CHECK_GIT_TIMEOUT_SEC):
+def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_timeout=CHECK_GIT_TIMEOUT_SEC, engine=None):
     """checkout の整合性 (main ブランチ・tracked clean・合計 5 秒上限) と checks.toml を全件検証する。"""
     path = Path(config_path).expanduser()
     if not path.is_file():
@@ -3038,15 +3228,83 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise CheckConfigError(f'checks.toml の読み込みに失敗しました: {error}') from None
 
+    c1_engine = engine
+    if c1_engine is None:
+        if (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get('core_engine'), dict)
+            and parsed['core_engine'].get('c1') == 'rust'
+        ):
+            c1_engine = 'rust'
+        else:
+            c1_engine = 'python'
+    else:
+        _validate_core_engine_arg(c1_engine)
+
+    if c1_engine == 'rust':
+        resolved_commands = {}
+        if isinstance(parsed, dict) and isinstance(parsed.get('checks'), list):
+            for entry in parsed['checks']:
+                if not isinstance(entry, dict):
+                    continue
+                cmd_raw = entry.get('command')
+                cmd_path = None
+                if isinstance(cmd_raw, str):
+                    if cmd_raw.strip() and '\x00' not in cmd_raw:
+                        cmd_path = cmd_raw
+                elif (
+                    isinstance(cmd_raw, list)
+                    and cmd_raw
+                    and all(isinstance(part, str) and '\x00' not in part for part in cmd_raw)
+                ):
+                    if cmd_raw[0].strip():
+                        cmd_path = cmd_raw[0]
+                if cmd_path is not None and cmd_path not in resolved_commands:
+                    candidate = Path(cmd_path) if os.path.isabs(cmd_path) else (config_dir / cmd_path)
+                    real_cmd = os.path.realpath(candidate)
+                    resolved_commands[cmd_path] = {
+                        'real_path': real_cmd,
+                        'is_file': os.path.isfile(real_cmd),
+                    }
+        try:
+            resp = _invoke_core_adapter(
+                {
+                    'op': 'validate_config',
+                    'config': parsed,
+                    'command_context': {
+                        'checkout_root': checkout_root,
+                        'resolved_commands': resolved_commands,
+                    },
+                },
+                op='validate_config',
+            )
+        except CoreAdapterError as error:
+            raise CheckConfigError(f'core adapter validate_config 失敗: {error}') from error
+
+        valid_flag = resp.get('valid')
+        if valid_flag is False:
+            err_obj = resp.get('error')
+            err_msg = err_obj.get('message') if isinstance(err_obj, dict) else None
+            raise CheckConfigError(err_msg or 'checks.toml の検証に失敗しました')
+        if valid_flag is not True:
+            raise CheckConfigError('validate_config の応答が不正です')
+        checks_val = resp.get('checks')
+        stag_val = resp.get('task_stagnation')
+        ce_val = resp.get('core_engine')
+        if not isinstance(checks_val, list) or not isinstance(stag_val, dict) or not isinstance(ce_val, dict):
+            raise CheckConfigError('validate_config の応答フィールドが不正です')
+        return checkout_root, config_dir, checks_val, stag_val, ce_val
+
     if not isinstance(parsed, dict):
         raise CheckConfigError('checks.toml の最上位はテーブルである必要があります')
-    unknown_top = set(parsed) - {'checks', 'task_stagnation'}
+    unknown_top = set(parsed) - {'checks', 'task_stagnation', 'core_engine'}
     if unknown_top:
         raise CheckConfigError(f'checks.toml に未知の最上位キーがあります: {", ".join(sorted(unknown_top))}')
     raw_checks = parsed.get('checks')
     if not isinstance(raw_checks, list):
         raise CheckConfigError('checks.toml には [[checks]] 配列が必要です')
     stagnation_cfg = parse_task_stagnation_config(parsed.get('task_stagnation'))
+    core_engine_cfg = parse_core_engine_config(parsed.get('core_engine'))
 
     validated = []
     seen_names = set()
@@ -3150,16 +3408,122 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             'toml_order': index,
         })
 
-    return checkout_root, config_dir, validated, stagnation_cfg
+    return checkout_root, config_dir, validated, stagnation_cfg, core_engine_cfg
 
 
-def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS):
+def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS, engine='python'):
     """check 由来の todo タスク (通知を除く) で最古の age が閾値を超えたら滞留通知を 1 件だけ保つ。
 
     無効設定・候補なし・閾値以内は何もしない。未完了の通知があれば新規起票せず内容だけ更新する。
     直近の通知が done になり threshold_seconds 未満しか経っていなければ起票しない (再通知の間隔)。
     通知そのもの (kind=stagnation) は候補から外し、自己を滞留と誤認しない。
     """
+    _validate_core_engine_arg(engine)
+    if engine == 'rust':
+        threshold = int(config['threshold_seconds'])
+        now_iso = _iso_utc(float(now_ts))
+        with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            candidates = [
+                {
+                    'task_id': row['task_id'],
+                    'kind': row['kind'],
+                    'lane': row['lane'],
+                    'created_at': row['created_at'],
+                }
+                for row in connection.execute(
+                    '''SELECT ct.task_id, ct.kind, t.lane, ct.created_at
+                       FROM check_tasks ct
+                       JOIN tasks t ON t.id = ct.task_id
+                       ORDER BY ct.created_at ASC, t.id ASC'''
+                )
+            ]
+            open_row = connection.execute(
+                '''SELECT t.id AS task_id, t.request, t.updated_at, ct.kind, t.lane
+                   FROM check_tasks ct
+                   JOIN tasks t ON t.id = ct.task_id
+                   WHERE ct.kind = ? AND t.lane != 'done'
+                   ORDER BY ct.created_at ASC, t.id ASC LIMIT 1''',
+                (CHECK_STAGNATION_KIND,),
+            ).fetchone()
+            open_notice = (
+                {
+                    'task_id': open_row['task_id'],
+                    'request': open_row['request'],
+                    'kind': open_row['kind'],
+                    'lane': open_row['lane'],
+                }
+                if open_row is not None
+                else None
+            )
+            last_done = connection.execute(
+                '''SELECT MAX(t.updated_at) AS done_at
+                   FROM check_tasks ct
+                   JOIN tasks t ON t.id = ct.task_id
+                   WHERE ct.kind = ? AND t.lane = 'done' ''',
+                (CHECK_STAGNATION_KIND,),
+            ).fetchone()
+            last_done_at = last_done['done_at'] if (last_done is not None and last_done['done_at']) else None
+
+            resp = _invoke_core_adapter(
+                {
+                    'op': 'detect_stagnation',
+                    'config': {'enabled': bool(config['enabled']), 'threshold_seconds': threshold},
+                    'now_ts': float(now_ts),
+                    'candidates': candidates,
+                    'open_notice': open_notice,
+                    'last_done_at': last_done_at,
+                },
+                op='detect_stagnation',
+            )
+            action = resp.get('action')
+            if action == 'disabled':
+                return {'action': 'disabled'}
+            if action == 'none':
+                out = {'action': 'none', 'reason': resp['reason']}
+                if resp.get('oldest_task_id') is not None:
+                    out['oldest_task_id'] = resp['oldest_task_id']
+                return out
+            if action == 'suppressed':
+                return {
+                    'action': 'suppressed',
+                    'reason': resp['reason'],
+                    'last_done_at': resp['last_done_at'],
+                    'oldest_task_id': resp['oldest_task_id'],
+                }
+            if action == 'updated':
+                if resp.get('request_changed'):
+                    connection.execute(
+                        'UPDATE tasks SET request=?, updated_at=? WHERE id=?',
+                        (resp['request'], timestamp_after(open_row['updated_at'], now_iso), resp['task_id']),
+                    )
+                return {
+                    'action': 'updated',
+                    'task_id': resp['task_id'],
+                    'oldest_task_id': resp['oldest_task_id'],
+                }
+            if action == 'created':
+                task = resp['task']
+                task_id = uuid.uuid4().hex
+                connection.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
+                       VALUES(?, ?, ?, '', '', '', ?, ?, NULL, ?, ?, '', ?, ?)''',
+                    (
+                        task_id, task['title'], task['request'], task['remaining'],
+                        task['lane'], now_iso, now_iso, task['task_kind'], task['done_when'],
+                    ),
+                )
+                connection.execute(
+                    '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
+                       VALUES(?, ?, ?, ?, ?, ?, NULL, NULL, ?)''',
+                    (
+                        task_id, task['check_name'], task['kind'], task['dedup_key'],
+                        task['skill'], int(task['needs_wake']), now_iso,
+                    ),
+                )
+                return {'action': 'created', 'task_id': task_id, 'oldest_task_id': resp['oldest_task_id']}
+            raise CoreAdapterError(f'detect_stagnation returned unexpected action {action!r}')
+
     if not config['enabled']:
         return {'action': 'disabled'}
     threshold = int(config['threshold_seconds'])
@@ -3251,11 +3615,76 @@ def detect_task_stagnation(db_path, now_ts, config, *, busy_timeout_ms=CHECK_COM
         return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest['task_id']}
 
 
-def sync_checks_mirror(db_path, checks_cfg, now_iso, *, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS):
+def sync_checks_mirror(db_path, checks_cfg, now_iso, *, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS, engine='python'):
     """TOML 定義を checks テーブルへ鏡同期する。TOML に無い定義は無効化し履歴を残す。
     command 変更または無効化時のみ fault_count を 0 に戻す (env / timeout のみの変更では戻さない)。"""
+    _validate_core_engine_arg(engine)
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
+        if engine == 'rust':
+            existing_rows = [
+                {
+                    'name': row['name'],
+                    'interval': row['interval'],
+                    'command': row['command'],
+                    'timeout': row['timeout'],
+                    'skill': row['skill'],
+                    'env': row['env'],
+                    'fault_threshold': row['fault_threshold'],
+                    'enabled': row['enabled'],
+                    'toml_order': row['toml_order'],
+                    'fault_count': row['fault_count'],
+                    'prev_command': row['prev_command'],
+                }
+                for row in connection.execute('SELECT * FROM checks')
+            ]
+            resp = _invoke_core_adapter(
+                {
+                    'op': 'plan_mirror_sync',
+                    'existing': existing_rows,
+                    'checks': checks_cfg,
+                },
+                op='plan_mirror_sync',
+            )
+            ops = resp.get('ops')
+            if not isinstance(ops, list):
+                raise CoreAdapterError('plan_mirror_sync returned non-list ops')
+            for op in ops:
+                action = op.get('action')
+                if action == 'insert':
+                    connection.execute(
+                        '''INSERT INTO checks(
+                               name, interval, command, timeout, skill, env, fault_threshold, enabled,
+                               toml_order, last_started, last_actual_started_at, last_outcome,
+                               fault_count, prev_command, updated_at)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)''',
+                        (
+                            op['name'], op['interval'], op['command'], op['timeout'], op['skill'],
+                            op['env'], op['fault_threshold'], 1 if op['enabled'] else 0,
+                            op['toml_order'], op['fault_count'], op['prev_command'], now_iso,
+                        ),
+                    )
+                elif action == 'update':
+                    connection.execute(
+                        '''UPDATE checks
+                           SET interval=?, command=?, timeout=?, skill=?, env=?, fault_threshold=?,
+                               enabled=?, toml_order=?, fault_count=?, prev_command=?, updated_at=?
+                           WHERE name=?''',
+                        (
+                            op['interval'], op['command'], op['timeout'], op['skill'], op['env'],
+                            op['fault_threshold'], 1 if op['enabled'] else 0, op['toml_order'],
+                            op['fault_count'], op['prev_command'], now_iso, op['name'],
+                        ),
+                    )
+                elif action == 'disable':
+                    connection.execute(
+                        'UPDATE checks SET enabled=?, fault_count=?, updated_at=? WHERE name=?',
+                        (1 if op['enabled'] else 0, op['fault_count'], now_iso, op['name']),
+                    )
+                else:
+                    raise CoreAdapterError(f'plan_mirror_sync returned unknown action {action!r}')
+            return
+
         existing = {row['name']: dict(row) for row in connection.execute('SELECT * FROM checks')}
         seen = set()
         for item in checks_cfg:
@@ -3324,11 +3753,55 @@ def check_due_info(row, tick_started_ts):
     return due, 2, False, ls_ts, la_ts
 
 
-def select_due_checks(db_path, checks_cfg, tick_started_ts):
+def select_due_checks(db_path, checks_cfg, tick_started_ts, *, engine='python'):
     """有効な check のうち tick_started_ts 時点で due なものを規定の実行順に並べて返す。"""
+    _validate_core_engine_arg(engine)
     cfg_by_name = {item['name']: item for item in checks_cfg}
     with _check_db(db_path) as connection:
         rows = [dict(row) for row in connection.execute('SELECT * FROM checks WHERE enabled=1')]
+
+    if engine == 'rust':
+        row_by_name = {row['name']: row for row in rows}
+        adapter_checks = []
+        for row in rows:
+            cfg = cfg_by_name.get(row['name'])
+            if cfg is None:
+                continue
+            adapter_checks.append({
+                'name': row['name'],
+                'interval': row['interval'],
+                'last_started': row['last_started'],
+                'last_actual_started_at': row['last_actual_started_at'],
+                'last_outcome': row['last_outcome'],
+                'toml_order': int(row['toml_order']),
+                'enabled': bool(row['enabled']),
+                'toml_enabled': bool(cfg['enabled']),
+            })
+        resp = _invoke_core_adapter(
+            {
+                'op': 'select_due',
+                'tick_started_ts': float(tick_started_ts),
+                'checks': adapter_checks,
+            },
+            op='select_due',
+        )
+        due_list = resp.get('due')
+        if not isinstance(due_list, list):
+            raise CoreAdapterError('select_due returned non-list due')
+        result = []
+        for item in due_list:
+            name = item['name']
+            row = row_by_name[name]
+            cfg = cfg_by_name[name]
+            result.append({
+                **cfg,
+                'clock_anomaly': bool(item['clock_anomaly']),
+                'last_started': row['last_started'],
+                'last_actual_started_at': row['last_actual_started_at'],
+                'last_outcome': row['last_outcome'],
+                'fault_count': row['fault_count'],
+            })
+        return result
 
     due_entries = []
     for row in rows:
@@ -3355,9 +3828,27 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts):
     return [entry for _, entry in due_entries]
 
 
-def parse_check_jsonl(raw_stdout):
+def parse_check_jsonl(raw_stdout, *, engine='python'):
     """stdout バイト列を DB 書き込み前に全行まとめて検証する。
     違反があれば (False, None)、正常なら (True, [(dedup_key, title, body), ...]) を返す。"""
+    _validate_core_engine_arg(engine)
+    if engine == 'rust':
+        bounded_stdout = raw_stdout[:CHECK_STDOUT_LIMIT + 1]
+        stdout_b64 = base64.b64encode(bounded_stdout).decode('ascii')
+        resp = _invoke_core_adapter(
+            {'op': 'parse_events', 'stdout_b64': stdout_b64},
+            op='parse_events',
+        )
+        valid_flag = resp.get('valid')
+        if valid_flag is False:
+            return False, None
+        if valid_flag is True:
+            raw_events = resp.get('events')
+            if not isinstance(raw_events, list):
+                raise CoreAdapterError('parse_events returned non-list events')
+            return True, [(ev['dedup_key'], ev['title'], ev['body']) for ev in raw_events]
+        raise CoreAdapterError('parse_events returned invalid response')
+
     if len(raw_stdout) > CHECK_STDOUT_LIMIT:
         return False, None
     try:
@@ -3575,13 +4066,184 @@ def _is_sqlite_retryable_contention(error):
     return 'locked' in msg or 'busy' in msg
 
 
+def _commit_check_run_rust(
+    db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
+    *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
+    busy_timeout_ms, c3_engine,
+):
+    stdout_excerpt = _excerpt_4k(raw_stdout)
+    stderr_excerpt = _excerpt_4k(raw_stderr)
+    clock_anomaly_int = 1 if chk['clock_anomaly'] else 0
+
+    if timed_out or aborted or exit_code != 0:
+        case_stdout = stdout_excerpt
+    elif c3_engine == 'python':
+        valid, events = parse_check_jsonl(raw_stdout, engine='python')
+        if not valid:
+            case_stdout = '{invalid'
+        else:
+            case_stdout = '\n'.join(
+                json.dumps(
+                    {**({'key': k} if k else {}), 'title': t, 'body': b},
+                    ensure_ascii=False,
+                )
+                for k, t, b in events
+            )
+    else:
+        if len(raw_stdout) <= CHECK_STDOUT_LIMIT:
+            try:
+                case_stdout = raw_stdout.decode('utf-8')
+            except UnicodeDecodeError:
+                parse_check_jsonl(raw_stdout, engine='rust')
+                case_stdout = '{invalid'
+        else:
+            parse_check_jsonl(raw_stdout, engine='rust')
+            case_stdout = '{invalid'
+
+    with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        cur_row = connection.execute(
+            'SELECT fault_count, fault_threshold FROM checks WHERE name=?',
+            (chk['name'],),
+        ).fetchone()
+        cur_fc = cur_row['fault_count'] if cur_row is not None else 0
+        threshold = cur_row['fault_threshold'] if cur_row is not None else chk['fault_threshold']
+        open_task_rows = [
+            dict(row)
+            for row in connection.execute(
+                '''SELECT ct.task_id, ct.check_name, ct.kind, ct.dedup_key, t.lane
+                   FROM check_tasks ct
+                   JOIN tasks t ON t.id = ct.task_id
+                   WHERE ct.check_name=? AND t.lane != 'done'
+                   ORDER BY ct.created_at ASC, ct.task_id ASC''',
+                (chk['name'],),
+            )
+        ]
+
+        decision = _invoke_core_adapter(
+            {
+                'schema': 1,
+                'tick': {'started_at': tick_started_iso},
+                'run': {
+                    'check_name': chk['name'],
+                    'started_at': actual_started_iso,
+                    'finished_at': finished_iso,
+                    'exit_code': exit_code,
+                    'aborted': bool(aborted),
+                    'stdout_excerpt': case_stdout,
+                    'stderr_excerpt': stderr_excerpt,
+                    'clock_anomaly': clock_anomaly_int,
+                    'fidelity': {'timed_out': bool(timed_out)},
+                },
+                'checks': [
+                    {
+                        'name': chk['name'],
+                        'skill': chk['skill'],
+                        'fault_threshold': int(threshold),
+                        'fault_count': int(cur_fc),
+                    }
+                ],
+                'open_tasks': open_task_rows,
+            },
+            op=None,
+        )
+
+        outcome = decision['outcome']
+        if outcome == 'aborted':
+            cursor = connection.execute(
+                '''INSERT INTO check_runs(
+                       tick_id, check_name, started_at, finished_at, exit_code, outcome,
+                       stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly)
+                   VALUES(?, ?, ?, ?, NULL, 'aborted', ?, ?, 0, ?)''',
+                (tick_id, chk['name'], actual_started_iso, finished_iso, stdout_excerpt, stderr_excerpt, clock_anomaly_int),
+            )
+            return {'run_id': cursor.lastrowid, 'outcome': 'aborted', 'events_deferred': 0, 'created_task_ids': []}
+
+        created_task_ids = []
+        fired_task_id_by_key = {}
+        for task in decision.get('tasks_created', ()):
+            task_id = uuid.uuid4().hex
+            connection.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
+                   VALUES(?, ?, ?, '', '', '', '', ?, NULL, ?, ?, '', ?, ?)''',
+                (task_id, task['title'], task['request'], task['lane'], finished_iso, finished_iso, task['task_kind'], task['done_when']),
+            )
+            connection.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
+                   VALUES(?, ?, ?, ?, ?, ?, NULL, NULL, ?)''',
+                (task_id, chk['name'], task['kind'], task['dedup_key'], task['skill'], int(task['needs_wake']), finished_iso),
+            )
+            created_task_ids.append(task_id)
+            if task['kind'] == 'event':
+                fired_task_id_by_key[task['dedup_key']] = task_id
+
+        open_event_id_by_key = {}
+        has_open_fault = False
+        for row in open_task_rows:
+            if row['kind'] == 'event' and row['dedup_key'] not in open_event_id_by_key:
+                open_event_id_by_key[row['dedup_key']] = row['task_id']
+            elif row['kind'] == 'fault' and row['dedup_key'] == '':
+                has_open_fault = True
+
+        run_events = []
+        for ev in decision.get('events', ()):
+            dk = ev['dedup_key']
+            if ev['outcome'] == 'fired':
+                run_events.append((dk, 'fired', fired_task_id_by_key[dk], None))
+            elif ev['outcome'] == 'suppressed':
+                run_events.append((dk, 'suppressed', None, open_event_id_by_key[dk]))
+            else:
+                raise CoreAdapterError(f'unexpected event outcome {ev["outcome"]!r}')
+
+        events_deferred = int(decision['events_deferred'])
+        fault_task_created = bool(decision['fault_task_created'])
+        if outcome in CHECK_SUCCESS_OUTCOMES:
+            new_fault_count = 0
+        elif fault_task_created or has_open_fault:
+            new_fault_count = 0
+        else:
+            new_fault_count = cur_fc + 1
+
+        cursor = connection.execute(
+            '''INSERT INTO check_runs(
+                   tick_id, check_name, started_at, finished_at, exit_code, outcome,
+                   stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (tick_id, chk['name'], actual_started_iso, finished_iso, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly_int),
+        )
+        run_id = cursor.lastrowid
+        if run_events:
+            connection.executemany(
+                'INSERT INTO check_run_events(run_id, dedup_key, outcome, task_id, suppressed_by_task_id) VALUES(?, ?, ?, ?, ?)',
+                [(run_id, dk, ev_out, tid, sup_id) for dk, ev_out, tid, sup_id in run_events],
+            )
+        connection.execute(
+            '''UPDATE checks
+               SET last_started=?, last_actual_started_at=?, last_outcome=?, fault_count=?, updated_at=?
+               WHERE name=?''',
+            (tick_started_iso, actual_started_iso, outcome, new_fault_count, finished_iso, chk['name']),
+        )
+        return {'run_id': run_id, 'outcome': outcome, 'events_deferred': events_deferred, 'created_task_ids': created_task_ids}
+
+
 def commit_check_run(
     db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
     *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
+    c3_engine='python', c4_c8_engine='python',
 ):
     """1 回の check 実行結果を 1 つの BEGIN IMMEDIATE トランザクションで確定する。
     aborted の場合は check_runs の INSERT のみを行い、checks の実行状態カラムは一切更新しない。"""
+    _validate_core_engine_arg(c3_engine)
+    _validate_core_engine_arg(c4_c8_engine)
+    if c4_c8_engine == 'rust':
+        return _commit_check_run_rust(
+            db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
+            exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
+            timed_out=timed_out, aborted=aborted,
+            busy_timeout_ms=busy_timeout_ms, c3_engine=c3_engine,
+        )
+
     stdout_excerpt = _excerpt_4k(raw_stdout)
     stderr_excerpt = _excerpt_4k(raw_stderr)
     clock_anomaly_int = 1 if chk['clock_anomaly'] else 0
@@ -3595,7 +4257,7 @@ def commit_check_run(
     elif exit_code != 0:
         pre_outcome = 'failed_exit'
     else:
-        valid, events = parse_check_jsonl(raw_stdout)
+        valid, events = parse_check_jsonl(raw_stdout, engine=c3_engine)
         pre_outcome = None if valid else 'failed_output'
 
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
@@ -3719,8 +4381,9 @@ def commit_check_run(
         return {'run_id': run_id, 'outcome': outcome, 'events_deferred': events_deferred, 'created_task_ids': created_task_ids}
 
 
-def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mono_fn):
+def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mono_fn, engine='python'):
     """窓口の run-inbox へ 1 件投入する (本文に非信頼テキストは混ぜない)。"""
+    _validate_core_engine_arg(engine)
     deadline = mono_fn() + timeout
     target_run = run_id_box[0]
     if not target_run:
@@ -3739,6 +4402,60 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
     rem = deadline - mono_fn()
     if rem <= 0:
         return False, 'issue-periodic timeout'
+
+    if engine == 'rust':
+        cand_payload = {
+            'task_id': candidate['task_id'],
+            'check_name': candidate['check_name'],
+            'kind': candidate['kind'],
+            'skill': candidate['skill'],
+        }
+        try:
+            plan1 = _invoke_core_adapter(
+                {'op': 'wake_plan_delivery', 'candidate': cand_payload, 'issue_result': None},
+                op='wake_plan_delivery',
+            )
+        except CoreAdapterError as error:
+            return False, f'core adapter error: {error}'
+        args = ['--run', target_run, '--req', candidate['task_id']]
+        automation_env = os.environ.copy()
+        automation_env.pop('HERDR_PANE_ID', None)
+        rc, _out, err, timed_out = _run_subprocess_bounded(
+            [run_inbox_bin, 'issue-periodic', *args, *plan1['issue_periodic_args'], plan1['issue_message']],
+            env=automation_env,
+            timeout=rem,
+            kill_grace=0.2,
+        )
+        rem_after = deadline - mono_fn()
+        try:
+            plan2 = _invoke_core_adapter(
+                {
+                    'op': 'wake_plan_delivery',
+                    'candidate': cand_payload,
+                    'issue_result': {
+                        'timed_out': bool(timed_out),
+                        'exit_code': rc,
+                        'stderr': err.decode('utf-8', errors='replace'),
+                        'remaining_after_issue': float(rem_after),
+                    },
+                },
+                op='wake_plan_delivery',
+            )
+        except CoreAdapterError as error:
+            return False, f'core adapter error: {error}'
+        post_issue = plan2.get('post_issue') or {}
+        if not post_issue.get('should_send'):
+            return False, post_issue.get('error') or 'wake_plan_delivery rejected send'
+        rc, _out, err, timed_out = _run_subprocess_bounded(
+            [run_inbox_bin, 'send', *args, *post_issue['send_periodic_args'], post_issue['send_message']],
+            env=automation_env,
+            timeout=rem_after,
+            kill_grace=0.2,
+        )
+        if timed_out or rc != 0:
+            return False, f"run-inbox send failed (rc={rc}): {err.decode('utf-8', errors='replace').strip()}"
+        return True, ''
+
     # 非信頼データ (title / body) は載せず、静的メタデータだけを発行と送信で揃える
     args = ['--run', target_run, '--req', candidate['task_id']]
     periodic = ['--periodic', 'check']
@@ -3793,7 +4510,18 @@ def _sanitize_wake_failure_reason(reason, limit=CHECK_WAKE_REASON_LOG_LIMIT):
     return text
 
 
-def _format_wake_failure_reasons(reasons):
+def _format_wake_failure_reasons(reasons, *, engine='python'):
+    _validate_core_engine_arg(engine)
+    if engine == 'rust':
+        resp = _invoke_core_adapter(
+            {
+                'op': 'wake_format_reasons',
+                'reasons': [str(r) for r in reasons],
+                'limit': CHECK_WAKE_REASON_LOG_LIMIT,
+            },
+            op='wake_format_reasons',
+        )
+        return resp['formatted']
     if not reasons:
         return ''
     return ' reasons=[' + '; '.join(_sanitize_wake_failure_reason(r) for r in reasons) + ']'
@@ -3809,6 +4537,7 @@ def run_wake_pass(
     failed_ids_out=None,
     delivery_enabled=True,
     failure_reasons_out=None,
+    engine='python',
 ):
     """1 回の wake パスを実行する。
     (1) I/O ループ前に回収 (claim 済み・終了済みの needs_wake=0) を無条件に一括 UPDATE。
@@ -3819,12 +4548,182 @@ def run_wake_pass(
     pass_deadline = mono_fn() + pass_budget_pos
     pass_real_deadline = time.monotonic() + pass_budget_pos
     skip = set(skip_task_ids or ())
+    _validate_core_engine_arg(engine)
 
     def _wake_db_busy_ms():
         rem = min(pass_deadline - mono_fn(), pass_real_deadline - time.monotonic())
         if rem <= 0:
             return 0
         return min(max(0, int(busy_timeout_ms)), int(rem * 1000))
+
+    if engine == 'rust':
+        rows_payload = []
+        try:
+            with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
+                connection.execute('BEGIN IMMEDIATE')
+                raw_rows = connection.execute(
+                    '''SELECT ct.task_id, ct.check_name, ct.kind, ct.dedup_key, ct.skill,
+                              ct.needs_wake, ct.notified_at, ct.last_wake_attempt_at, ct.created_at,
+                              t.lane AS task_lane, t.pane AS task_pane, t.run AS task_run
+                       FROM check_tasks ct
+                       LEFT JOIN tasks t ON t.id = ct.task_id'''
+                ).fetchall()
+                for row in raw_rows:
+                    task_obj = None
+                    if row['task_lane'] is not None:
+                        task_obj = {
+                            'lane': row['task_lane'],
+                            'pane': row['task_pane'],
+                            'run': row['task_run'],
+                        }
+                    rows_payload.append({
+                        'task_id': row['task_id'],
+                        'check_name': row['check_name'],
+                        'kind': row['kind'],
+                        'dedup_key': row['dedup_key'],
+                        'skill': row['skill'],
+                        'needs_wake': int(row['needs_wake']),
+                        'notified_at': row['notified_at'],
+                        'last_wake_attempt_at': row['last_wake_attempt_at'],
+                        'created_at': row['created_at'],
+                        'task': task_obj,
+                    })
+                try:
+                    prep = _invoke_core_adapter(
+                        {
+                            'op': 'wake_prepare',
+                            'rows': rows_payload,
+                            'skip_task_ids': list(skip),
+                            'delivery_enabled': bool(delivery_enabled),
+                        },
+                        op='wake_prepare',
+                    )
+                except CoreAdapterError as adapter_error:
+                    eligible_ids = {
+                        r['task_id']
+                        for r in rows_payload
+                        if r['needs_wake']
+                        and r['task_id'] not in skip
+                        and r['task'] is not None
+                        and r['task']['lane'] == 'todo'
+                        and r['task']['pane'] == ''
+                        and r['task']['run'] == ''
+                    }
+                    failed_ids = eligible_ids if eligible_ids else {'__wake_prepare__'}
+                    if failed_ids_out is not None:
+                        failed_ids_out.update(failed_ids)
+                    if failure_reasons_out is not None:
+                        failure_reasons_out.append(f'wake_prepare: {adapter_error}')
+                    return failed_ids, True, 0
+
+                recovery_ids = prep['recovery']['task_ids']
+                for tid in recovery_ids:
+                    connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
+        except sqlite3.Error as db_error:
+            if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
+                return set(), True, 0
+            raise
+
+        if not delivery_enabled:
+            return set(), False, 0
+
+        candidates = prep['candidates'] or []
+        outcomes = []
+        delivery_failed_ids = set()
+        delivery_reasons = []
+        consecutive_failures = 0
+        attempted = 0
+        run_id_box = [wake_run_id or os.environ.get('CUE_WAKE_RUN_ID') or None]
+        inbox_bin = run_inbox_bin or default_run_inbox_bin()
+
+        for candidate in candidates:
+            remaining = pass_deadline - mono_fn()
+            if remaining < item_timeout:
+                outcomes.append({
+                    'task_id': candidate['task_id'],
+                    'delivered': False,
+                    'attempt_at': None,
+                    'remaining_budget_sec': float(remaining),
+                })
+                break
+            attempted += 1
+            attempt_iso = now_iso_fn()
+            if deliver_fn is not None:
+                delivered = deliver_fn(candidate, item_timeout)
+                if isinstance(delivered, tuple):
+                    ok = bool(delivered[0])
+                    reason = str(delivered[1]) if len(delivered) > 1 and delivered[1] is not None else ''
+                else:
+                    ok = bool(delivered)
+                    reason = '' if ok else 'deliver_fn returned false'
+            else:
+                ok, reason = _deliver_wake_run_inbox(
+                    candidate, run_inbox_bin=inbox_bin, run_id_box=run_id_box,
+                    timeout=item_timeout, mono_fn=mono_fn, engine='rust',
+                )
+            outcomes.append({
+                'task_id': candidate['task_id'],
+                'delivered': bool(ok),
+                'attempt_at': attempt_iso,
+                'remaining_budget_sec': float(remaining),
+            })
+            if ok:
+                consecutive_failures = 0
+            else:
+                delivery_failed_ids.add(candidate['task_id'])
+                delivery_reasons.append(f"{candidate['task_id']}: {reason or 'unknown failure reason'}")
+                consecutive_failures += 1
+            if consecutive_failures >= cb_limit:
+                break
+
+        try:
+            decision = _invoke_core_adapter(
+                {
+                    'op': 'wake_evaluate_pass',
+                    'candidates': candidates,
+                    'outcomes': outcomes,
+                    'item_timeout_sec': float(item_timeout),
+                    'cb_limit': int(cb_limit),
+                },
+                op='wake_evaluate_pass',
+            )
+        except CoreAdapterError as adapter_error:
+            failed_ids = set(delivery_failed_ids)
+            if not failed_ids:
+                failed_ids = {'__wake_evaluate_pass__'}
+            if failed_ids_out is not None:
+                failed_ids_out.update(failed_ids)
+            if failure_reasons_out is not None:
+                failure_reasons_out.extend(delivery_reasons)
+                failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
+            return failed_ids, True, attempted
+
+        failed_ids = set(decision['failed_task_ids'])
+        if failed_ids_out is not None:
+            failed_ids_out.update(failed_ids)
+        if failure_reasons_out is not None:
+            failure_reasons_out.extend(delivery_reasons)
+
+        try:
+            with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
+                connection.execute('BEGIN IMMEDIATE')
+                for tr in decision['transitions']:
+                    if tr['delivered']:
+                        connection.execute(
+                            'UPDATE check_tasks SET needs_wake=?, notified_at=?, last_wake_attempt_at=? WHERE task_id=?',
+                            (int(tr['needs_wake']), tr['notified_at'], tr['last_wake_attempt_at'], tr['task_id']),
+                        )
+                    else:
+                        connection.execute(
+                            'UPDATE check_tasks SET last_wake_attempt_at=? WHERE task_id=?',
+                            (tr['last_wake_attempt_at'], tr['task_id']),
+                        )
+        except sqlite3.Error as db_error:
+            if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
+                return failed_ids, True, int(decision['attempted_count'])
+            raise
+
+        return failed_ids, bool(decision['truncated']), int(decision['attempted_count'])
 
     # 回収 (wake I/O ループの前に無条件で実行。notified_at は NULL のまま維持)
     try:
@@ -3935,6 +4834,7 @@ def _commit_check_run_with_retry(
     db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
     *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
     retry_deadline, mono_fn, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
+    c3_engine='python', c4_c8_engine='python',
 ):
     """SQLite の一時的な書き込み競合 (locked / busy) に対し、command を再実行せず残り budget 内で commit を再試行する。
     rem <= 0 では commit を試行しない (初回を含む)。各試行の busy timeout は残り時間で clamp する。
@@ -3955,11 +4855,16 @@ def _commit_check_run_with_retry(
             )
         attempt_busy_ms = min(max(0, int(busy_timeout_ms)), max(0, int(rem * 1000))) if rem > 0 else 0
         try:
+            commit_kwargs = {'busy_timeout_ms': attempt_busy_ms}
+            if c3_engine != 'python':
+                commit_kwargs['c3_engine'] = c3_engine
+            if c4_c8_engine != 'python':
+                commit_kwargs['c4_c8_engine'] = c4_c8_engine
             return commit_check_run(
                 db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
                 exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
                 timed_out=timed_out, aborted=aborted,
-                busy_timeout_ms=attempt_busy_ms,
+                **commit_kwargs,
             )
         except sqlite3.Error as db_error:
             if not _is_sqlite_retryable_contention(db_error):
@@ -3981,10 +4886,12 @@ def prune_check_history(
     db_path, current_tick_id, cutoff_iso, *,
     batch_size=CHECK_PRUNE_BATCH, deadline=None, mono_fn=time.monotonic,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
+    engine='python',
 ):
     """30 日を超えた check_runs / check_run_events / check_ticks を小さいバッチに分けて削除する。
     deadline が指定されている場合は残り budget 内のバッチのみ実行し、DB 待ちも残り budget 内に抑え、
     保持される run を持つ親 tick は削除しない。"""
+    _validate_core_engine_arg(engine)
     real_deadline = None
     first_mono = None
     if deadline is not None:
@@ -4012,13 +4919,31 @@ def prune_check_history(
         try:
             with _check_db(db_path, busy_timeout_ms=batch_busy_ms) as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                run_ids = [
-                    row['id']
-                    for row in connection.execute(
-                        'SELECT id FROM check_runs WHERE started_at < ? ORDER BY id LIMIT ?',
-                        (cutoff_iso, batch_size),
+                if engine == 'rust':
+                    runs_snapshot = [
+                        {'id': row['id'], 'tick_id': row['tick_id'], 'started_at': row['started_at']}
+                        for row in connection.execute('SELECT id, tick_id, started_at FROM check_runs')
+                    ]
+                    resp = _invoke_core_adapter(
+                        {
+                            'op': 'select_prune_targets',
+                            'cutoff_at': cutoff_iso,
+                            'current_tick_id': int(current_tick_id),
+                            'batch_size': int(batch_size),
+                            'runs': runs_snapshot,
+                            'ticks': [],
+                        },
+                        op='select_prune_targets',
                     )
-                ]
+                    run_ids = resp['run_ids']
+                else:
+                    run_ids = [
+                        row['id']
+                        for row in connection.execute(
+                            'SELECT id FROM check_runs WHERE started_at < ? ORDER BY id LIMIT ?',
+                            (cutoff_iso, batch_size),
+                        )
+                    ]
                 if not run_ids:
                     break
                 marks = ','.join('?' * len(run_ids))
@@ -4036,17 +4961,39 @@ def prune_check_history(
         try:
             with _check_db(db_path, busy_timeout_ms=batch_busy_ms) as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                tick_ids = [
-                    row['id']
-                    for row in connection.execute(
-                        '''SELECT id FROM check_ticks
-                           WHERE started_at < ?
-                             AND id != ?
-                             AND NOT EXISTS (SELECT 1 FROM check_runs WHERE check_runs.tick_id = check_ticks.id)
-                           ORDER BY id LIMIT ?''',
-                        (cutoff_iso, current_tick_id, batch_size),
+                if engine == 'rust':
+                    ticks_snapshot = [
+                        {'id': row['id'], 'started_at': row['started_at'], 'has_runs': bool(row['has_runs'])}
+                        for row in connection.execute(
+                            '''SELECT ct.id, ct.started_at,
+                                      EXISTS(SELECT 1 FROM check_runs cr WHERE cr.tick_id = ct.id) AS has_runs
+                               FROM check_ticks ct'''
+                        )
+                    ]
+                    resp = _invoke_core_adapter(
+                        {
+                            'op': 'select_prune_targets',
+                            'cutoff_at': cutoff_iso,
+                            'current_tick_id': int(current_tick_id),
+                            'batch_size': int(batch_size),
+                            'runs': [],
+                            'ticks': ticks_snapshot,
+                        },
+                        op='select_prune_targets',
                     )
-                ]
+                    tick_ids = resp['tick_ids']
+                else:
+                    tick_ids = [
+                        row['id']
+                        for row in connection.execute(
+                            '''SELECT id FROM check_ticks
+                               WHERE started_at < ?
+                                 AND id != ?
+                                 AND NOT EXISTS (SELECT 1 FROM check_runs WHERE check_runs.tick_id = check_ticks.id)
+                               ORDER BY id LIMIT ?''',
+                            (cutoff_iso, current_tick_id, batch_size),
+                        )
+                    ]
                 if not tick_ids:
                     break
                 marks = ','.join('?' * len(tick_ids))
@@ -4138,6 +5085,7 @@ def run_check_tick(
         all_failed = set()
         wake_failure_reasons = []
         any_wake_truncated = False
+        engine_cfg = load_core_engine_config(config_path)
 
         def _finalize_tick(status, exit_code, checks_deferred_val, *, error_msg=None, end_wake_skipped=False):
             nonlocal any_wake_truncated
@@ -4148,46 +5096,155 @@ def run_check_tick(
             result_status = status
             result_exit_code = exit_code
             result_error = error_msg
-            try:
-                with _check_db(db_path, busy_timeout_ms=finalize_busy_ms) as connection:
-                    connection.execute('BEGIN IMMEDIATE')
-                    unnotified = connection.execute('SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1').fetchone()[0]
-                    connection.execute(
-                        'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
-                        (finished_iso, status, len(all_failed), unnotified, checks_deferred_val, tick_id),
-                    )
-            except sqlite3.Error as db_error:
-                print(f'error: failed to finalize check tick {tick_id}: {db_error}', file=sys.stderr)
-                if result_status != 'config_error':
-                    result_status = 'failed'
-                    result_exit_code = 1
-                if result_error is None:
-                    result_error = str(db_error)
+            result_body = None
+            otel_status = None
+            otel_duration = None
+            end_wake_truncated = False
+            adapter_failed = False
 
-            if end_wake_skipped and (unnotified is None or unnotified > 0):
+            if engine_cfg['c12'] == 'rust':
+                try:
+                    with _check_db(db_path, busy_timeout_ms=finalize_busy_ms) as connection:
+                        connection.execute('BEGIN IMMEDIATE')
+                        unnotified = connection.execute('SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1').fetchone()[0]
+                        elapsed_sec = max(0.0, mono_fn() - mono_start)
+                        try:
+                            resp = _invoke_core_adapter(
+                                {
+                                    'op': 'finalize_tick',
+                                    'tick_id': tick_id,
+                                    'proposed_status': status,
+                                    'proposed_exit_code': exit_code,
+                                    'started_at': tick_started_iso,
+                                    'finished_at': finished_iso,
+                                    'checks_deferred': checks_deferred_val,
+                                    'wake_failed': len(all_failed),
+                                    'unnotified_tasks': unnotified,
+                                    'elapsed_sec': elapsed_sec,
+                                    'error_msg': error_msg,
+                                    'db_error': None,
+                                    'end_wake_skipped': bool(end_wake_skipped),
+                                },
+                                op='finalize_tick',
+                            )
+                        except CoreAdapterError as adapter_error:
+                            adapter_failed = True
+                            print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
+                            connection.execute(
+                                'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                                (finished_iso, 'failed', len(all_failed), unnotified, checks_deferred_val, tick_id),
+                            )
+                            result_status = 'failed'
+                            result_exit_code = 1
+                            result_error = f'{error_msg}; {adapter_error}' if error_msg is not None else str(adapter_error)
+                        else:
+                            tu = resp['tick_update']
+                            connection.execute(
+                                'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                                (tu['finished_at'], tu['status'], tu['wake_failed'], tu['unnotified_tasks'], tu['checks_deferred'], tu['tick_id']),
+                            )
+                            result_body = resp['result_body']
+                            result_status = result_body['status']
+                            result_exit_code = int(resp['exit_code'])
+                            result_error = result_body.get('error')
+                            end_wake_truncated = bool(resp['end_wake_truncated'])
+                            otel_status = resp['otel']['status']
+                            otel_duration = float(resp['otel']['duration_sec'])
+                except sqlite3.Error as db_error:
+                    print(f'error: failed to finalize check tick {tick_id}: {db_error}', file=sys.stderr)
+                    if not adapter_failed:
+                        try:
+                            resp = _invoke_core_adapter(
+                                {
+                                    'op': 'finalize_tick',
+                                    'tick_id': tick_id,
+                                    'proposed_status': status,
+                                    'proposed_exit_code': exit_code,
+                                    'started_at': tick_started_iso,
+                                    'finished_at': finished_iso,
+                                    'checks_deferred': checks_deferred_val,
+                                    'wake_failed': len(all_failed),
+                                    'unnotified_tasks': unnotified,
+                                    'elapsed_sec': max(0.0, mono_fn() - mono_start),
+                                    'error_msg': error_msg,
+                                    'db_error': str(db_error),
+                                    'end_wake_skipped': bool(end_wake_skipped),
+                                },
+                                op='finalize_tick',
+                            )
+                            result_body = resp['result_body']
+                            result_status = result_body['status']
+                            result_exit_code = int(resp['exit_code'])
+                            result_error = result_body.get('error')
+                            end_wake_truncated = bool(resp['end_wake_truncated'])
+                            otel_status = resp['otel']['status']
+                            otel_duration = float(resp['otel']['duration_sec'])
+                        except CoreAdapterError as adapter_error:
+                            print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
+                            result_status = 'failed'
+                            result_exit_code = 1
+                            result_error = f'{error_msg}; {db_error}; {adapter_error}' if error_msg is not None else f'{db_error}; {adapter_error}'
+                    else:
+                        if result_status != 'config_error':
+                            result_status = 'failed'
+                            result_exit_code = 1
+                        if result_error is None:
+                            result_error = str(db_error)
+            else:
+                try:
+                    with _check_db(db_path, busy_timeout_ms=finalize_busy_ms) as connection:
+                        connection.execute('BEGIN IMMEDIATE')
+                        unnotified = connection.execute('SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1').fetchone()[0]
+                        connection.execute(
+                            'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                            (finished_iso, status, len(all_failed), unnotified, checks_deferred_val, tick_id),
+                        )
+                except sqlite3.Error as db_error:
+                    print(f'error: failed to finalize check tick {tick_id}: {db_error}', file=sys.stderr)
+                    if result_status != 'config_error':
+                        result_status = 'failed'
+                        result_exit_code = 1
+                    if result_error is None:
+                        result_error = str(db_error)
+
+            if result_body is None:
+                if end_wake_skipped and (unnotified is None or unnotified > 0):
+                    end_wake_truncated = True
+                result_body = {
+                    'tick_id': tick_id, 'status': result_status, 'started_at': tick_started_iso,
+                    'finished_at': finished_iso, 'wake_failed': len(all_failed),
+                    'unnotified_tasks': unnotified, 'checks_deferred': checks_deferred_val,
+                }
+                if result_error is not None:
+                    result_body['error'] = result_error
+                otel_status = result_status
+                otel_duration = max(0.0, mono_fn() - mono_start)
+
+            if end_wake_truncated:
                 any_wake_truncated = True
 
             if wake_enabled and (all_failed or any_wake_truncated):
+                if engine_cfg['c11'] == 'rust':
+                    try:
+                        formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons, engine='rust')
+                    except CoreAdapterError as adapter_error:
+                        formatted_reasons = ' reasons=[' + _sanitize_wake_failure_reason(f'wake_format_reasons failed: {adapter_error}') + ']'
+                else:
+                    formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
                 print(
                     f'warning: check tick wake issue (wake_failed={len(all_failed)}, truncated={any_wake_truncated}, unnotified={unnotified})'
-                    f'{_format_wake_failure_reasons(wake_failure_reasons)}',
+                    f'{formatted_reasons}',
                     file=sys.stderr,
                 )
 
-            result_body = {
-                'tick_id': tick_id, 'status': result_status, 'started_at': tick_started_iso,
-                'finished_at': finished_iso, 'wake_failed': len(all_failed),
-                'unnotified_tasks': unnotified, 'checks_deferred': checks_deferred_val,
-            }
-            if result_error is not None:
-                result_body['error'] = result_error
             if otel.enabled:
-                otel.record_counter('cue.tick.runs', 1, {'status': result_status})
-                otel.record_histogram('cue.tick.duration', max(0.0, mono_fn() - mono_start), {'status': result_status}, unit='s')
+                otel.record_counter('cue.tick.runs', 1, {'status': otel_status})
+                otel.record_histogram('cue.tick.duration', otel_duration, {'status': otel_status}, unit='s')
             return result_body, result_exit_code
 
         # (3) tick 開始時 wake (config 検査より前に行う)
         try:
+            start_wake_kwargs = {'engine': 'rust'} if engine_cfg['c11'] == 'rust' else {}
             start_failed, start_truncated, _ = run_wake_pass(
                 db_path, now_iso_fn=now_iso_fn, mono_fn=mono_fn,
                 run_inbox_bin=run_inbox_bin, wake_run_id=wake_run_id,
@@ -4197,6 +5254,7 @@ def run_check_tick(
                 failed_ids_out=all_failed,
                 delivery_enabled=wake_enabled,
                 failure_reasons_out=wake_failure_reasons,
+                **start_wake_kwargs,
             )
         except sqlite3.Error as db_error:
             any_wake_truncated = True
@@ -4210,7 +5268,11 @@ def run_check_tick(
         try:
             if not config_path:
                 raise CheckConfigError('--config または CUE_CHECKS_CONFIG を指定してください')
-            _checkout_root, config_dir, checks_cfg, stagnation_cfg = load_and_validate_checks_config(config_path, mono_fn=mono_fn)
+            loaded_cfg = load_and_validate_checks_config(config_path, mono_fn=mono_fn)
+            if len(loaded_cfg) == 4:
+                _checkout_root, config_dir, checks_cfg, stagnation_cfg = loaded_cfg
+            else:
+                _checkout_root, config_dir, checks_cfg, stagnation_cfg, engine_cfg = loaded_cfg
         except CheckConfigError as error:
             # config_error: (5)〜(8) を飛ばし、(9) は必ず実行
             print(f'error: check tick config_error: {error}', file=sys.stderr)
@@ -4231,17 +5293,29 @@ def run_check_tick(
             return tick_result
         mirror_busy_ms = min(max(0, int(commit_busy_timeout_ms)), max(0, int(mirror_rem * 1000)))
         try:
+            sync_kwargs = {'engine': 'rust'} if engine_cfg['c1'] == 'rust' else {}
             sync_checks_mirror(
                 db_path, checks_cfg, now_iso_fn(),
                 busy_timeout_ms=mirror_busy_ms,
+                **sync_kwargs,
             )
         except sqlite3.Error as db_error:
             print(f'error: failed to sync checks mirror for check tick {tick_id}: {db_error}', file=sys.stderr)
             tick_result = _finalize_tick('failed', 1, None, error_msg=str(db_error))
             return tick_result
+        except CoreAdapterError as adapter_error:
+            print(f'error: failed to sync checks mirror for check tick {tick_id}: {adapter_error}', file=sys.stderr)
+            _finalize_tick('failed', 1, None, error_msg=str(adapter_error))
+            raise
 
         # (6) due な check の実行
-        due_checks = select_due_checks(db_path, checks_cfg, tick_started_ts)
+        try:
+            select_kwargs = {'engine': 'rust'} if engine_cfg['c2'] == 'rust' else {}
+            due_checks = select_due_checks(db_path, checks_cfg, tick_started_ts, **select_kwargs)
+        except CoreAdapterError as adapter_error:
+            print(f'error: failed to select due checks for check tick {tick_id}: {adapter_error}', file=sys.stderr)
+            _finalize_tick('failed', 1, None, error_msg=str(adapter_error))
+            raise
         work_budget = max(0.0, end_work_deadline - mono_start)
         effective_commit_reserve = (
             min(CHECK_COMMIT_RESERVE_SEC, work_budget * 0.1)
@@ -4292,12 +5366,18 @@ def run_check_tick(
                 cmd_duration = max(0.0, mono_fn() - cmd_mono_start) if otel.enabled else None
                 finished_run_iso = now_iso_fn()
                 try:
+                    retry_kwargs = {}
+                    if engine_cfg['c3'] != 'python':
+                        retry_kwargs['c3_engine'] = engine_cfg['c3']
+                    if engine_cfg['c4_c8'] != 'python':
+                        retry_kwargs['c4_c8_engine'] = engine_cfg['c4_c8']
                     run_result = _commit_check_run_with_retry(
                         db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_run_iso,
                         exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
                         timed_out=timed_out, aborted=aborted,
                         retry_deadline=end_work_deadline, mono_fn=mono_fn,
                         busy_timeout_ms=commit_busy_timeout_ms,
+                        **retry_kwargs,
                     )
                 except sqlite3.Error as db_error:
                     if otel.enabled:
@@ -4307,6 +5387,13 @@ def run_check_tick(
                     tick_status = 'failed'
                     tick_exit_code = 1
                     break
+                except CoreAdapterError as adapter_error:
+                    if otel.enabled:
+                        otel.record_histogram('cue.check.duration', cmd_duration, {'check': chk['name']}, unit='s')
+                    print(f"error: failed to commit check run {chk['name']!r}: {adapter_error}", file=sys.stderr)
+                    checks_deferred += len(due_checks) - idx - 1
+                    _finalize_tick('failed', 1, checks_deferred, error_msg=str(adapter_error))
+                    raise
 
                 if otel.enabled:
                     otel.record_counter('cue.check.runs', 1, {'check': chk['name'], 'outcome': run_result['outcome']})
@@ -4333,17 +5420,19 @@ def run_check_tick(
                     max(0, int(commit_busy_timeout_ms)), max(0, int(stagnation_rem * 1000)),
                 )
                 try:
+                    stag_kwargs = {'engine': 'rust'} if engine_cfg['c10'] == 'rust' else {}
                     stagnation_result = detect_task_stagnation(
                         db_path, tick_started_ts, stagnation_cfg,
                         busy_timeout_ms=stagnation_busy_ms,
+                        **stag_kwargs,
                     )
                     if otel.enabled and isinstance(stagnation_result, dict) and stagnation_result.get('action') == 'created':
                         otel.record_counter('cue.tasks.created', 1, {'kind': 'monitor', 'source': 'stagnation'})
-                except sqlite3.Error as db_error:
+                except (sqlite3.Error, CoreAdapterError) as err:
                     # 任意の検出失敗で、確定済み check タスクの終了時 wake まで落とさない。
                     # 失敗は tick の最終 status に残す。
-                    print(f'error: failed to detect task stagnation for check tick {tick_id}: {db_error}', file=sys.stderr)
-                    stagnation_failed = str(db_error)
+                    print(f'error: failed to detect task stagnation for check tick {tick_id}: {err}', file=sys.stderr)
+                    stagnation_failed = str(err)
 
         # (7) tick 終了時 wake と (8) prune (step (6) が aborted / failed の場合は飛ばす。
         # end 側の任意作業は tick の残り budget (finalize 予約を除く) 内に制限する)
@@ -4352,6 +5441,7 @@ def run_check_tick(
             remaining_for_end = max(0.0, end_work_deadline - mono_fn())
             if remaining_for_end > 0:
                 end_wake_budget = min(wake_pass_budget, remaining_for_end)
+                end_wake_kwargs = {'engine': 'rust'} if engine_cfg['c11'] == 'rust' else {}
                 end_failed, end_truncated, _ = run_wake_pass(
                     db_path, now_iso_fn=now_iso_fn, mono_fn=mono_fn,
                     run_inbox_bin=run_inbox_bin, wake_run_id=wake_run_id,
@@ -4362,6 +5452,7 @@ def run_check_tick(
                     stop_on_db_contention=True,
                     delivery_enabled=wake_enabled,
                     failure_reasons_out=wake_failure_reasons,
+                    **end_wake_kwargs,
                 )
                 all_failed |= end_failed
                 any_wake_truncated = any_wake_truncated or end_truncated
@@ -4370,10 +5461,17 @@ def run_check_tick(
 
             if mono_fn() < end_work_deadline:
                 cutoff_iso = _iso_utc(tick_started_ts - CHECK_RETENTION_DAYS * 86400)
-                prune_check_history(
-                    db_path, tick_id, cutoff_iso,
-                    deadline=end_work_deadline, mono_fn=mono_fn,
-                )
+                try:
+                    prune_kwargs = {'engine': 'rust'} if engine_cfg['c12'] == 'rust' else {}
+                    prune_check_history(
+                        db_path, tick_id, cutoff_iso,
+                        deadline=end_work_deadline, mono_fn=mono_fn,
+                        **prune_kwargs,
+                    )
+                except CoreAdapterError as adapter_error:
+                    print(f'error: failed to prune check history for check tick {tick_id}: {adapter_error}', file=sys.stderr)
+                    _finalize_tick('failed', 1, checks_deferred, end_wake_skipped=end_wake_skipped_by_budget, error_msg=str(adapter_error))
+                    raise
 
         if stagnation_failed is not None and tick_status == 'ok':
             tick_status = 'failed'
@@ -4416,8 +5514,36 @@ def _table_exists(connection, name):
     return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def check_event_keys(db_path, check_name, keys):
+def check_event_keys(db_path, check_name, keys, *, engine='python'):
+    _validate_core_engine_arg(engine)
     with _check_readonly_db(db_path) as connection:
+        if engine == 'rust':
+            if connection is None:
+                check_tasks = None
+            else:
+                connection.execute('BEGIN')
+                if not _table_exists(connection, 'check_tasks'):
+                    check_tasks = None
+                else:
+                    check_tasks = [
+                        {
+                            'check_name': row['check_name'],
+                            'kind': row['kind'],
+                            'dedup_key': row['dedup_key'],
+                        }
+                        for row in connection.execute('SELECT check_name, kind, dedup_key FROM check_tasks')
+                    ]
+            resp = _invoke_core_adapter(
+                {
+                    'op': 'check_event_keys',
+                    'check_name': check_name,
+                    'keys': list(keys),
+                    'check_tasks': check_tasks,
+                },
+                op='check_event_keys',
+            )
+            return resp['keys']
+
         if connection is None:
             return []
         connection.execute('BEGIN')
@@ -4460,13 +5586,66 @@ CHECK_LIST_FIELDS = (
 )
 
 
-def check_list_data(db_path, *, include_diagnostics=False):
+def check_list_data(db_path, *, include_diagnostics=False, engine='python'):
     """Board が表示する項目だけを返す。env などの内部 mirror 設定は公開しない。
 
     CLI の `check list` は include_diagnostics=True で故障回数も返し、故障の診断表示を保つ。
     HTTP API の既定の戻り値には含めない。
     """
+    _validate_core_engine_arg(engine)
     with _check_readonly_db(db_path) as connection:
+        if engine == 'rust':
+            if connection is None:
+                checks_rows = None
+                run_rows = None
+            else:
+                connection.execute('BEGIN')
+                if _table_exists(connection, 'checks'):
+                    checks_rows = [
+                        {
+                            'name': row['name'],
+                            'enabled': row['enabled'],
+                            'interval': row['interval'],
+                            'command': row['command'],
+                            'skill': row['skill'],
+                            'timeout': row['timeout'],
+                            'fault_threshold': row['fault_threshold'],
+                            'fault_count': row['fault_count'],
+                            'toml_order': row['toml_order'],
+                        }
+                        for row in connection.execute(
+                            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold, fault_count, toml_order FROM checks'
+                        )
+                    ]
+                else:
+                    checks_rows = None
+                if _table_exists(connection, 'check_runs'):
+                    run_rows = [
+                        {
+                            'id': row['id'],
+                            'check_name': row['check_name'],
+                            'started_at': row['started_at'],
+                            'finished_at': row['finished_at'],
+                            'exit_code': row['exit_code'],
+                            'outcome': row['outcome'],
+                        }
+                        for row in connection.execute(
+                            'SELECT id, check_name, started_at, finished_at, exit_code, outcome FROM check_runs'
+                        )
+                    ]
+                else:
+                    run_rows = None
+            resp = _invoke_core_adapter(
+                {
+                    'op': 'check_list_data',
+                    'include_diagnostics': bool(include_diagnostics),
+                    'checks': checks_rows,
+                    'check_runs': run_rows,
+                },
+                op='check_list_data',
+            )
+            return {'checks': resp['checks']}
+
         if connection is None:
             return {'checks': []}
         connection.execute('BEGIN')
@@ -4510,9 +5689,96 @@ def format_check_list(data):
     return '\n'.join(lines)
 
 
-def check_status_data(db_path, *, limit=20, now_fn=None):
+def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
+    _validate_core_engine_arg(engine)
     env_now = _parse_check_now_env() if now_fn is None else None
     now_ts = float(now_fn()) if now_fn is not None else (env_now if env_now is not None else time.time())
+    if engine == 'rust':
+        with _check_readonly_db(db_path) as connection:
+            if connection is None:
+                check_ticks = None
+                unnotified_tasks = None
+                check_runs = None
+                checks_rows = None
+            else:
+                connection.execute('BEGIN')
+                if _table_exists(connection, 'check_ticks'):
+                    tick_columns = {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}
+                    wake_disabled_col = 'wake_disabled' if 'wake_disabled' in tick_columns else '0 AS wake_disabled'
+                    check_ticks = [
+                        {
+                            'id': row['id'],
+                            'started_at': row['started_at'],
+                            'finished_at': row['finished_at'],
+                            'status': row['status'],
+                            'wake_failed': row['wake_failed'],
+                            'unnotified_tasks': row['unnotified_tasks'],
+                            'checks_deferred': row['checks_deferred'],
+                            'wake_disabled': row['wake_disabled'],
+                        }
+                        for row in connection.execute(
+                            f'SELECT id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, {wake_disabled_col} FROM check_ticks'
+                        )
+                    ]
+                else:
+                    check_ticks = None
+                if _table_exists(connection, 'check_tasks'):
+                    unnotified_tasks = connection.execute(
+                        'SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1'
+                    ).fetchone()[0]
+                else:
+                    unnotified_tasks = None
+                if _table_exists(connection, 'check_runs'):
+                    check_runs = [
+                        {
+                            'started_at': row['started_at'],
+                            'events_deferred': row['events_deferred'],
+                        }
+                        for row in connection.execute('SELECT started_at, events_deferred FROM check_runs')
+                    ]
+                else:
+                    check_runs = None
+                if _table_exists(connection, 'checks'):
+                    checks_rows = [
+                        {
+                            'name': row['name'],
+                            'enabled': row['enabled'],
+                            'interval': row['interval'],
+                            'last_started': row['last_started'],
+                            'last_actual_started_at': row['last_actual_started_at'],
+                            'last_outcome': row['last_outcome'],
+                        }
+                        for row in connection.execute(
+                            'SELECT name, enabled, interval, last_started, last_actual_started_at, last_outcome FROM checks'
+                        )
+                    ]
+                else:
+                    checks_rows = None
+        resp = _invoke_core_adapter(
+            {
+                'op': 'check_status_data',
+                'now_ts': now_ts,
+                'limit': int(limit),
+                'check_ticks': check_ticks,
+                'unnotified_tasks': unnotified_tasks,
+                'check_runs': check_runs,
+                'checks': checks_rows,
+            },
+            op='check_status_data',
+        )
+        return {
+            'last_ok_tick_at': resp['last_ok_tick_at'],
+            'recent_ticks': resp['recent_ticks'],
+            'running_leftover_count': resp['running_leftover_count'],
+            'running_in_progress_count': resp['running_in_progress_count'],
+            'unnotified_tasks': resp['unnotified_tasks'],
+            'last_completed_wake_failed': resp['last_completed_wake_failed'],
+            'checks_deferred_24h': resp['checks_deferred_24h'],
+            'events_deferred_24h': resp['events_deferred_24h'],
+            'max_overdue_sec': resp['max_overdue_sec'],
+            'max_overdue_check': resp['max_overdue_check'],
+        }
+
     cutoff_24h = _iso_utc(now_ts - 86400)
 
     empty = {
@@ -4848,7 +6114,8 @@ def main(argv=None):
                 print(json.dumps(result, ensure_ascii=False))
                 return exit_code
             if args.check_command == 'list':
-                data = check_list_data(args.db, include_diagnostics=True)
+                c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
+                data = check_list_data(args.db, include_diagnostics=True, engine=c12_engine)
                 print(json.dumps(data, ensure_ascii=False) if args.json else format_check_list(data))
                 return 0
             if args.check_command == 'event-keys':
@@ -4860,11 +6127,13 @@ def main(argv=None):
                     keys = None
                 if not isinstance(keys, list) or any(not isinstance(key, str) or not CHECK_KEY_RE.fullmatch(key) for key in keys):
                     raise AppError(400, '標準入力にはイベントキーの JSON 配列を指定してください')
-                print(json.dumps(check_event_keys(args.db, args.check, keys)))
+                c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
+                print(json.dumps(check_event_keys(args.db, args.check, keys, engine=c12_engine)))
                 return 0
             if args.limit < 1:
                 raise AppError(400, '--limit は 1 以上の整数を指定してください')
-            data = check_status_data(args.db, limit=args.limit)
+            c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
+            data = check_status_data(args.db, limit=args.limit, engine=c12_engine)
             print(json.dumps(data, ensure_ascii=False) if args.json else format_check_status(data))
             return 0
         if args.command == 'tui':
@@ -4987,8 +6256,8 @@ def main(argv=None):
                 unlink_temp(args.token_file, 'token ファイル')
         print(json.dumps(result, ensure_ascii=False))
         return 0
-    except (AppError, sqlite3.Error, OSError) as error:
-        message = str(error) if isinstance(error, AppError) else 'データの読み書きに失敗しました'
+    except (AppError, CoreAdapterError, sqlite3.Error, OSError) as error:
+        message = str(error) if isinstance(error, (AppError, CoreAdapterError)) else 'データの読み書きに失敗しました'
         print(json.dumps({'error': message}, ensure_ascii=False), file=sys.stderr)
         # 競合 (reconcile-lane の比較条件の不一致) だけ 3 にし、task 無しなどの 1 と呼び手が分けられるようにする (2 は argparse)
         return 3 if isinstance(error, LaneConflict) else 1

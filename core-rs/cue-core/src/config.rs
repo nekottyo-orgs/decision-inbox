@@ -43,8 +43,15 @@ pub const CHECK_ALLOWED_KEYS: [&str; 8] = [
 /// Allowed keys on `[task_stagnation]` (`app.py::CHECK_STAGNATION_ALLOWED_KEYS`).
 pub const CHECK_STAGNATION_ALLOWED_KEYS: [&str; 2] = ["enabled", "threshold_seconds"];
 
+/// Allowed keys on `[core_engine]` (`app.py::CORE_ENGINE_KEYS`).
+pub const CORE_ENGINE_ALLOWED_KEYS: [&str; 7] =
+    ["c1", "c2", "c3", "c4_c8", "c10", "c11", "c12"];
+
+/// Allowed engine values in `[core_engine]` (`app.py::CORE_ENGINE_VALUES`).
+pub const CORE_ENGINE_ALLOWED_VALUES: [&str; 2] = ["python", "rust"];
+
 /// Allowed top-level keys in `checks.toml`.
-pub const TOP_LEVEL_ALLOWED_KEYS: [&str; 2] = ["checks", "task_stagnation"];
+pub const TOP_LEVEL_ALLOWED_KEYS: [&str; 3] = ["checks", "task_stagnation", "core_engine"];
 
 /// Pure snapshot value tree representing a parsed `checks.toml` document.
 ///
@@ -145,6 +152,32 @@ impl Default for TaskStagnationConfig {
     }
 }
 
+/// Validated `[core_engine]` configuration (`app.py::parse_core_engine_config`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreEngineConfig {
+    pub c1: String,
+    pub c2: String,
+    pub c3: String,
+    pub c4_c8: String,
+    pub c10: String,
+    pub c11: String,
+    pub c12: String,
+}
+
+impl Default for CoreEngineConfig {
+    fn default() -> Self {
+        Self {
+            c1: "python".to_string(),
+            c2: "python".to_string(),
+            c3: "python".to_string(),
+            c4_c8: "python".to_string(),
+            c10: "python".to_string(),
+            c11: "python".to_string(),
+            c12: "python".to_string(),
+        }
+    }
+}
+
 /// Validated single `[[checks]]` entry matching `app.py::load_and_validate_checks_config`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedCheck {
@@ -166,6 +199,7 @@ pub struct ValidatedCheck {
 pub struct ValidatedChecksConfig {
     pub checks: Vec<ValidatedCheck>,
     pub task_stagnation: TaskStagnationConfig,
+    pub core_engine: CoreEngineConfig,
 }
 
 /// Policy rejection reasons for C1 configuration validation.
@@ -179,6 +213,9 @@ pub enum ConfigError {
     UnknownTaskStagnationKey { keys: Vec<String> },
     InvalidTaskStagnationEnabled,
     InvalidTaskStagnationThreshold,
+    CoreEngineNotATable,
+    UnknownCoreEngineKey { keys: Vec<String> },
+    InvalidCoreEngineValue { key: String },
     CheckNotATable { index: usize },
     UnknownCheckKey { index: usize, keys: Vec<String> },
     InvalidCheckName { index: usize },
@@ -208,6 +245,9 @@ impl ConfigError {
             ConfigError::UnknownTaskStagnationKey { .. } => "unknown_task_stagnation_key",
             ConfigError::InvalidTaskStagnationEnabled => "invalid_task_stagnation_enabled",
             ConfigError::InvalidTaskStagnationThreshold => "invalid_task_stagnation_threshold",
+            ConfigError::CoreEngineNotATable => "invalid_core_engine",
+            ConfigError::UnknownCoreEngineKey { .. } => "unknown_core_engine_key",
+            ConfigError::InvalidCoreEngineValue { .. } => "invalid_core_engine_value",
             ConfigError::CheckNotATable { .. } => "check_not_a_table",
             ConfigError::UnknownCheckKey { .. } => "unknown_check_key",
             ConfigError::InvalidCheckName { .. } => "invalid_check_name",
@@ -255,6 +295,15 @@ impl fmt::Display for ConfigError {
                 f,
                 "task_stagnation.threshold_seconds must be an integer in 1..={CHECK_STAGNATION_MAX_THRESHOLD_SEC}"
             ),
+            ConfigError::CoreEngineNotATable => {
+                write!(f, "checks.toml core_engine must be a table")
+            }
+            ConfigError::UnknownCoreEngineKey { keys } => {
+                write!(f, "unknown keys in core_engine: {}", keys.join(", "))
+            }
+            ConfigError::InvalidCoreEngineValue { key } => {
+                write!(f, "core_engine.{key} must be \"python\" or \"rust\"")
+            }
             ConfigError::CheckNotATable { index } => {
                 write!(f, "checks[{index}] must be a table")
             }
@@ -348,6 +397,47 @@ pub fn parse_task_stagnation_config(
     })
 }
 
+/// Validate `[core_engine]` section (`app.py::parse_core_engine_config`).
+pub fn parse_core_engine_config(raw: Option<&ConfigValue>) -> Result<CoreEngineConfig, ConfigError> {
+    let raw = match raw {
+        None | Some(ConfigValue::Null) => return Ok(CoreEngineConfig::default()),
+        Some(value) => value,
+    };
+
+    let table = raw.as_table().ok_or(ConfigError::CoreEngineNotATable)?;
+    let unknown: Vec<String> = table
+        .keys()
+        .filter(|key| !CORE_ENGINE_ALLOWED_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ConfigError::UnknownCoreEngineKey { keys: unknown });
+    }
+
+    let mut cfg = CoreEngineConfig::default();
+    for &key in &CORE_ENGINE_ALLOWED_KEYS {
+        if let Some(val) = table.get(key) {
+            let s = val
+                .as_str()
+                .filter(|s| CORE_ENGINE_ALLOWED_VALUES.contains(s))
+                .ok_or_else(|| ConfigError::InvalidCoreEngineValue {
+                    key: key.to_string(),
+                })?;
+            match key {
+                "c1" => cfg.c1 = s.to_string(),
+                "c2" => cfg.c2 = s.to_string(),
+                "c3" => cfg.c3 = s.to_string(),
+                "c4_c8" => cfg.c4_c8 = s.to_string(),
+                "c10" => cfg.c10 = s.to_string(),
+                "c11" => cfg.c11 = s.to_string(),
+                "c12" => cfg.c12 = s.to_string(),
+                _ => unreachable!("key comes from CORE_ENGINE_ALLOWED_KEYS"),
+            }
+        }
+    }
+    Ok(cfg)
+}
+
 /// Validate a parsed `checks.toml` snapshot and glue-resolved command targets.
 pub fn validate_checks_config(
     raw_config: &ConfigValue,
@@ -375,6 +465,7 @@ pub fn validate_checks_config(
         .ok_or(ConfigError::InvalidChecksField)?;
 
     let task_stagnation = parse_task_stagnation_config(root.get("task_stagnation"))?;
+    let core_engine = parse_core_engine_config(root.get("core_engine"))?;
 
     let mut validated = Vec::with_capacity(raw_checks.len());
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(raw_checks.len());
@@ -562,6 +653,7 @@ pub fn validate_checks_config(
     Ok(ValidatedChecksConfig {
         checks: validated,
         task_stagnation,
+        core_engine,
     })
 }
 
@@ -1387,5 +1479,105 @@ mod tests {
         assert!(is_strictly_inside_checkout("/", "/repo/ok.sh"));
         assert!(!is_strictly_inside_checkout("/repo/", "/repo/ok.sh"));
         assert!(!is_strictly_inside_checkout("/repo", "/repo//ok.sh"));
+    }
+
+    #[test]
+    fn c1_core_engine_validation_and_defaults() {
+        let ctx = ok_ctx();
+
+        // Absent or empty table defaults all 7 keys to "python".
+        let absent = validate_checks_config(&base_root(vec![]), &ctx).unwrap();
+        assert_eq!(absent.core_engine, CoreEngineConfig::default());
+
+        let mut empty_table_root = BTreeMap::new();
+        empty_table_root.insert("checks".into(), ConfigValue::Array(vec![]));
+        empty_table_root.insert("core_engine".into(), ConfigValue::Table(BTreeMap::new()));
+        let empty_res = validate_checks_config(&ConfigValue::Table(empty_table_root), &ctx).unwrap();
+        assert_eq!(empty_res.core_engine, CoreEngineConfig::default());
+
+        // Partial and full valid settings including c1="rust".
+        let mut ce = BTreeMap::new();
+        ce.insert("c1".into(), ConfigValue::String("rust".into()));
+        ce.insert("c4_c8".into(), ConfigValue::String("rust".into()));
+        ce.insert("c12".into(), ConfigValue::String("python".into()));
+        let mut partial_root = BTreeMap::new();
+        partial_root.insert("checks".into(), ConfigValue::Array(vec![]));
+        partial_root.insert("core_engine".into(), ConfigValue::Table(ce));
+        let partial_res = validate_checks_config(&ConfigValue::Table(partial_root), &ctx).unwrap();
+        assert_eq!(partial_res.core_engine.c1, "rust");
+        assert_eq!(partial_res.core_engine.c2, "python");
+        assert_eq!(partial_res.core_engine.c3, "python");
+        assert_eq!(partial_res.core_engine.c4_c8, "rust");
+        assert_eq!(partial_res.core_engine.c10, "python");
+        assert_eq!(partial_res.core_engine.c11, "python");
+        assert_eq!(partial_res.core_engine.c12, "python");
+
+        // All 7 keys set to "rust".
+        let mut all_rust = BTreeMap::new();
+        for key in CORE_ENGINE_ALLOWED_KEYS {
+            all_rust.insert(key.into(), ConfigValue::String("rust".into()));
+        }
+        let mut full_root = BTreeMap::new();
+        full_root.insert("checks".into(), ConfigValue::Array(vec![]));
+        full_root.insert("core_engine".into(), ConfigValue::Table(all_rust));
+        let full_res = validate_checks_config(&ConfigValue::Table(full_root), &ctx).unwrap();
+        assert_eq!(full_res.core_engine.c1, "rust");
+        assert_eq!(full_res.core_engine.c10, "rust");
+        assert_eq!(full_res.core_engine.c11, "rust");
+
+        // Non-table core_engine rejected.
+        for bad_table in [
+            ConfigValue::String("rust".into()),
+            ConfigValue::Bool(true),
+            ConfigValue::Int(1),
+            ConfigValue::Array(vec![]),
+        ] {
+            let mut root = BTreeMap::new();
+            root.insert("checks".into(), ConfigValue::Array(vec![]));
+            root.insert("core_engine".into(), bad_table);
+            assert_eq!(
+                validate_checks_config(&ConfigValue::Table(root), &ctx)
+                    .unwrap_err()
+                    .code(),
+                "invalid_core_engine"
+            );
+        }
+
+        // Unknown key in core_engine rejected.
+        let mut unknown_ce = BTreeMap::new();
+        unknown_ce.insert("c9".into(), ConfigValue::String("rust".into()));
+        let mut unknown_root = BTreeMap::new();
+        unknown_root.insert("checks".into(), ConfigValue::Array(vec![]));
+        unknown_root.insert("core_engine".into(), ConfigValue::Table(unknown_ce));
+        assert_eq!(
+            validate_checks_config(&ConfigValue::Table(unknown_root), &ctx)
+                .unwrap_err()
+                .code(),
+            "unknown_core_engine_key"
+        );
+
+        // Unknown string value (e.g., "shadow", "RUST") and non-string values rejected.
+        for bad_val in [
+            ConfigValue::String("shadow".into()),
+            ConfigValue::String("RUST".into()),
+            ConfigValue::String(String::new()),
+            ConfigValue::Bool(true),
+            ConfigValue::Int(1),
+            ConfigValue::Null,
+            ConfigValue::Array(vec![]),
+            ConfigValue::Table(BTreeMap::new()),
+        ] {
+            let mut bad_ce = BTreeMap::new();
+            bad_ce.insert("c2".into(), bad_val);
+            let mut bad_root = BTreeMap::new();
+            bad_root.insert("checks".into(), ConfigValue::Array(vec![]));
+            bad_root.insert("core_engine".into(), ConfigValue::Table(bad_ce));
+            assert_eq!(
+                validate_checks_config(&ConfigValue::Table(bad_root), &ctx)
+                    .unwrap_err()
+                    .code(),
+                "invalid_core_engine_value"
+            );
+        }
     }
 }

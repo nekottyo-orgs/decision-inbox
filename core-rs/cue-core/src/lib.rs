@@ -22,12 +22,13 @@ pub use commit::{
     TASK_LIMIT_REQUEST, TASK_LIMIT_TITLE,
 };
 pub use config::{
-    is_clean_absolute_path, is_strictly_inside_checkout, parse_task_stagnation_config,
-    validate_checks_config, CommandResolutionContext, ConfigError, ConfigValue,
-    ResolvedCommandTarget, TaskStagnationConfig, ValidatedCheck, ValidatedChecksConfig,
-    CHECK_ALLOWED_KEYS, CHECK_DEFAULT_FAULT_THRESHOLD, CHECK_MAX_FAULT_THRESHOLD,
-    CHECK_MAX_TIMEOUT_SEC, CHECK_STAGNATION_ALLOWED_KEYS, CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
-    CHECK_STAGNATION_MAX_THRESHOLD_SEC, TOP_LEVEL_ALLOWED_KEYS,
+    is_clean_absolute_path, is_strictly_inside_checkout, parse_core_engine_config,
+    parse_task_stagnation_config, validate_checks_config, CommandResolutionContext, ConfigError,
+    ConfigValue, CoreEngineConfig, ResolvedCommandTarget, TaskStagnationConfig, ValidatedCheck,
+    ValidatedChecksConfig, CHECK_ALLOWED_KEYS, CHECK_DEFAULT_FAULT_THRESHOLD,
+    CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC, CHECK_STAGNATION_ALLOWED_KEYS,
+    CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC, CHECK_STAGNATION_MAX_THRESHOLD_SEC,
+    CORE_ENGINE_ALLOWED_KEYS, CORE_ENGINE_ALLOWED_VALUES, TOP_LEVEL_ALLOWED_KEYS,
 };
 pub use due::{
     check_due_info, check_grace_seconds, select_due_checks, CheckRow, DueCheck, DueError,

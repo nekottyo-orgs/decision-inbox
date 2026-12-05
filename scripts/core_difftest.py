@@ -75,6 +75,9 @@ VALIDATE_CONFIG_ERROR_CODES = frozenset({
     'unknown_task_stagnation_key',
     'invalid_task_stagnation_enabled',
     'invalid_task_stagnation_threshold',
+    'invalid_core_engine',
+    'unknown_core_engine_key',
+    'invalid_core_engine_value',
     'check_not_a_table',
     'unknown_check_key',
     'invalid_check_name',
@@ -510,7 +513,9 @@ def _eval_validate_config(inp, _env):
                 mock.patch.object(app.tomllib, 'loads', return_value=parsed_copy), \
                 mock.patch('os.path.realpath', side_effect=fake_realpath), \
                 mock.patch('os.path.isfile', side_effect=fake_os_isfile):
-            _root, _cfg_dir, validated, stagnation = app.load_and_validate_checks_config(config_path)
+            _root, _cfg_dir, validated, stagnation, core_engine = app.load_and_validate_checks_config(
+                config_path, engine='python',
+            )
     except app.CheckConfigError:
         return {'ok': True, 'op': 'validate_config', 'valid': False}
 
@@ -520,6 +525,7 @@ def _eval_validate_config(inp, _env):
         'valid': True,
         'checks': validated,
         'task_stagnation': stagnation,
+        'core_engine': core_engine,
     }
 
 
@@ -1117,7 +1123,13 @@ def _eval_finalize_tick(inp, env):
                 raise app.CheckConfigError(error_msg or 'config error')
             if proposed == 'aborted' and deferred is None:
                 phase[0] = 'mirror_abort'
-            return '/repo', Path('/repo'), [{'name': 'c0'}], {'enabled': False, 'threshold_seconds': 7200}
+            return (
+                '/repo',
+                Path('/repo'),
+                [{'name': 'c0'}],
+                {'enabled': False, 'threshold_seconds': 7200},
+                {k: 'python' for k in app.CORE_ENGINE_KEYS},
+            )
 
         def fake_sync_mirror(*_a, **_kw):
             if proposed == 'failed' and deferred is None:
@@ -1850,6 +1862,9 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(command=['scripts/ok.sh', '--flag', 'x'], env={'FOO': 'bar', '日本語': '値'}, fault_threshold=1, enabled=False)]})
     add({'checks': [base_chk(command='/repo/scripts/abs.sh', timeout=180, interval=0.5, fault_threshold=(1 << 63) - 1)], 'task_stagnation': {'enabled': True, 'threshold_seconds': 600}})
     add({'checks': [base_chk()], 'task_stagnation': {'enabled': False}})
+    add({'checks': [base_chk()], 'core_engine': {}})
+    add({'checks': [base_chk()], 'core_engine': {'c1': 'rust', 'c4_c8': 'rust', 'c12': 'python'}})
+    add({'checks': [base_chk()], 'core_engine': {k: 'rust' for k in ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')}})
 
     # Policy rejections matching test_checks.py & test_stagnation.py
     add(None)
@@ -1890,6 +1905,13 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 3.0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 1 << 63}})
+    add({'checks': [], 'core_engine': 'not-a-table'})
+    add({'checks': [], 'core_engine': {'unknown_core': 'rust'}})
+    add({'checks': [], 'core_engine': {'c2': 'shadow'}})
+    add({'checks': [], 'core_engine': {'c2': 'RUST'}})
+    add({'checks': [], 'core_engine': {'c2': True}})
+    add({'checks': [], 'core_engine': {'c2': 1}})
+    add({'checks': [], 'core_engine': {'c2': []}})
 
     # Seeded random mix of valid & invalid configs
     for i in range(rand_count):
@@ -1951,6 +1973,18 @@ def _gen_validate_config(rng, rand_count):
                     'enabled': rng.choice([True, False]),
                     'threshold_seconds': rng.choice([1, 60, 7200]),
                 }
+        if rng.random() < 0.5:
+            if rng.random() < 0.25:
+                cfg['core_engine'] = rng.choice([
+                    'bad',
+                    {'c9': 'rust'},
+                    {'c1': 'shadow'},
+                    {'c3': 123},
+                    {'c11': False},
+                ])
+            else:
+                ce_keys = rng.sample(('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12'), rng.randint(0, 7))
+                cfg['core_engine'] = {k: rng.choice(['python', 'rust']) for k in ce_keys}
         add(cfg)
 
     return cases

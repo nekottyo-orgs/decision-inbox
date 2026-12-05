@@ -49,7 +49,7 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 | 対象 | 規則 | 実装 | Rust テスト |
 | --- | --- | --- | --- |
-| 最上位・未知キー | 最上位は `checks` (配列必須) と任意 `task_stagnation` のみ。`checks[i]` も `CHECK_ALLOWED_KEYS` のみ許容 | `validate_checks_config` | `c1_empty_checks_unknown_keys_and_type_boundaries` |
+| 最上位・未知キー | 最上位は `checks` (配列必須) と任意の `task_stagnation` / `core_engine` のみ。`checks[i]` も `CHECK_ALLOWED_KEYS` のみ許容、`core_engine` は 7 コア (`c1`/`c2`/`c3`/`c4_c8`/`c10`/`c11`/`c12`) のみ許容し値は `"python"` / `"rust"` | `validate_checks_config` | `c1_empty_checks_unknown_keys_and_type_boundaries` / `c1_core_engine_validation_and_defaults` |
 | 値・範囲・重複 | `name` / `skill` 非空 (Python 空白・NUL 拒否)、`name` 重複拒否、`0 < timeout <= 180`、`interval > 0`、`1 <= fault_threshold <= i64::MAX` (厳密整数)、`env` キー (`""` / `=` / NUL 拒否) | `validate_checks_config` | `c1_rejects_bad_check_fields_matching_python_test_cases` / `c1_fault_threshold_int64_bounds_and_types` |
 | command 表現・包含 | 文字列形と配列形で `command` / `command_identity` を配列 JSON (`", "` 区切り) として区別。`resolved_commands` が無い場合は拒否、`real_path` は `checkout_root` 配下かつルート自身不可・`is_file=true` 必須 | `validate_checks_config` / `is_strictly_inside_checkout` | `c1_command_string_and_array_forms_have_distinct_canonical_command_and_identity` / `c1_rejects_command_outside_checkout_and_checkout_root_itself_and_missing_file` |
 | `[task_stagnation]` | 省略時は `{enabled: false, threshold_seconds: 7200}`。未知キー・非真偽値・非整数 (`3.0` / `bool` / `1 << 63`) を拒否 | `parse_task_stagnation_config` | `c1_task_stagnation_validation_and_defaults` |
