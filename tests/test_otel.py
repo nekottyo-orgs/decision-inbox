@@ -1248,9 +1248,10 @@ class OTelMetricsTests(unittest.TestCase):
         import app as app_module
 
         wait_until = time.monotonic() + 5.0
-        while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
+        while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
             time.sleep(0.01)
         self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
+        self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
 
         old_started = threading.Event()
         old_release = threading.Event()
@@ -1878,7 +1879,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
             self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
 
-            self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline))
+            self.assertIsNone(app_module._export_otlp_json(url, b'{}', timeout=5.0, deadline=2.0))
             self.assertEqual(post_mock.call_count, 2)
             self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
             self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
