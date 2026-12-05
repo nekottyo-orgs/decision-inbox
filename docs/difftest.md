@@ -153,3 +153,79 @@ header の `checks` で `fault_history_maybe_truncated` が立っている check
 - 実台帳から抽出したゴールデンと、その再生レポートの明細 (タスク本文を含むもの) は repo にコミットしない。PR 等に載せてよいのは件数レベルの集計だけとする。
 - 外部から得たゴールデンについて、`replay` の成功 (終了コード 0) は入力の完全性・網羅性の主張ではない (header のみや有効なレコード境界で途切れたゴールデンでも比較 0 件で終了コード 0 になり得るため、`warnings` と `summary.compared_cases` を確認する)。
 - ゴールデンの `checks` スナップショットは抽出時点の鏡であり、過去の設定変更は台帳に残らない。設定が変わった期間を含む台帳では、設定依存の判断 (fault_threshold 等) に `state_reconstruction_gap` が出得ることを前提に読む。
+
+## 5. op 単位の offline difftest ハーネス (C1–C12 全コア対応)
+
+### 5.1 位置づけと目的
+
+§1–§4 の台帳ゴールデン再生 (`scripts/difftest.py`) は `commit_check_run` の run ケース (C4–C9) を扱うが、設定変更履歴や wake 試行履歴、tick 予算・deadline 等は台帳 DB に残らず、外部アダプタ使用時は滞留 (C10) も比較対象外 (`adapter_stagnation_unsupported`) となる。
+
+この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対して、`app.py` の実関数を期待値の正として決定的ケースを生成・比較する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。これにより、C1–C12 の全判断コアについて Python 実装と Rust core の出力一致を offline で再実行可能に検証できる。
+
+### 5.2 両ハーネスの実行方法
+
+事前に `cue-core-adapter` をビルドする:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release --manifest-path core-rs/Cargo.toml -p cue-core-adapter --locked
+```
+
+1. **台帳ゴールデン再生 (`scripts/difftest.py`)**:
+
+```sh
+# 抽出 (実台帳 DB は必ず mode=ro で開き、出力先は repo 外の私的領域に置く)
+python3 scripts/difftest.py extract \
+  --db ~/.local/share/cue-muse/decisions.sqlite3 \
+  --config ~/.local/share/cue-muse/checks.toml \
+  --out /tmp/cue-difftest-private/golden.jsonl
+
+# Rust アダプタで再生
+python3 scripts/difftest.py replay \
+  --golden /tmp/cue-difftest-private/golden.jsonl \
+  --adapter-cmd "'$PWD/core-rs/target/release/cue-core-adapter'" \
+  --out /tmp/cue-difftest-private/replay-report.json
+```
+
+2. **op 単位 difftest (`scripts/core_difftest.py`)**:
+
+```sh
+# 決定的合成ケース生成 (app.py の実関数から expected を計算)
+python3 scripts/core_difftest.py generate --out /tmp/core-cases.jsonl
+
+# Rust アダプタに対して実行 (不一致またはエラーがあれば終了コード 1)
+python3 scripts/core_difftest.py run \
+  --cases /tmp/core-cases.jsonl \
+  --adapter-cmd "'$PWD/core-rs/target/release/cue-core-adapter'" \
+  --out /tmp/core-report.json
+```
+
+3. **回帰テスト一式**:
+
+```sh
+python3 -m unittest tests/test_difftest.py tests/test_core_difftest.py
+cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
+```
+
+### 5.3 コア別カバー対応表 (C1–C12)
+
+| コア | 内容 | 担保するハーネス | 対象 op / 経路・補足 |
+| --- | --- | --- | --- |
+| C1 | 設定検証と `checks` 鏡同期 | op 単位 | `validate_config`, `plan_mirror_sync` (型・範囲・未知キー・command 包含・`fault_count` リセット) |
+| C2 | due な check の選択 | op 単位 | `due_info`, `select_due` (grace 境界・clock anomaly・成功/失敗基準時刻・優先順) |
+| C3 | 出力イベントの取り込み・検証 | op 単位 (＋台帳再生で一部) | `parse_events` (64 KiB 境界・不正 UTF-8/JSON・重複 `dedup_key`・Unicode コードポイント数) |
+| C4 | outcome の決定 | 台帳ゴールデン再生 | `difftest.py` run ケース (`failed_timeout` / `aborted` / `failed_exit` / `failed_output` / 正常系) |
+| C5 | イベント起票と 20 件上限 | 台帳ゴールデン再生 | `difftest.py` run ケース (`events_deferred` / `tasks_created`) |
+| C6 | 起票の重複抑止 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`suppressed_by` / open fault 抑止)、op 単位 (`detect_stagnation` の通知更新、`check_event_keys`) |
+| C7 | fault 蓄積と故障起票 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (閾値到達・成功リセット)、op 単位 (`plan_mirror_sync` の `fault_count` リセット境界) |
+| C8 | task key / task id 規則 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`dedup_key` / 故障タスク仕様)、op 単位 (`parse_events` の `key` 検証、`detect_stagnation` の通知仕様) |
+| C9 | tick が起こす lane 遷移 | 台帳ゴールデン再生 (＋ op 単位) | run ケースの `tasks_created[].lane` (`'todo'`) 比較で担保 (`detect_stagnation` でも通知起票時の `lane='todo'` を比較) |
+| C10 | 滞留検出 | op 単位 | **台帳再生では `--adapter-cmd` 指定時に `adapter_stagnation_unsupported` として比較対象外**のため、`detect_stagnation` で担保 |
+| C11 | wake / 通知の判断 | op 単位 | `wake_prepare`, `wake_evaluate_pass`, `wake_plan_delivery`, `wake_format_reasons` |
+| C12 | tick 確定・prune・読み取り・X1 | op 単位 | `finalize_tick` (X1 OTel 記録点含む), `select_prune_targets`, `check_event_keys`, `check_list_data`, `check_status_data` |
+
+### 5.4 fail-closed と比較規約
+
+- `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
+- `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
+- アダプタの非ゼロ終了・タイムアウト・不正 JSON・`expected` 欠落・ケース形式不正はすべて `error_cases` として失敗計上し、1 件でも不一致またはエラーがあれば終了コード `1` を返す。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
