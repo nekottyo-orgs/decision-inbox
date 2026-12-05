@@ -2635,6 +2635,7 @@ CORE_ENGINE_VALUES = frozenset({'python', 'rust'})
 CHECK_ADAPTER_TIMEOUT_SEC = 30.0
 CHECK_ADAPTER_STDOUT_LIMIT = 64 * 1024 * 1024
 CHECK_ADAPTER_STDERR_LIMIT = 65536
+CHECK_SELECT_DUE_MAX_BYTES = 960 * 1024
 
 
 class CheckConfigError(Exception):
@@ -2774,14 +2775,28 @@ def _json_pairs_reject_surrogates(pairs):
     return out
 
 
+def _first_invalid_config_text_char(value):
+    for ch in value:
+        if ch == '\x00' or (0xD800 <= ord(ch) <= 0xDFFF) or not (ch.isprintable() or unicodedata.category(ch) == 'Zs'):
+            return ch
+    return None
+
+
 def _is_valid_config_text(value):
     return (
         isinstance(value, str)
         and bool(value.strip())
-        and '\x00' not in value
-        and not _has_surrogate(value)
-        and all(ch.isprintable() or unicodedata.category(ch) == 'Zs' for ch in value)
+        and _first_invalid_config_text_char(value) is None
     )
+
+
+def _config_text_error(label, value):
+    req = '非空で printable または Zs の文字のみを含む文字列'
+    if isinstance(value, str):
+        bad_ch = _first_invalid_config_text_char(value)
+        if bad_ch is not None:
+            return f'{label} に拒否された文字 U+{ord(bad_ch):04X} が含まれています ({req}である必要があります)'
+    return f'{label} は{req}である必要があります'
 
 
 def _json_contains_surrogate(root):
@@ -3209,6 +3224,13 @@ def _adapter_require_num(val, ctx, *, min_value=None, exclusive_min=None):
     if exclusive_min is not None and fval <= exclusive_min:
         raise CoreAdapterError(f'{ctx}: expected number > {exclusive_min}')
     return fval
+
+
+def _require_new_task_needs_wake(val, ctx):
+    needs_wake = _adapter_require_int(val, ctx, min_value=0, max_value=SQLITE_INT64_MAX)
+    if needs_wake != 1:
+        raise CoreAdapterError(f'{ctx}: expected 1, got {needs_wake}')
+    return needs_wake
 
 
 def _adapter_validate_core_engine(ce_val):
@@ -3731,7 +3753,7 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
 
         name = entry.get('name')
         if not _is_valid_config_text(name):
-            raise CheckConfigError(f'checks[{index}].name は非空で制御文字を含まない文字列である必要があります')
+            raise CheckConfigError(_config_text_error(f'checks[{index}].name', name))
         if name in seen_names:
             raise CheckConfigError(f'checks.toml 内で name が重複しています: {name}')
         seen_names.add(name)
@@ -3760,7 +3782,7 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
 
         skill = entry.get('skill')
         if not _is_valid_config_text(skill):
-            raise CheckConfigError(f'check {name!r} の skill は非空で制御文字を含まない文字列である必要があります')
+            raise CheckConfigError(_config_text_error(f'check {name!r} の skill', skill))
 
         enabled = entry.get('enabled', True)
         if not isinstance(enabled, bool):
@@ -3954,7 +3976,7 @@ def detect_task_stagnation(
                 kind = _adapter_require_str(task.get('kind'), 'detect_stagnation.task.kind')
                 dedup_key = _adapter_require_str(task.get('dedup_key'), 'detect_stagnation.task.dedup_key')
                 skill = _adapter_require_str(task.get('skill'), 'detect_stagnation.task.skill')
-                needs_wake = _adapter_require_int(task.get('needs_wake'), 'detect_stagnation.task.needs_wake', min_value=0, max_value=SQLITE_INT64_MAX)
+                needs_wake = _require_new_task_needs_wake(task.get('needs_wake'), 'detect_stagnation.task.needs_wake')
                 task_id = uuid.uuid4().hex
                 connection.execute(
                     '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
@@ -4262,22 +4284,63 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
                 'enabled': bool(row['enabled']),
                 'toml_enabled': bool(cfg['enabled']),
             })
-        adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
-        rem = None
+
+        def _json_byte_len(obj):
+            try:
+                return len(
+                    json.dumps(obj, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+                )
+            except (TypeError, ValueError) as error:
+                raise CoreAdapterError(f'failed to encode select_due request: {error}') from error
+
+        tick_started_val = float(tick_started_ts)
+        header_bytes = _json_byte_len({
+            'op': 'select_due',
+            'tick_started_ts': tick_started_val,
+            'checks': [],
+        })
+        batches = []
+        if not adapter_checks:
+            batches.append([])
+        else:
+            cur_batch = []
+            cur_bytes = header_bytes
+            for item in adapter_checks:
+                item_bytes = _json_byte_len(item)
+                single_bytes = header_bytes + item_bytes
+                if single_bytes > CHECK_SELECT_DUE_MAX_BYTES:
+                    raise CoreAdapterError(
+                        f"select_due entry for check {item['name']!r} exceeds batch limit "
+                        f'({single_bytes} > {CHECK_SELECT_DUE_MAX_BYTES} bytes)'
+                    )
+                needed = item_bytes if not cur_batch else item_bytes + 1
+                if cur_batch and cur_bytes + needed > CHECK_SELECT_DUE_MAX_BYTES:
+                    batches.append(cur_batch)
+                    cur_batch = [item]
+                    cur_bytes = header_bytes + item_bytes
+                else:
+                    cur_batch.append(item)
+                    cur_bytes += needed
+            if cur_batch:
+                batches.append(cur_batch)
+
         use_local_due = False
-        if deadline is not None:
-            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
-            if rem <= 0:
-                use_local_due = True
-            else:
+        collected = []
+        seen_names = set()
+        for batch in batches:
+            adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
+            if deadline is not None:
+                rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
+                if rem <= 0:
+                    use_local_due = True
+                    break
                 adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-        if not use_local_due:
             try:
                 resp = _invoke_core_adapter(
                     {
                         'op': 'select_due',
-                        'tick_started_ts': float(tick_started_ts),
-                        'checks': adapter_checks,
+                        'tick_started_ts': tick_started_val,
+                        'checks': batch,
                     },
                     op='select_due',
                     timeout=adapter_timeout,
@@ -4285,28 +4348,53 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
             except CoreAdapterTimeoutError:
                 if deadline is not None and min(deadline - mono_fn(), real_deadline - time.monotonic()) <= 0:
                     use_local_due = True
-                else:
-                    raise
-        if not use_local_due:
+                    break
+                raise
+
             due_list = _adapter_require_list(resp.get('due'), 'select_due.due')
-            result = []
+            batch_names = {c['name'] for c in batch}
             for idx, item in enumerate(due_list):
                 _adapter_require_dict(item, f'select_due.due[{idx}]')
                 name = _adapter_require_str(item.get('name'), f'select_due.due[{idx}].name')
                 clock_anomaly = _adapter_require_bool(item.get('clock_anomaly'), f'select_due.due[{idx}].clock_anomaly')
-                if name not in row_by_name or name not in cfg_by_name:
+                priority_group = _adapter_require_int(
+                    item.get('priority_group'), f'select_due.due[{idx}].priority_group', min_value=0, max_value=2,
+                )
+                toml_order = _adapter_require_int(
+                    item.get('toml_order'), f'select_due.due[{idx}].toml_order',
+                    min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX,
+                )
+                ls_ts_raw = item.get('last_started_ts')
+                ls_ts = None if ls_ts_raw is None else _adapter_require_num(
+                    ls_ts_raw, f'select_due.due[{idx}].last_started_ts',
+                )
+                la_ts_raw = item.get('last_actual_started_at_ts')
+                la_ts = None if la_ts_raw is None else _adapter_require_num(
+                    la_ts_raw, f'select_due.due[{idx}].last_actual_started_at_ts',
+                )
+                if name not in row_by_name or name not in cfg_by_name or name not in batch_names:
                     raise CoreAdapterError(f'select_due returned unknown check name {name!r}')
+                if name in seen_names:
+                    raise CoreAdapterError(f'select_due returned duplicate check name {name!r}')
+                seen_names.add(name)
                 row = row_by_name[name]
                 cfg = cfg_by_name[name]
-                result.append({
-                    **cfg,
-                    'clock_anomaly': clock_anomaly,
-                    'last_started': row['last_started'],
-                    'last_actual_started_at': row['last_actual_started_at'],
-                    'last_outcome': row['last_outcome'],
-                    'fault_count': row['fault_count'],
-                })
-            return result
+                ls_key = (0, 0.0) if ls_ts is None else (1, ls_ts)
+                la_key = (0, 0.0) if la_ts is None else (1, la_ts)
+                collected.append((
+                    (priority_group, ls_key, la_key, toml_order),
+                    {
+                        **cfg,
+                        'clock_anomaly': clock_anomaly,
+                        'last_started': row['last_started'],
+                        'last_actual_started_at': row['last_actual_started_at'],
+                        'last_outcome': row['last_outcome'],
+                        'fault_count': row['fault_count'],
+                    },
+                ))
+        if not use_local_due:
+            collected.sort(key=lambda pair: pair[0])
+            return [entry for _, entry in collected]
 
     due_entries = []
     for row in rows:
@@ -4763,7 +4851,7 @@ def _commit_check_run_rust(
             t_task_kind = _adapter_require_str(task.get('task_kind'), f'difftest_run.tasks_created[{idx}].task_kind')
             t_done_when = _adapter_require_str(task.get('done_when'), f'difftest_run.tasks_created[{idx}].done_when')
             t_skill = _adapter_require_str(task.get('skill'), f'difftest_run.tasks_created[{idx}].skill')
-            t_needs_wake = _adapter_require_int(task.get('needs_wake'), f'difftest_run.tasks_created[{idx}].needs_wake', min_value=0, max_value=SQLITE_INT64_MAX)
+            t_needs_wake = _require_new_task_needs_wake(task.get('needs_wake'), f'difftest_run.tasks_created[{idx}].needs_wake')
             task_id = uuid.uuid4().hex
             connection.execute(
                 '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
@@ -5671,6 +5759,24 @@ def prune_check_history(
             return None
         return min(deadline - mono_fn(), real_deadline - time.monotonic())
 
+    def _validate_prune_ids(raw_ids, allowed_ids, field_name):
+        ids = []
+        seen = set()
+        for idx, raw_id in enumerate(raw_ids):
+            val = _adapter_require_int(
+                raw_id,
+                f'select_prune_targets.{field_name}[{idx}]',
+                min_value=SQLITE_INT64_MIN,
+                max_value=SQLITE_INT64_MAX,
+            )
+            if val not in allowed_ids:
+                raise CoreAdapterError(f'select_prune_targets.{field_name}[{idx}]: id {val} not in snapshot')
+            if val in seen:
+                raise CoreAdapterError(f'select_prune_targets.{field_name}[{idx}]: duplicate id {val}')
+            seen.add(val)
+            ids.append(val)
+        return ids
+
     while True:
         batch_busy_ms = _batch_busy_ms()
         if batch_busy_ms is None:
@@ -5707,10 +5813,7 @@ def prune_check_history(
                             return False
                         raise
                     raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
-                    run_ids = [
-                        _adapter_require_int(rid, f'select_prune_targets.run_ids[{idx}]', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
-                        for idx, rid in enumerate(raw_run_ids)
-                    ]
+                    run_ids = _validate_prune_ids(raw_run_ids, {row['id'] for row in runs_snapshot}, 'run_ids')
                     rem_after = _remaining_deadline_sec()
                     if rem_after is not None and rem_after <= 0:
                         return False
@@ -5773,10 +5876,7 @@ def prune_check_history(
                             return False
                         raise
                     raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
-                    tick_ids = [
-                        _adapter_require_int(tid, f'select_prune_targets.tick_ids[{idx}]', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
-                        for idx, tid in enumerate(raw_tick_ids)
-                    ]
+                    tick_ids = _validate_prune_ids(raw_tick_ids, {row['id'] for row in ticks_snapshot}, 'tick_ids')
                     rem_after = _remaining_deadline_sec()
                     if rem_after is not None and rem_after <= 0:
                         return False

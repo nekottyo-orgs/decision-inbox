@@ -218,12 +218,19 @@ pub enum ConfigError {
     InvalidCoreEngineValue { key: String },
     CheckNotATable { index: usize },
     UnknownCheckKey { index: usize, keys: Vec<String> },
-    InvalidCheckName { index: usize },
+    InvalidCheckName {
+        index: usize,
+        rejected_char: Option<char>,
+    },
     DuplicateCheckName { index: usize, name: String },
     InvalidTimeout { index: usize, name: String },
     InvalidInterval { index: usize, name: String },
     InvalidFaultThreshold { index: usize, name: String },
-    InvalidSkill { index: usize, name: String },
+    InvalidSkill {
+        index: usize,
+        name: String,
+        rejected_char: Option<char>,
+    },
     InvalidEnabled { index: usize, name: String },
     InvalidEnv { index: usize, name: String },
     InvalidCommand { index: usize, name: String },
@@ -310,12 +317,10 @@ impl fmt::Display for ConfigError {
             ConfigError::UnknownCheckKey { index, keys } => {
                 write!(f, "checks[{index}] has unknown keys: {}", keys.join(", "))
             }
-            ConfigError::InvalidCheckName { index } => {
-                write!(
-                    f,
-                    "checks[{index}].name must be a non-empty printable/Zs string without NUL or control characters"
-                )
-            }
+            ConfigError::InvalidCheckName {
+                index,
+                rejected_char,
+            } => write_config_text_error(f, &format!("checks[{index}].name"), *rejected_char),
             ConfigError::DuplicateCheckName { index, name } => {
                 write!(f, "checks[{index}] duplicates check name {name:?}")
             }
@@ -330,12 +335,15 @@ impl fmt::Display for ConfigError {
                 f,
                 "check {name:?} (index {index}) fault_threshold must be an integer in 1..={CHECK_MAX_FAULT_THRESHOLD}"
             ),
-            ConfigError::InvalidSkill { index, name } => {
-                write!(
-                    f,
-                    "check {name:?} (index {index}) skill must be a non-empty printable/Zs string without NUL or control characters"
-                )
-            }
+            ConfigError::InvalidSkill {
+                index,
+                name,
+                rejected_char,
+            } => write_config_text_error(
+                f,
+                &format!("check {name:?} (index {index}) skill"),
+                *rejected_char,
+            ),
             ConfigError::InvalidEnabled { index, name } => {
                 write!(f, "check {name:?} (index {index}) enabled must be a boolean")
             }
@@ -405,9 +413,8 @@ pub fn parse_task_stagnation_config(
 
 /// Validate `[core_engine]` section (`app.py::parse_core_engine_config`).
 pub fn parse_core_engine_config(raw: Option<&ConfigValue>) -> Result<CoreEngineConfig, ConfigError> {
-    let raw = match raw {
-        None | Some(ConfigValue::Null) => return Ok(CoreEngineConfig::default()),
-        Some(value) => value,
+    let Some(raw) = raw else {
+        return Ok(CoreEngineConfig::default());
     };
 
     let table = raw.as_table().ok_or(ConfigError::CoreEngineNotATable)?;
@@ -493,11 +500,12 @@ pub fn validate_checks_config(
             });
         }
 
-        let name = entry
-            .get("name")
-            .and_then(ConfigValue::as_str)
-            .filter(|s| is_valid_check_name(s))
-            .ok_or(ConfigError::InvalidCheckName { index })?;
+        let name = validate_config_text_value(entry.get("name")).map_err(|rejected_char| {
+            ConfigError::InvalidCheckName {
+                index,
+                rejected_char,
+            }
+        })?;
         if !seen_names.insert(name) {
             return Err(ConfigError::DuplicateCheckName {
                 index,
@@ -534,14 +542,13 @@ pub fn validate_checks_config(
                 })?,
         };
 
-        let skill = entry
-            .get("skill")
-            .and_then(ConfigValue::as_str)
-            .filter(|s| is_valid_config_text(s))
-            .ok_or_else(|| ConfigError::InvalidSkill {
+        let skill = validate_config_text_value(entry.get("skill")).map_err(|rejected_char| {
+            ConfigError::InvalidSkill {
                 index,
                 name: name.to_string(),
-            })?;
+                rejected_char,
+            }
+        })?;
 
         let enabled = match entry.get("enabled") {
             None => true,
@@ -696,12 +703,42 @@ pub(crate) fn is_non_blank_no_nul(s: &str) -> bool {
     !s.contains('\0') && !s.chars().all(is_python_whitespace)
 }
 
+pub(crate) fn first_invalid_config_text_char(s: &str) -> Option<char> {
+    s.chars()
+        .find(|&ch| ch == '\0' || !crate::wake::is_wake_body_char(ch))
+}
+
 pub(crate) fn is_valid_config_text(s: &str) -> bool {
     is_non_blank_no_nul(s) && s.chars().all(crate::wake::is_wake_body_char)
 }
 
-pub(crate) fn is_valid_check_name(s: &str) -> bool {
-    is_valid_config_text(s)
+fn validate_config_text_value(raw: Option<&ConfigValue>) -> Result<&str, Option<char>> {
+    let Some(s) = raw.and_then(ConfigValue::as_str) else {
+        return Err(None);
+    };
+    if is_valid_config_text(s) {
+        Ok(s)
+    } else {
+        Err(first_invalid_config_text_char(s))
+    }
+}
+
+fn write_config_text_error(
+    f: &mut fmt::Formatter<'_>,
+    label: &str,
+    rejected_char: Option<char>,
+) -> fmt::Result {
+    match rejected_char {
+        Some(ch) => write!(
+            f,
+            "{label} contains rejected character U+{:04X}; must be a non-empty printable/Zs string without NUL or control characters",
+            ch as u32
+        ),
+        None => write!(
+            f,
+            "{label} must be a non-empty printable/Zs string without NUL or control characters"
+        ),
+    }
 }
 
 pub(crate) fn is_valid_env_key(k: &str) -> bool {
@@ -1563,8 +1600,9 @@ mod tests {
         assert_eq!(full_res.core_engine.c10, "rust");
         assert_eq!(full_res.core_engine.c11, "rust");
 
-        // Non-table core_engine rejected.
+        // Non-table core_engine rejected (including present null).
         for bad_table in [
+            ConfigValue::Null,
             ConfigValue::String("rust".into()),
             ConfigValue::Bool(true),
             ConfigValue::Int(1),
@@ -1580,6 +1618,15 @@ mod tests {
                 "invalid_core_engine"
             );
         }
+        assert_eq!(parse_core_engine_config(None), Ok(CoreEngineConfig::default()));
+        assert_eq!(
+            parse_core_engine_config(Some(&ConfigValue::Table(BTreeMap::new()))),
+            Ok(CoreEngineConfig::default())
+        );
+        assert_eq!(
+            parse_core_engine_config(Some(&ConfigValue::Null)),
+            Err(ConfigError::CoreEngineNotATable)
+        );
 
         // Unknown key in core_engine rejected.
         let mut unknown_ce = BTreeMap::new();
@@ -1664,5 +1711,55 @@ mod tests {
                 "expected control char name {bad_name:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn c1_config_text_error_reports_rejected_char_and_requirement() {
+        let mut resolved = BTreeMap::new();
+        resolved.insert(
+            "scripts/ok.sh".into(),
+            ResolvedCommandTarget {
+                real_path: "/repo/scripts/ok.sh".into(),
+                is_file: true,
+            },
+        );
+        let ctx = CommandResolutionContext {
+            checkout_root: "/repo".into(),
+            resolved_commands: resolved,
+        };
+
+        for (field, name_val, skill_val, code) in [
+            ("skill", "c1", "triage\u{e000}daily", "invalid_skill"),
+            ("name", "bad\u{e000}name", "s1", "invalid_check_name"),
+        ] {
+            let mut chk = BTreeMap::new();
+            chk.insert("name".into(), ConfigValue::String(name_val.into()));
+            chk.insert("interval".into(), ConfigValue::Int(60));
+            chk.insert("command".into(), ConfigValue::String("scripts/ok.sh".into()));
+            chk.insert("timeout".into(), ConfigValue::Int(10));
+            chk.insert("skill".into(), ConfigValue::String(skill_val.into()));
+            let mut root = BTreeMap::new();
+            root.insert("checks".into(), ConfigValue::Array(vec![ConfigValue::Table(chk)]));
+            let err = validate_checks_config(&ConfigValue::Table(root), &ctx).unwrap_err();
+            assert_eq!(err.code(), code);
+            let msg = err.to_string();
+            assert!(msg.contains("U+E000"), "{field}: {msg}");
+            assert!(msg.contains("printable"), "{field}: {msg}");
+            assert!(msg.contains("Zs"), "{field}: {msg}");
+        }
+
+        let mut chk = BTreeMap::new();
+        chk.insert("name".into(), ConfigValue::String("c1".into()));
+        chk.insert("interval".into(), ConfigValue::Int(60));
+        chk.insert("command".into(), ConfigValue::String("scripts/ok.sh".into()));
+        chk.insert("timeout".into(), ConfigValue::Int(10));
+        chk.insert("skill".into(), ConfigValue::String("   ".into()));
+        let mut root = BTreeMap::new();
+        root.insert("checks".into(), ConfigValue::Array(vec![ConfigValue::Table(chk)]));
+        let err = validate_checks_config(&ConfigValue::Table(root), &ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("printable"), "{msg}");
+        assert!(msg.contains("Zs"), "{msg}");
+        assert!(!msg.contains("U+"), "{msg}");
     }
 }

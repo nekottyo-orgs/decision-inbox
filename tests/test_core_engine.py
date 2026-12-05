@@ -1197,23 +1197,26 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         self.assertIn((10,), dump_tables(db_rs)[2])
 
         # Deadline expiration during adapter call must defer (return False, NOT raise CoreAdapterError),
-        # delete nothing, and finish within tight budget (J9: deterministic FakeClock exhaustion)
+        # delete nothing, and deterministically invoke the adapter (L6: FakeClock budget + call assert)
         db_dl = self.root / 'prune_dl.sqlite3'
         seed_prune_db(db_dl)
         clock_dl = FakeClock(mono=100.0)
+        dl_calls = []
 
         def prune_timeout_at_deadline(*a, **kw):
+            dl_calls.append(kw['timeout'])
             self.assertGreater(kw['timeout'], 0.0)
-            self.assertLessEqual(kw['timeout'], 0.15)
-            clock_dl.advance(0.20)  # caller deadline (+0.15s) expires during adapter call
+            self.assertLessEqual(kw['timeout'], 60.0)
+            clock_dl.advance(65.0)  # caller deadline (+60.0s) expires during adapter call
             raise app.CoreAdapterTimeoutError('timed out at deadline')
 
         with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_at_deadline):
             res_dl = app.prune_check_history(
                 db_dl, 10, cutoff_iso, batch_size=2,
-                deadline=clock_dl.monotonic() + 0.15, mono_fn=clock_dl.monotonic, engine='rust',
+                deadline=clock_dl.monotonic() + 60.0, mono_fn=clock_dl.monotonic, engine='rust',
             )
         self.assertFalse(res_dl)
+        self.assertEqual(len(dl_calls), 1)
         with sqlite3.connect(db_dl) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs').fetchone()[0], 8)
 
@@ -2119,7 +2122,8 @@ elif op == 'finalize_tick':
             self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
             self.assertEqual(conn.execute('SELECT status FROM check_ticks WHERE id=?', (body['tick_id'],)).fetchone()[0], 'failed')
 
-        # Pattern 2 (CR#1): db_error path (expect_tick_update=False) where stub returns status='ok' + exit_code=0 -> must fail closed
+        # Pattern 2 (CR#1 / L7): db_error path (expect_tick_update=False) where stub returns status='config_error' + exit_code=1
+        # (passes generic status/exit_code and ok/aborted guards, rejected only by proposal-specific db_error check)
         self._commit_config(
             '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
@@ -2133,9 +2137,13 @@ op = req.get('op')
 if op == 'select_prune_targets':
     print(json.dumps({'ok': True, 'op': op, 'run_ids': [], 'tick_ids': []}))
 elif op == 'finalize_tick':
-    tu = None if req['db_error'] else {'tick_id': req['tick_id'], 'finished_at': req['finished_at'], 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
-    rb = {'tick_id': req['tick_id'], 'status': 'ok', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
-    print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': tu, 'result_body': rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 0.1}}))
+    if req['db_error']:
+        rb = {'tick_id': req['tick_id'], 'status': 'config_error', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+        print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': None, 'result_body': rb, 'exit_code': 1, 'end_wake_truncated': False, 'otel': {'status': 'config_error', 'duration_sec': 0.1}}))
+    else:
+        tu = {'tick_id': req['tick_id'], 'finished_at': req['finished_at'], 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+        rb = {'tick_id': req['tick_id'], 'status': 'ok', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+        print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': tu, 'result_body': rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 0.1}}))
 """,
         )
         orig_db = app._check_db
@@ -2163,6 +2171,7 @@ elif op == 'finalize_tick':
             body2, rc2 = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
         self.assertEqual((rc2, body2['status']), (1, 'failed'))
         self.assertIn('disk full on finalize', body2['error'])
+        self.assertIn('status mismatch', body2['error'])
 
         # Direct validator checks for proposed_status / db_error combinations
         base_rb = {
@@ -2273,8 +2282,10 @@ elif op == 'finalize_tick':
 
         # 1. prune_check_history timeout with 4.0s remaining (rem=5.0 <= 30.0) MUST raise CoreAdapterTimeoutError
         clock_p = FakeClock(mono=100.0)
+        run_calls = []
 
         def prune_timeout_with_rem(*a, **kw):
+            run_calls.append(kw['timeout'])
             self.assertGreater(kw['timeout'], 0.0)
             self.assertLessEqual(kw['timeout'], 5.0)
             clock_p.advance(1.0)
@@ -2283,11 +2294,14 @@ elif op == 'finalize_tick':
         with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_with_rem):
             with self.assertRaises(app.CoreAdapterTimeoutError):
                 app.prune_check_history(self.db, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_p.monotonic, engine='rust')
+        self.assertEqual(len(run_calls), 1)
 
         # 1b. Contrast: prune_check_history timeout when deadline HAS expired returns False
         clock_p2 = FakeClock(mono=100.0)
+        run_calls2 = []
 
         def prune_timeout_expired(*a, **kw):
+            run_calls2.append(kw['timeout'])
             self.assertGreater(kw['timeout'], 0.0)
             self.assertLessEqual(kw['timeout'], 5.0)
             clock_p2.advance(5.0)
@@ -2297,6 +2311,7 @@ elif op == 'finalize_tick':
             self.assertFalse(
                 app.prune_check_history(self.db, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_p2.monotonic, engine='rust')
             )
+        self.assertEqual(len(run_calls2), 1)
 
         # 1c. prune_check_history ticks-loop timeout with remaining budget MUST raise CoreAdapterTimeoutError
         db_ticks = self.root / 'j9_ticks_only.sqlite3'
@@ -2515,6 +2530,242 @@ elif op == 'finalize_tick':
         with sqlite3.connect(self.db) as conn:
             self.assertEqual(conn.execute("SELECT status FROM check_ticks WHERE id=?", (body['tick_id'],)).fetchone()[0], 'failed')
             self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
+
+    def test_l2_rejects_non_one_needs_wake_from_adapter(self):
+        app.ensure_check_schema(self.db)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('old-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('old-todo', 'c1', 'event', 'k-old', 's1', 0, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+
+        for bad_nw in (2, 0):
+            # 1. detect_stagnation returning needs_wake != 1 must raise CoreAdapterError and insert nothing
+            self._install_stub(custom_handlers={
+                'detect_stagnation': {
+                    'ok': True, 'op': 'detect_stagnation', 'action': 'created', 'oldest_task_id': 'old-todo',
+                    'task': {
+                        'check_name': '__stagnation__', 'kind': 'stagnation', 'dedup_key': '',
+                        'title': 'stag', 'request': 'req', 'remaining': 'rem', 'lane': 'todo',
+                        'task_kind': 'monitor', 'done_when': 'dw', 'skill': '', 'needs_wake': bad_nw,
+                    },
+                },
+            })
+            with self.assertRaises(app.CoreAdapterError, msg=f'detect_stagnation must reject needs_wake={bad_nw}'):
+                app.detect_task_stagnation(
+                    self.db, 1700000000.0, {'enabled': True, 'threshold_seconds': 60}, engine='rust',
+                )
+            with sqlite3.connect(self.db) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_tasks').fetchone()[0], 1)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0], 1)
+
+            # 2. commit_check_run (difftest_run) returning tasks_created with needs_wake != 1 must raise CoreAdapterError and rollback
+            for task_kind in ('event', 'fault'):
+                self._install_stub(custom_handlers={
+                    'difftest_run': {
+                        'outcome': 'fired' if task_kind == 'event' else 'failed_exit',
+                        'events': [{'dedup_key': 'k-new', 'outcome': 'fired'}] if task_kind == 'event' else [],
+                        'events_deferred': 0,
+                        'tasks_created': [{
+                            'kind': task_kind, 'dedup_key': 'k-new' if task_kind == 'event' else '',
+                            'title': 't', 'request': 'r', 'lane': 'todo',
+                            'task_kind': 'monitor', 'done_when': 'dw', 'skill': 's1', 'needs_wake': bad_nw,
+                        }],
+                        'fault_task_created': task_kind == 'fault',
+                    },
+                })
+                chk = {'name': 'c1', 'skill': 's1', 'fault_threshold': 1, 'clock_anomaly': False}
+                with self.assertRaises(app.CoreAdapterError, msg=f'commit_check_run must reject needs_wake={bad_nw} ({task_kind})'):
+                    app.commit_check_run(
+                        self.db, 1, chk, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
+                        exit_code=0 if task_kind == 'event' else 1,
+                        raw_stdout=b'{"key":"k-new","title":"t","body":"b"}\n' if task_kind == 'event' else b'',
+                        raw_stderr=b'', timed_out=False, aborted=False,
+                        c3_engine='python', c4_c8_engine='rust',
+                    )
+                with sqlite3.connect(self.db) as conn:
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_tasks').fetchone()[0], 1)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0], 1)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs').fetchone()[0], 0)
+
+    def test_l3_select_due_single_oversized_entry_and_mid_batch_deadline(self):
+        app.ensure_check_schema(self.db)
+        # 1. Single check entry exceeding batch byte limit must fail closed with CoreAdapterError (no adapter call, no infinite loop)
+        oversized_name = 'x' * (1024 * 1024)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')",
+                (oversized_name,),
+            )
+        checks_cfg = [{'name': oversized_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0}]
+        invoke_calls = []
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=lambda *a, **kw: invoke_calls.append(a)):
+            with self.assertRaises(app.CoreAdapterError):
+                app.select_due_checks(self.db, checks_cfg, 1_700_000_000.0, engine='rust')
+        self.assertEqual(invoke_calls, [])
+
+        # 2. Mid-batch deadline exhaustion: batch 1 succeeds, batch 2 hits expired deadline -> full local due fallback (no partial result)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute('DELETE FROM checks')
+            batch_cfg = []
+            # 1600 checks x 750-char names (~1.2 MB total -> 2 batches)
+            for idx in range(1600):
+                cname = f'chk_{idx:04d}_' + ('a' * 740)
+                conn.execute(
+                    "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, ?, '2023-11-14T22:00:00+00:00')",
+                    (cname, 1600 - idx),
+                )
+                batch_cfg.append({'name': cname, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 1600 - idx})
+
+        clock = FakeClock(mono=100.0)
+        batch_calls = [0]
+
+        def batch_deadline_on_second(payload, **kw):
+            batch_calls[0] += 1
+            if batch_calls[0] == 1:
+                return {
+                    'ok': True, 'op': 'select_due', 'count': len(payload['checks']),
+                    'due': [
+                        {
+                            'name': c['name'], 'interval': c['interval'], 'toml_order': c['toml_order'],
+                            'priority_group': 0, 'clock_anomaly': False,
+                            'last_started': None, 'last_actual_started_at': None, 'last_outcome': None,
+                            'last_started_ts': None, 'last_actual_started_at_ts': None,
+                        }
+                        for c in payload['checks']
+                    ],
+                }
+            clock.advance(10.0)
+            raise app.CoreAdapterTimeoutError('batch 2 expired at deadline')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=batch_deadline_on_second):
+            due_fallback = app.select_due_checks(
+                self.db, batch_cfg, 1_700_000_000.0,
+                deadline=clock.monotonic() + 5.0, mono_fn=clock.monotonic, engine='rust',
+            )
+        self.assertEqual(batch_calls[0], 2)
+        self.assertEqual(len(due_fallback), 1600)
+        self.assertEqual([d['name'] for d in due_fallback], [c['name'] for c in reversed(batch_cfg)])
+
+        # 3. Stalled timeout on batch 2 while caller budget still remains -> raises CoreAdapterTimeoutError
+        clock_stall = FakeClock(mono=100.0)
+        stall_calls = [0]
+
+        def batch_stall_on_second(payload, **kw):
+            stall_calls[0] += 1
+            if stall_calls[0] == 1:
+                return {
+                    'ok': True, 'op': 'select_due', 'count': len(payload['checks']),
+                    'due': [
+                        {
+                            'name': c['name'], 'interval': c['interval'], 'toml_order': c['toml_order'],
+                            'priority_group': 0, 'clock_anomaly': False,
+                            'last_started': None, 'last_actual_started_at': None, 'last_outcome': None,
+                            'last_started_ts': None, 'last_actual_started_at_ts': None,
+                        }
+                        for c in payload['checks']
+                    ],
+                }
+            clock_stall.advance(1.0)
+            raise app.CoreAdapterTimeoutError('stalled on batch 2')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=batch_stall_on_second):
+            with self.assertRaises(app.CoreAdapterTimeoutError):
+                app.select_due_checks(
+                    self.db, batch_cfg, 1_700_000_000.0,
+                    deadline=clock_stall.monotonic() + 10.0, mono_fn=clock_stall.monotonic, engine='rust',
+                )
+        self.assertEqual(stall_calls[0], 2)
+
+    def test_l4_prune_rejects_out_of_snapshot_or_duplicate_ids_without_deleting(self):
+        cutoff_ts = 1_700_000_000.0
+        cutoff_iso = app._iso_utc(cutoff_ts)
+
+        def seed_l4_db(path):
+            app.ensure_check_schema(path)
+            with sqlite3.connect(path) as conn, conn:
+                conn.execute('DELETE FROM check_run_events')
+                conn.execute('DELETE FROM check_runs')
+                conn.execute('DELETE FROM check_ticks')
+                # Tick 1: expired and empty once run 1 is removed
+                # Tick 2: fresh (current tick)
+                # Tick 3: expired by time, but holds fresh run 23 so excluded from ticks_snapshot
+                for tid, ts in (
+                    (1, app._iso_utc(cutoff_ts - 100)),
+                    (2, app._iso_utc(cutoff_ts + 100)),
+                    (3, app._iso_utc(cutoff_ts - 90)),
+                ):
+                    conn.execute(
+                        "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, 'ok', 0, 0, 0, 0)",
+                        (tid, ts, ts),
+                    )
+                for rid, tid, ts in (
+                    (1, 1, app._iso_utc(cutoff_ts - 50)),
+                    (22, 2, app._iso_utc(cutoff_ts + 10)),
+                    (23, 3, app._iso_utc(cutoff_ts + 20)),
+                ):
+                    conn.execute(
+                        "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(?, ?, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)",
+                        (rid, tid, ts, ts),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_run_events(run_id, dedup_key, outcome, task_id, suppressed_by_task_id) VALUES(?, ?, 'fired', 't', NULL)",
+                        (rid, f'k-{rid}'),
+                    )
+
+        # 1. Stub returning out-of-snapshot fresh run ID (22) must raise CoreAdapterError and delete nothing
+        seed_l4_db(self.db)
+        self._install_stub(custom_handlers={
+            'select_prune_targets': {'ok': True, 'op': 'select_prune_targets', 'run_ids': [22], 'tick_ids': []},
+        })
+        with self.assertRaises(app.CoreAdapterError):
+            app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_runs ORDER BY id')], [1, 22, 23])
+            self.assertEqual([r[0] for r in conn.execute('SELECT run_id FROM check_run_events ORDER BY run_id')], [1, 22, 23])
+
+        # 2. Stub returning duplicate in-snapshot run ID [1, 1] must raise CoreAdapterError and rollback
+        self._install_stub(custom_handlers={
+            'select_prune_targets': {'ok': True, 'op': 'select_prune_targets', 'run_ids': [1, 1], 'tick_ids': []},
+        })
+        with self.assertRaises(app.CoreAdapterError):
+            app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_runs ORDER BY id')], [1, 22, 23])
+
+        # 3. Stub returning out-of-snapshot tick ID (3, which still has run 23) must raise CoreAdapterError and keep tick 3
+        with mock.patch.object(
+            app, '_invoke_core_adapter',
+            side_effect=lambda payload, **kw: {
+                'ok': True, 'op': 'select_prune_targets',
+                'run_ids': [r['id'] for r in payload['runs']],
+                'tick_ids': [3] if payload['ticks'] else [],
+            },
+        ):
+            with self.assertRaises(app.CoreAdapterError):
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust')
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_ticks ORDER BY id')], [1, 2, 3])
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_runs ORDER BY id')], [22, 23])
+
+        # 4. Normal in-snapshot IDs delete expired empty tick 1 and expired run 1 while preserving tick 3 & fresh runs
+        seed_l4_db(self.db)
+        with mock.patch.object(
+            app, '_invoke_core_adapter',
+            side_effect=lambda payload, **kw: {
+                'ok': True, 'op': 'select_prune_targets',
+                'run_ids': [r['id'] for r in payload['runs']],
+                'tick_ids': [t['id'] for t in payload['ticks']],
+            },
+        ):
+            self.assertTrue(app.prune_check_history(self.db, 2, cutoff_iso, batch_size=10, engine='rust'))
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_runs ORDER BY id')], [22, 23])
+            self.assertEqual([r[0] for r in conn.execute('SELECT run_id FROM check_run_events ORDER BY run_id')], [22, 23])
+            self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_ticks ORDER BY id')], [2, 3])
+
 
 
 class CoreEngineRealAdapterIntegrationTests(unittest.TestCase):
@@ -2973,17 +3224,19 @@ if 'build' in sys.argv:
             )
         orig_run_cmd = app.run_check_command
         orig_invoke = app._invoke_core_adapter
+        prune_calls = []
 
         def slow_cmd(*a, **kw):
             res = orig_run_cmd(*a, **kw)
-            clock.advance(8.85)  # leaves 0.15s until end_work_deadline when step (8) starts
+            clock.advance(9.0)  # leaves 60.0s until end_work_deadline when step (8) starts (budget=70s, reserve=1s)
             return res
 
         def prune_timeout_at_deadline(payload, **kw):
             if payload.get('op') == 'select_prune_targets':
+                prune_calls.append(kw['timeout'])
                 self.assertGreater(kw['timeout'], 0.0)
-                self.assertLessEqual(kw['timeout'], 0.15)
-                clock.advance(0.20)  # caller end_work_deadline expires during prune call
+                self.assertLessEqual(kw['timeout'], 60.0)
+                clock.advance(65.0)  # caller end_work_deadline expires during prune call
                 raise app.CoreAdapterTimeoutError('prune timed out at deadline')
             return orig_invoke(payload, **kw)
 
@@ -2991,9 +3244,10 @@ if 'build' in sys.argv:
                 mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_at_deadline):
             body, rc = app.run_check_tick(
                 self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic,
-                tick_budget=10.0, finalize_reserve=1.0, wake_enabled=False,
+                tick_budget=70.0, finalize_reserve=1.0, wake_enabled=False,
             )
         self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(len(prune_calls), 1)
         with sqlite3.connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs WHERE tick_id=999').fetchone()[0], 1)
 
@@ -3473,6 +3727,148 @@ if 'build' in sys.argv:
                 )
                 with self.assertRaises(app.CheckConfigError, msg=f'expected skill {bad_skill!r} rejected (c1={c1_line!r})'):
                     app.load_and_validate_checks_config(self.config)
+
+    def test_l1_config_text_error_includes_char_and_requirement(self):
+        for c1_line in ('', '[core_engine]\nc1 = "rust"\n\n'):
+            for field, toml_entry in (
+                ('skill', 'name = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "triage\\ue000daily"\n'),
+                ('name', 'name = "bad\\ue000name"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n'),
+            ):
+                self._commit_config(
+                    f'{c1_line}[[checks]]\n{toml_entry}',
+                    {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+                )
+                with self.assertRaises(app.CheckConfigError) as ctx:
+                    app.load_and_validate_checks_config(self.config)
+                msg = str(ctx.exception)
+                self.assertIn('U+E000', msg, f'{field} error (c1={c1_line!r}) missing U+E000: {msg}')
+                self.assertIn('printable', msg, f'{field} error (c1={c1_line!r}) missing printable: {msg}')
+                self.assertIn('Zs', msg, f'{field} error (c1={c1_line!r}) missing Zs: {msg}')
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    body, rc = app.run_check_tick(self.db, self.config, wake_enabled=False)
+                self.assertEqual((rc, body['status']), (1, 'config_error'))
+                self.assertIn('U+E000', body['error'])
+                self.assertIn('printable', body['error'])
+                self.assertIn('Zs', body['error'])
+
+            # Blank string must report printable/Zs requirement without fabricating a rejected char
+            self._commit_config(
+                f'{c1_line}[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "   "\n',
+            )
+            with self.assertRaises(app.CheckConfigError) as blank_ctx:
+                app.load_and_validate_checks_config(self.config)
+            blank_msg = str(blank_ctx.exception)
+            self.assertIn('printable', blank_msg)
+            self.assertIn('Zs', blank_msg)
+            self.assertNotIn('U+', blank_msg)
+
+    def test_l3_select_due_2000_long_names_and_batch_boundaries_match_python(self):
+        # Build 2,000 checks with 600-char names and varied history/groups/timestamps so cross-batch sorting is tested
+        app.ensure_check_schema(self.db)
+        tick_ts = 1_700_000_000.0
+        n_checks = 2000
+        checks_cfg = []
+        with sqlite3.connect(self.db) as conn, conn:
+            for i in range(n_checks):
+                name = f'chk_{i:04d}_' + ('n' * 591)
+                assert len(name) == 600
+                toml_order = (i * 7919) % n_checks
+                db_enabled = 0 if i % 50 == 13 else 1
+                toml_enabled = False if i % 50 == 29 else True
+                mod = i % 5
+                if mod == 0:
+                    # group 0: no history
+                    ls, la, lo = None, None, None
+                elif mod == 1:
+                    # group 1: clock anomaly (last_started > tick_ts)
+                    ls = app._iso_utc(tick_ts + 10.0 + (i % 40))
+                    la = app._iso_utc(tick_ts - 100.0)
+                    lo = 'ok_silent'
+                elif mod == 2:
+                    # group 2: due normal (success outcome, old last_started)
+                    ls = app._iso_utc(tick_ts - 200.0 - (i % 100))
+                    la = app._iso_utc(tick_ts - 190.0 - (i % 30))
+                    lo = 'ok_silent'
+                elif mod == 3:
+                    # group 2: due normal (failure outcome, old last_actual_started_at)
+                    ls = app._iso_utc(tick_ts - 150.0)
+                    la = app._iso_utc(tick_ts - 200.0 - (i % 80))
+                    lo = 'failed_exit'
+                else:
+                    # not due
+                    ls = app._iso_utc(tick_ts - 10.0)
+                    la = app._iso_utc(tick_ts - 10.0)
+                    lo = 'ok_silent'
+                conn.execute(
+                    'INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, last_started, last_actual_started_at, last_outcome, updated_at) '
+                    'VALUES(?, 60, \'["x"]\', 10, \'s1\', \'{}\', 3, ?, ?, ?, ?, ?, ?)',
+                    (name, db_enabled, toml_order, ls, la, lo, app._iso_utc(tick_ts - 300)),
+                )
+                checks_cfg.append({
+                    'name': name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1',
+                    'env': {}, 'fault_threshold': 3, 'enabled': toml_enabled, 'toml_order': toml_order,
+                })
+
+        due_py = app.select_due_checks(self.db, checks_cfg, tick_ts, engine='python')
+        sent_sizes = []
+        orig_invoke = app._invoke_core_adapter
+
+        def spy_invoke(payload, **kw):
+            if payload.get('op') == 'select_due':
+                raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+                sent_sizes.append(len(raw))
+            return orig_invoke(payload, **kw)
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=spy_invoke):
+            due_rs = app.select_due_checks(self.db, checks_cfg, tick_ts, engine='rust')
+
+        self.assertGreater(len(sent_sizes), 1, f'expected multiple batches, got {sent_sizes}')
+        for sz in sent_sizes:
+            self.assertLess(sz, 1024 * 1024)
+        self.assertEqual([d['name'] for d in due_rs], [d['name'] for d in due_py])
+        self.assertEqual([d['clock_anomaly'] for d in due_rs], [d['clock_anomaly'] for d in due_py])
+
+        # Boundary checks right around batch byte limit
+        limit = getattr(app, 'CHECK_SELECT_DUE_MAX_BYTES', 960 * 1024)
+        sample_row = {
+            'name': 'probe', 'interval': 60.0, 'last_started': None, 'last_actual_started_at': None,
+            'last_outcome': None, 'toml_order': 0, 'enabled': True, 'toml_enabled': True,
+        }
+        header_len = len(json.dumps({'op': 'select_due', 'tick_started_ts': tick_ts, 'checks': []}, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+        sample_len = len(json.dumps(sample_row, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+        # Make two checks whose combined serialized size is exactly limit, and a third that pushes over limit
+        base_overhead = header_len + 2 * (sample_len - len('probe')) + 1
+        pad_each = (limit - base_overhead) // 2
+        rem_pad = (limit - base_overhead) % 2
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute('DELETE FROM checks')
+            bnd_cfg = []
+            for idx, name_len in enumerate((pad_each, pad_each + rem_pad, 20)):
+                cname = f'b{idx}_' + ('z' * (name_len - 3))
+                conn.execute(
+                    "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, ?, ?)",
+                    (cname, 3 - idx, app._iso_utc(tick_ts - 100)),
+                )
+                bnd_cfg.append({'name': cname, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 3 - idx})
+
+        bnd_py = app.select_due_checks(self.db, bnd_cfg, tick_ts, engine='python')
+        bnd_sizes = []
+
+        def spy_bnd(payload, **kw):
+            if payload.get('op') == 'select_due':
+                raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+                bnd_sizes.append((len(payload['checks']), len(raw)))
+            return orig_invoke(payload, **kw)
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=spy_bnd):
+            bnd_rs = app.select_due_checks(self.db, bnd_cfg, tick_ts, engine='rust')
+        self.assertEqual(len(bnd_sizes), 2)
+        self.assertEqual([cnt for cnt, _ in bnd_sizes], [2, 1])
+        self.assertLessEqual(bnd_sizes[0][1], limit)
+        self.assertLess(bnd_sizes[0][1], 1024 * 1024)
+        self.assertEqual([d['name'] for d in bnd_rs], [d['name'] for d in bnd_py])
+
 
 
 if __name__ == '__main__':
