@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local decision inbox, using only the Python standard library."""
 import argparse
+import atexit
+from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import errno
@@ -444,6 +446,9 @@ class Store:
     def __init__(self, path, readonly=False):
         self.path = str(path)
         self.readonly = readonly
+        # demo seed は合成タスクを大量に作るため、その間だけ tasks.created の送出を止める。
+        # 通常の add_task 経路では False のままで、挙動は変えない。
+        self.suppress_task_created_otel = False
         if readonly:
             return
         parent = Path(path).parent
@@ -779,7 +784,8 @@ class Store:
             connection.execute(f'INSERT INTO tasks({names}) VALUES({",".join("?" * (len(TASK_FIELDS) + 4))})',
                                (item['id'], *(item[key] for key in TASK_FIELDS), 'todo', now, now))
             created = dict(connection.execute('SELECT * FROM tasks WHERE id=?', (item['id'],)).fetchone())
-        _emit_task_created(created['kind'], source='add_task')
+        if not self.suppress_task_created_otel:
+            _emit_task_created(created['kind'], source='add_task')
         return created
 
     @staticmethod
@@ -1404,6 +1410,16 @@ class Store:
         return self.get(identifier)
 
 def seed_demo(store):
+    # seed が作る合成タスクは実利用の判断ではないため、tasks.created の OTel 送出を抑止する。
+    # 起動時に export deadline 分待たされるのを避ける (通常の add_task では送出する)。
+    store.suppress_task_created_otel = True
+    try:
+        _seed_demo(store)
+    finally:
+        store.suppress_task_created_otel = False
+
+
+def _seed_demo(store):
     names = [
         ('レビュー指摘にどう対応するか', '開発チーム', 'urgent', '共通化を今回の修正に含めるか決めてください。', 'レビューで 3 か所の重複が指摘されました。明日のリリースへの影響を抑えたい状況です。'),
         ('段階的な公開の範囲を決める', 'プロダクトチーム', 'normal', '最初に公開する利用者の範囲を決めてください。', '基本動作の確認は完了しています。大量データの操作感は未確認です。'),
@@ -2060,15 +2076,86 @@ OTEL_DURATION_BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0
 OTEL_SCOPE_NAME = 'cue'
 
 
+# OTel の warning は本体処理 (check tick など) を stderr の backpressure で止めないよう、
+# 上限付きキュー + daemon thread で非同期に書く。キューがあふれたら警告は落とす (fail-open)。
+_OTEL_WARN_MAX_QUEUE = 64
+_OTEL_WARN_QUEUE = deque()
+_OTEL_WARN_COND = threading.Condition()
+_OTEL_WARN_THREAD = None
+_OTEL_WARN_PENDING = 0
+
+
+def _otel_warn_worker():
+    global _OTEL_WARN_PENDING
+    while True:
+        with _OTEL_WARN_COND:
+            while not _OTEL_WARN_QUEUE:
+                _OTEL_WARN_COND.wait()
+            stream, message = _OTEL_WARN_QUEUE.popleft()
+        try:
+            with suppress(OSError, ValueError):
+                print(f'warning: {message}', file=stream)
+        finally:
+            with _OTEL_WARN_COND:
+                _OTEL_WARN_PENDING -= 1
+                _OTEL_WARN_COND.notify_all()
+
+
 def _otel_warn(message):
-    with suppress(OSError, ValueError):
-        print(f'warning: {message}', file=sys.stderr)
+    """OTel 警告をキューに積む。呼び出し側は stderr の書き込み完了を待たない。"""
+    global _OTEL_WARN_THREAD, _OTEL_WARN_PENDING
+    stream = sys.stderr
+    if stream is None:
+        return
+    with _OTEL_WARN_COND:
+        if len(_OTEL_WARN_QUEUE) >= _OTEL_WARN_MAX_QUEUE:
+            return
+        _OTEL_WARN_QUEUE.append((stream, message))
+        _OTEL_WARN_PENDING += 1
+        thread = _OTEL_WARN_THREAD
+        if thread is None or not thread.is_alive():
+            try:
+                thread = threading.Thread(target=_otel_warn_worker, name='otel-warn', daemon=True)
+                thread.start()
+            except Exception:
+                # 警告経路の失敗で本体を止めない。積んだ分は諦める。
+                _OTEL_WARN_QUEUE.pop()
+                _OTEL_WARN_PENDING -= 1
+                return
+            _OTEL_WARN_THREAD = thread
+        _OTEL_WARN_COND.notify()
 
 
-def _format_otel_export_error(error):
+def _otel_warn_drain(timeout=2.0):
+    """テストと終了処理用。未完了の警告が書き終わるまで待つ (timeout で打ち切る)。"""
+    global _OTEL_WARN_PENDING
+    end = time.monotonic() + timeout
+    with _OTEL_WARN_COND:
+        while _OTEL_WARN_PENDING:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            _OTEL_WARN_COND.wait(remaining)
+
+
+atexit.register(_otel_warn_drain)
+
+
+def _format_otel_export_error(error, endpoint=None):
     if isinstance(error, urllib.error.HTTPError):
-        return f'failed to export OTel metrics: HTTP {error.code}: {error.reason!r}'
-    return f'failed to export OTel metrics: {error!r}'
+        message = f'HTTP {error.code}: {error.reason!r}'
+    else:
+        message = repr(error)
+    if endpoint:
+        # endpoint の path にトークンを埋める運用がありうる。例外の repr に URL が
+        # 混ざっても warning に残さないよう、設定済み URL を丸ごと伏せる。
+        candidates = {endpoint}
+        metrics_suffix = '/v1/metrics'
+        if endpoint.endswith(metrics_suffix):
+            candidates.add(endpoint[:-len(metrics_suffix)])
+        for value in sorted((value for value in candidates if value), key=len, reverse=True):
+            message = message.replace(value, '<endpoint>')
+    return f'failed to export OTel metrics: {message}'
 
 
 def _otel_config_from_env():
@@ -2088,8 +2175,15 @@ def _otel_config_from_env():
             raise ValueError('invalid scheme or host')
         if parsed.username is not None or parsed.password is not None:
             raise ValueError('userinfo is not allowed')
-        if parsed.query or parsed.fragment or '?' in endpoint or '#' in endpoint:
+        # urlsplit は '?' / '#' を query / fragment に切り出すが、末尾の裸の '?' / '#' は
+        # 空の query / fragment になり parsed.query / parsed.fragment では検出できない。
+        # 生文字列に区切りが含まれる時点で endpoint として不正なので、生文字列で弾く。
+        # この検査は parsed.query / parsed.fragment の検査を包含する (どちらかが非空なら
+        # 元の文字列に区切りがある) ため、二重の条件は置かない。
+        if '?' in endpoint or '#' in endpoint:
             raise ValueError('query and fragment are not allowed')
+        # 不正なポート (非数値・範囲外) は parsed.port へのアクセスで ValueError になる。
+        # 値自体は使わず、この式で検証だけ行う。
         parsed.port
     except ValueError:
         # endpoint の値は warning に出さない。scheme 欠落のような malformed な値では
@@ -2178,22 +2272,44 @@ def _post_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC):
 _OTEL_EXPORT_LOCK = threading.Lock()
 _OTEL_EXPORT_IN_FLIGHT = False
 _OTEL_EXPORT_SKIPPED = 0
+_OTEL_EXPORT_STARTED_AT = None
+_OTEL_EXPORT_DEADLINE = OTEL_EXPORT_DEADLINE_SEC
+_OTEL_EXPORT_GENERATION = 0
+# export 用スレッドが DNS 解決などで永久に戻らない場合に備え、開始から deadline の
+# この倍数を超えたら stale とみなしてフラグを強制解放する。通常の deadline 超過
+# (thread.join が戻るケース) では stale 扱いにしない十分大きな値にする。
+OTEL_EXPORT_STALE_DEADLINE_FACTOR = 10
 
 
 def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC, deadline=OTEL_EXPORT_DEADLINE_SEC):
-    global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_SKIPPED
+    global _OTEL_EXPORT_IN_FLIGHT, _OTEL_EXPORT_SKIPPED, _OTEL_EXPORT_STARTED_AT
+    global _OTEL_EXPORT_DEADLINE, _OTEL_EXPORT_GENERATION
+    stale_released = False
     with _OTEL_EXPORT_LOCK:
+        skipped = 0
         if _OTEL_EXPORT_IN_FLIGHT:
-            # 前の export がまだ終わっていない間は新しい export を開始せず skip として数える。
-            # deadline 超過後も daemon thread が残りうるため、live な export thread は最大 1 に制限される
-            _OTEL_EXPORT_SKIPPED += 1
-            skipped = _OTEL_EXPORT_SKIPPED
-        else:
+            stale_after = max(deadline, _OTEL_EXPORT_DEADLINE) * OTEL_EXPORT_STALE_DEADLINE_FACTOR
+            started_at = _OTEL_EXPORT_STARTED_AT
+            if started_at is not None and time.monotonic() - started_at > stale_after:
+                # in-flight のまま戻らない旧スレッドを諦め、新しい export を開始できるようにする。
+                _OTEL_EXPORT_IN_FLIGHT = False
+                stale_released = True
+            else:
+                # 前の export がまだ終わっていない間は新しい export を開始せず skip として数える。
+                # deadline 超過後も daemon thread が残りうるため、live な export thread は最大 1 に制限される
+                _OTEL_EXPORT_SKIPPED += 1
+                skipped = _OTEL_EXPORT_SKIPPED
+        if not _OTEL_EXPORT_IN_FLIGHT:
             _OTEL_EXPORT_IN_FLIGHT = True
             # skip カウンタは export のエピソードごとに数え直す (新しい export が
             # 開始できたら、次に固まったときの「初回 skip」で改めて warning を出すため)
             _OTEL_EXPORT_SKIPPED = 0
-            skipped = 0
+            _OTEL_EXPORT_GENERATION += 1
+            generation = _OTEL_EXPORT_GENERATION
+            _OTEL_EXPORT_STARTED_AT = time.monotonic()
+            _OTEL_EXPORT_DEADLINE = deadline
+    if stale_released:
+        _otel_warn('OTel export in-flight flag was stale; releasing it and starting a new export')
     if skipped:
         # skip が続くこと自体は運用者が気づけるよう、初回と節目だけ warning を出す
         if skipped == 1 or skipped % 100 == 0:
@@ -2210,14 +2326,18 @@ def _export_otlp_json(metrics_url, body_bytes, *, timeout=OTEL_HTTP_TIMEOUT_SEC,
             result['error'] = exc
         finally:
             with _OTEL_EXPORT_LOCK:
-                _OTEL_EXPORT_IN_FLIGHT = False
+                # 旧世代のスレッドが遅れて終了しても、stale 解放後に始まった新しい
+                # export のフラグを消さない。
+                if _OTEL_EXPORT_GENERATION == generation:
+                    _OTEL_EXPORT_IN_FLIGHT = False
 
     try:
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
     except Exception:
         with _OTEL_EXPORT_LOCK:
-            _OTEL_EXPORT_IN_FLIGHT = False
+            if _OTEL_EXPORT_GENERATION == generation:
+                _OTEL_EXPORT_IN_FLIGHT = False
         raise
     thread.join(timeout=deadline)
     if thread.is_alive():
@@ -2373,7 +2493,7 @@ class _OTelMetricsBatch:
             if partial_warning:
                 _otel_warn(partial_warning)
         except Exception as error:
-            _otel_warn(_format_otel_export_error(error))
+            _otel_warn(_format_otel_export_error(error, endpoint=self.url))
 
 
 def _otel_metrics_from_env():
