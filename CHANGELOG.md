@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.0.12](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.11...v0.0.12) - 2026-12-05
+
+- feat(core-rs): C2 due 判定と C3 stdout 検証の Rust 実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/94
+- feat(core-rs): C4–C8 commit 判断束と difftest run ケース対応を実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/96
+- feat(core-rs): C1 設定検証の純粋部分と checks 鏡同期の差分計算を実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/97
+- feat(core-rs): C10 滞留検出の純粋判断コアと detect_stagnation op を実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/98
+- feat(core-rs): C11 wake 判断と C12 finalize/prune/読み取り集計 (X1 含む) を実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/99
+- fix: OTel glue と core-rs の軽微な指摘を一括対応する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/100
+- feat(#848): offline difftest 基盤の全コア化 (C1–C12) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/101
+- fix(core_difftest): gate gh-152079 isoformat quirk case by probe by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/102
+
 ## [v0.0.11](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.10...v0.0.11) - 2026-12-03
 
 - fix: OTel export ガードの polish (PR #90 の cross-check should/nit 対応) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/92
