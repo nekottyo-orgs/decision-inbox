@@ -1197,22 +1197,21 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         self.assertIn((10,), dump_tables(db_rs)[2])
 
         # Deadline expiration during adapter call must defer (return False, NOT raise CoreAdapterError),
-        # delete nothing, and finish within tight budget
+        # delete nothing, and finish within tight budget (J9: deterministic FakeClock exhaustion)
         db_dl = self.root / 'prune_dl.sqlite3'
         seed_prune_db(db_dl)
-        _write_exec(
-            self.stub_bin,
-            """#!/usr/bin/env python3
-import json, sys, time
-req = json.load(sys.stdin)
-time.sleep(0.25)
-print(json.dumps({'ok': True, 'op': 'select_prune_targets', 'run_ids': [1], 'tick_ids': []}))
-""",
-        )
+        clock_dl = FakeClock(mono=100.0)
+
+        def prune_timeout_at_deadline(*a, **kw):
+            clock_dl.advance(0.20)  # caller deadline (+0.15s) expires during adapter call
+            raise app.CoreAdapterTimeoutError('timed out at deadline')
+
         t0 = time.monotonic()
-        res_dl = app.prune_check_history(
-            db_dl, 10, cutoff_iso, batch_size=2, deadline=time.monotonic() + 0.15, mono_fn=time.monotonic, engine='rust',
-        )
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_at_deadline):
+            res_dl = app.prune_check_history(
+                db_dl, 10, cutoff_iso, batch_size=2,
+                deadline=clock_dl.monotonic() + 0.15, mono_fn=clock_dl.monotonic, engine='rust',
+            )
         self.assertFalse(res_dl)
         self.assertLess(time.monotonic() - t0, 1.0)
         with sqlite3.connect(db_dl) as conn:
@@ -1846,19 +1845,20 @@ elif op == 'finalize_tick':
             conn.execute(
                 "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES('c1', 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')"
             )
-        stall_stub = self.root / 'stall-select-due'
-        _write_exec(
-            stall_stub,
-            '#!/usr/bin/env python3\nimport sys, time\nsys.stdin.read()\ntime.sleep(5)\n',
-        )
-        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stall_stub)
         checks_cfg = [{'name': 'c1', 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0}]
-        # rem = 1.0 <= 30.0; adapter times out at wait_deadline (~0.65s) and exits on SIGTERM while ~0.35s > 0 remains -> MUST fail closed
-        with self.assertRaises(app.CoreAdapterTimeoutError):
-            app.select_due_checks(
-                self.db, checks_cfg, 1_700_000_000.0,
-                deadline=time.monotonic() + 1.0, mono_fn=time.monotonic, engine='rust',
-            )
+        # J7: Deterministic remaining-budget timeout check via FakeClock + mock (no wall-clock dependency)
+        clock_rem = FakeClock(mono=100.0)
+
+        def timeout_with_remaining(*a, **kw):
+            clock_rem.advance(4.0)  # 6.0s still remains (rem_at_call=10.0 <= 30.0)
+            raise app.CoreAdapterTimeoutError('cutoff timeout')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=timeout_with_remaining):
+            with self.assertRaises(app.CoreAdapterTimeoutError):
+                app.select_due_checks(
+                    self.db, checks_cfg, 1_700_000_000.0,
+                    deadline=clock_rem.monotonic() + 10.0, mono_fn=clock_rem.monotonic, engine='rust',
+                )
 
         # Contrast: when caller deadline HAS expired at timeout (FakeClock advances past deadline), local due fallback runs
         clock = FakeClock(mono=100.0)
@@ -1948,34 +1948,28 @@ elif op == 'finalize_tick':
             '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
-        stall_fin = self.root / 'stall-finalize'
-        _write_exec(
-            stall_fin,
-            """#!/usr/bin/env python3
-import json, sys, time
-req = json.load(sys.stdin)
-if req.get('op') == 'select_prune_targets':
-    print(json.dumps({'ok': True, 'op': 'select_prune_targets', 'run_ids': [], 'tick_ids': []}))
-    sys.exit(0)
-time.sleep(15)
-""",
-        )
-        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stall_fin)
         clock = FakeClock()
         err_buf = io.StringIO()
         orig_run_cmd = app.run_check_command
 
-        def cmd_leaves_two_sec(*a, **kw):
+        def cmd_leaves_ten_sec(*a, **kw):
             res = orig_run_cmd(*a, **kw)
-            clock.advance(8.0)  # leaves 2.0s (<= 30s) for finalize_tick
+            clock.advance(20.0)  # leaves 10.0s (<= 30s) for finalize_tick
             return res
 
-        # finalize_reserve=2.0 <= 30.0: adapter times out at ~1.5s, leaving ~0.5s > 0 -> MUST fail closed (NOT budget path)
-        with mock.patch.object(app, 'run_check_command', side_effect=cmd_leaves_two_sec), \
+        def finalize_timeout_with_remaining(payload, **kw):
+            if payload.get('op') == 'finalize_tick':
+                clock.advance(4.0)  # 6.0s > 0 still remains before tick_deadline
+                raise app.CoreAdapterTimeoutError('core adapter timed out')
+            return {'ok': True, 'op': payload.get('op'), 'run_ids': [], 'tick_ids': []}
+
+        # J7: Deterministic remaining-budget finalize timeout (rem_at_call=10.0 <= 30.0, 6.0s left) -> MUST fail closed
+        with mock.patch.object(app, 'run_check_command', side_effect=cmd_leaves_ten_sec), \
+                mock.patch.object(app, '_invoke_core_adapter', side_effect=finalize_timeout_with_remaining), \
                 contextlib.redirect_stderr(err_buf):
             body, rc = app.run_check_tick(
                 self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic,
-                tick_budget=10.0, finalize_reserve=2.0, wake_enabled=False,
+                tick_budget=30.0, finalize_reserve=10.0, wake_enabled=False,
             )
         self.assertEqual((rc, body['status']), (1, 'failed'))
         self.assertIn('timed out', body['error'])
@@ -2091,6 +2085,359 @@ time.sleep(15)
         self.assertEqual((rc2, body2['status']), (1, 'failed'))
         self.assertIn('commit failed before deadline', body2['error'])
         self.assertIn(('counter', 'cue.tick.runs', 1, {'status': 'failed'}), recorded)
+
+    def test_j1_finalize_tick_rejects_mismatched_proposed_status_and_db_error_ok_claims(self):
+        # Pattern 1 (CR#1): stagnation failure -> proposed_status='failed', stub returns ok/ok/ok + exit_code=0 -> must fail closed
+        self._commit_config(
+            '[core_engine]\nc10 = "rust"\nc12 = "rust"\n\n[task_stagnation]\nenabled = true\nthreshold_seconds = 60\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        _write_exec(
+            self.stub_bin,
+            """#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+op = req.get('op')
+if op == 'detect_stagnation':
+    print(json.dumps({'ok': False, 'op': op, 'error': {'code': 'boom', 'message': 'stagnation failed'}}))
+    sys.exit(1)
+elif op == 'select_prune_targets':
+    print(json.dumps({'ok': True, 'op': op, 'run_ids': [], 'tick_ids': []}))
+elif op == 'finalize_tick':
+    tu = {'tick_id': req['tick_id'], 'finished_at': req['finished_at'], 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    rb = {'tick_id': req['tick_id'], 'status': 'ok', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': tu, 'result_body': rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 0.1}}))
+""",
+        )
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(self.stub_bin)
+        clock = FakeClock()
+        with contextlib.redirect_stderr(io.StringIO()):
+            body, rc = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertEqual((rc, body['status']), (1, 'failed'))
+        self.assertIn('mismatch', body['error'])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
+            self.assertEqual(conn.execute('SELECT status FROM check_ticks WHERE id=?', (body['tick_id'],)).fetchone()[0], 'failed')
+
+        # Pattern 2 (CR#1): db_error path (expect_tick_update=False) where stub returns status='ok' + exit_code=0 -> must fail closed
+        self._commit_config(
+            '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        _write_exec(
+            self.stub_bin,
+            """#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+op = req.get('op')
+if op == 'select_prune_targets':
+    print(json.dumps({'ok': True, 'op': op, 'run_ids': [], 'tick_ids': []}))
+elif op == 'finalize_tick':
+    tu = None if req['db_error'] else {'tick_id': req['tick_id'], 'finished_at': req['finished_at'], 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    rb = {'tick_id': req['tick_id'], 'status': 'ok', 'started_at': req['started_at'], 'finished_at': req['finished_at'], 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0}
+    print(json.dumps({'ok': True, 'op': 'finalize_tick', 'tick_update': tu, 'result_body': rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 0.1}}))
+""",
+        )
+        orig_db = app._check_db
+
+        @contextlib.contextmanager
+        def fail_on_finalize_update(dbp, *, busy_timeout_ms=5000):
+            saw = [False]
+            with orig_db(dbp, busy_timeout_ms=busy_timeout_ms) as conn:
+                class Spy:
+                    def execute(self, sql, params=()):
+                        if 'UPDATE check_ticks' in sql:
+                            saw[0] = True
+                        return conn.execute(sql, params)
+
+                    def __getattr__(self, item):
+                        return getattr(conn, item)
+
+                yield Spy()
+                if saw[0]:
+                    raise sqlite3.OperationalError('disk full on finalize')
+
+        clock.advance(120)
+        with mock.patch.object(app, '_check_db', side_effect=fail_on_finalize_update), \
+                contextlib.redirect_stderr(io.StringIO()):
+            body2, rc2 = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertEqual((rc2, body2['status']), (1, 'failed'))
+        self.assertIn('disk full on finalize', body2['error'])
+
+        # Direct validator checks for proposed_status / db_error combinations
+        base_rb = {
+            'tick_id': 1, 'status': 'ok',
+            'started_at': '2023-11-14T22:00:00+00:00', 'finished_at': '2023-11-14T22:00:01+00:00',
+            'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0,
+        }
+        with self.assertRaises(app.CoreAdapterError):
+            app._adapter_validate_finalize_tick(
+                {'tick_update': None, 'result_body': base_rb, 'exit_code': 0, 'end_wake_truncated': False, 'otel': {'status': 'ok', 'duration_sec': 0.1}},
+                expect_tick_update=False, expected_tick_id=1, proposed_status='ok', proposed_exit_code=0,
+            )
+        with self.assertRaises(app.CoreAdapterError):
+            app._adapter_validate_finalize_tick(
+                {
+                    'tick_update': {'tick_id': 1, 'finished_at': '2023-11-14T22:00:01+00:00', 'status': 'aborted', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0},
+                    'result_body': {**base_rb, 'status': 'aborted'}, 'exit_code': 0, 'end_wake_truncated': False,
+                    'otel': {'status': 'aborted', 'duration_sec': 0.1},
+                },
+                expect_tick_update=True, expected_tick_id=1, proposed_status='ok', proposed_exit_code=0,
+            )
+
+    def test_j5_wake_prepare_timeout_or_error_before_deadline_runs_local_recovery(self):
+        app.ensure_check_schema(self.db)
+
+        def seed():
+            with sqlite3.connect(self.db) as conn, conn:
+                conn.execute('DELETE FROM check_tasks')
+                conn.execute('DELETE FROM tasks')
+                for tid, lane, pane in (('t-done', 'done', ''), ('t-claimed', 'todo', 'pane1'), ('t-todo', 'todo', '')):
+                    conn.execute(
+                        "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES(?, 't', 'r', ?, '', '', '', ?, NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')",
+                        (tid, pane, lane),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES(?, 'c1', 'event', ?, 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')",
+                        (tid, f'k-{tid}'),
+                    )
+
+        for exc_cls in (app.CoreAdapterTimeoutError, app.CoreAdapterError):
+            seed()
+            clock = FakeClock(mono=100.0)
+            failed_out, reasons_out = set(), []
+
+            def fail_before_deadline(*a, **kw):
+                clock.advance(0.5)  # 4.5s remaining out of 5.0s
+                raise exc_cls('wake_prepare stalled/failed before deadline')
+
+            with mock.patch.object(app, '_invoke_core_adapter', side_effect=fail_before_deadline):
+                res = app.run_wake_pass(
+                    self.db,
+                    now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                    mono_fn=clock.monotonic,
+                    pass_budget=5.0,
+                    delivery_enabled=True,
+                    failed_ids_out=failed_out,
+                    failure_reasons_out=reasons_out,
+                    engine='rust',
+                )
+            self.assertEqual(res, ({'t-todo'}, True, 0))
+            self.assertEqual(failed_out, {'t-todo'})
+            self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
+            with sqlite3.connect(self.db) as conn:
+                nw = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
+            self.assertEqual(nw, {'t-done': 0, 't-claimed': 0, 't-todo': 1})
+
+        # CR#5 done-only case: wake_prepare timeout before pass deadline still clears done task needs_wake=0
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute("DELETE FROM check_tasks WHERE task_id != 't-done'")
+            conn.execute("DELETE FROM tasks WHERE id != 't-done'")
+            conn.execute("UPDATE check_tasks SET needs_wake = 1 WHERE task_id = 't-done'")
+        clock2 = FakeClock(mono=100.0)
+        failed_out2, reasons_out2 = set(), []
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=lambda *a, **kw: (_ for _ in ()).throw(app.CoreAdapterTimeoutError('cutoff'))):
+            res2 = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=clock2.monotonic,
+                pass_budget=5.0,
+                delivery_enabled=True,
+                failed_ids_out=failed_out2,
+                failure_reasons_out=reasons_out2,
+                engine='rust',
+            )
+        self.assertEqual(res2, ({'__wake_prepare__'}, True, 0))
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0], 0)
+
+    def test_j9_wake_evaluate_pass_and_prune_timeout_with_remaining_budget_fail_closed(self):
+        app.ensure_check_schema(self.db)
+        cutoff_ts = 1_700_000_000.0
+        cutoff_iso = app._iso_utc(cutoff_ts)
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, ?, ?, 'ok', 0, 0, 0, 0)",
+                (app._iso_utc(cutoff_ts - 100), app._iso_utc(cutoff_ts - 99)),
+            )
+            conn.execute(
+                "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(1, 'c1', ?, ?, 0, 'ok_silent', '', '', 0, 0)",
+                (app._iso_utc(cutoff_ts - 50), app._iso_utc(cutoff_ts - 49)),
+            )
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t1', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t1', 'c1', 'event', 'k1', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+
+        # 1. prune_check_history timeout with 4.0s remaining (rem=5.0 <= 30.0) MUST raise CoreAdapterTimeoutError
+        clock_p = FakeClock(mono=100.0)
+
+        def prune_timeout_with_rem(*a, **kw):
+            clock_p.advance(1.0)
+            raise app.CoreAdapterTimeoutError('stalled prune adapter')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_with_rem):
+            with self.assertRaises(app.CoreAdapterTimeoutError):
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_p.monotonic, engine='rust')
+
+        # 1b. Contrast: prune_check_history timeout when deadline HAS expired returns False
+        clock_p2 = FakeClock(mono=100.0)
+
+        def prune_timeout_expired(*a, **kw):
+            clock_p2.advance(5.0)
+            raise app.CoreAdapterTimeoutError('expired prune adapter')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_expired):
+            self.assertFalse(
+                app.prune_check_history(self.db, 2, cutoff_iso, batch_size=200, deadline=105.0, mono_fn=clock_p2.monotonic, engine='rust')
+            )
+
+        # 2. wake_evaluate_pass timeout with 4.0s remaining (eval_rem=5.0 <= 30.0) MUST fail closed
+        clock_w = FakeClock(mono=100.0)
+
+        def wake_eval_timeout_with_rem(payload, **kw):
+            if payload.get('op') == 'wake_prepare':
+                return {
+                    'ok': True, 'op': 'wake_prepare', 'recovery': {'task_ids': []},
+                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00'}],
+                }
+            clock_w.advance(1.0)
+            raise app.CoreAdapterTimeoutError('stalled wake_evaluate_pass')
+
+        reasons_w = []
+        failed_w = set()
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=wake_eval_timeout_with_rem):
+            wres = app.run_wake_pass(
+                self.db, now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=clock_w.monotonic, pass_budget=5.0, item_timeout=1.0,
+                deliver_fn=lambda c, t: (True, ''),
+                failed_ids_out=failed_w, failure_reasons_out=reasons_w, engine='rust',
+            )
+        self.assertEqual(wres, ({'__wake_evaluate_pass__'}, True, 1))
+        self.assertEqual(failed_w, {'__wake_evaluate_pass__'})
+        self.assertTrue(any('wake_evaluate_pass:' in r for r in reasons_w))
+
+        # 2b. Contrast: wake_evaluate_pass timeout when pass deadline HAS expired preserves delivery outcome
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute("UPDATE check_tasks SET needs_wake = 1 WHERE task_id = 't1'")
+        clock_w2 = FakeClock(mono=100.0)
+
+        def wake_eval_timeout_expired(payload, **kw):
+            if payload.get('op') == 'wake_prepare':
+                return {
+                    'ok': True, 'op': 'wake_prepare', 'recovery': {'task_ids': []},
+                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00'}],
+                }
+            clock_w2.advance(5.0)
+            raise app.CoreAdapterTimeoutError('expired wake_evaluate_pass')
+
+        reasons_w2 = []
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=wake_eval_timeout_expired):
+            wres2 = app.run_wake_pass(
+                self.db, now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=clock_w2.monotonic, pass_budget=5.0, item_timeout=1.0,
+                deliver_fn=lambda c, t: (True, ''),
+                failure_reasons_out=reasons_w2, engine='rust',
+            )
+        self.assertEqual(wres2, (set(), False, 1))
+        self.assertEqual(reasons_w2, [])
+
+    def test_j10_int64_bounds_enforced_for_mirror_stagnation_commit_and_prune(self):
+        # 1. plan_mirror_sync returning fault_threshold=2**63 must fail with CoreAdapterError and finalize tick as failed (not OverflowError / running)
+        self._commit_config(
+            '[core_engine]\nc1 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        self._install_stub()
+        clock = FakeClock()
+        orig_invoke = app._invoke_core_adapter
+
+        def mirror_overflow(payload, **kw):
+            if payload.get('op') == 'plan_mirror_sync':
+                return {
+                    'ok': True, 'op': 'plan_mirror_sync', 'count': 1,
+                    'ops': [{
+                        'action': 'insert', 'name': 'c1', 'interval': 60.0, 'command': '["scripts/ok.sh"]',
+                        'timeout': 10.0, 'skill': 's1', 'env': '{}', 'fault_threshold': 9223372036854775808,
+                        'enabled': True, 'toml_order': 0, 'fault_count': 0, 'prev_command': '["/x"]',
+                    }],
+                }
+            return orig_invoke(payload, **kw)
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=mirror_overflow), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(app.CoreAdapterError):
+                app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM check_ticks").fetchall(), [('failed',)])
+
+        # 2. detect_stagnation returning needs_wake=2**63 must finalize tick as failed (no OverflowError / running)
+        self._commit_config(
+            '[core_engine]\nc10 = "rust"\n\n[task_stagnation]\nenabled = true\nthreshold_seconds = 60\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+
+        def stagnation_overflow(payload, **kw):
+            if payload.get('op') == 'detect_stagnation':
+                return {
+                    'ok': True, 'op': 'detect_stagnation', 'action': 'created', 'oldest_task_id': 't0',
+                    'task': {
+                        'title': 'stag', 'request': 'req', 'remaining': 'rem', 'lane': 'todo',
+                        'task_kind': 'monitor', 'done_when': 'dw', 'check_name': '__stagnation__',
+                        'kind': 'stagnation', 'dedup_key': '', 'skill': 's1',
+                        'needs_wake': 9223372036854775808,
+                    },
+                }
+            return orig_invoke(payload, **kw)
+
+        clock.advance(120)
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=stagnation_overflow), \
+                contextlib.redirect_stderr(io.StringIO()):
+            body_s, rc_s = app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertEqual((rc_s, body_s['status']), (1, 'failed'))
+        self.assertIn('expected int <= 9223372036854775807', body_s['error'])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
+
+        # 3. difftest_run returning events_deferred=2**63 must fail with CoreAdapterError and finalize tick as failed
+        self._commit_config(
+            '[core_engine]\nc4_c8 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+
+        def commit_overflow(payload, **kw):
+            if payload.get('op') is None:
+                return {'outcome': 'ok_silent', 'events': [], 'events_deferred': 9223372036854775808, 'tasks_created': [], 'fault_task_created': False}
+            return orig_invoke(payload, **kw)
+
+        clock.advance(120)
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=commit_overflow), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(app.CoreAdapterError):
+                app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
+
+        # 4. select_prune_targets returning run_ids=[2**63] or tick_ids=[-(2**63)-1] must fail with CoreAdapterError and finalize tick as failed
+        self._commit_config(
+            '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+
+        def prune_overflow(payload, **kw):
+            if payload.get('op') == 'select_prune_targets':
+                return {'ok': True, 'op': 'select_prune_targets', 'run_ids': [9223372036854775808], 'tick_ids': []}
+            return orig_invoke(payload, **kw)
+
+        clock.advance(120)
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_overflow), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(app.CoreAdapterError):
+                app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
 
 
 class CoreEngineRealAdapterIntegrationTests(unittest.TestCase):
@@ -2519,67 +2866,57 @@ if 'build' in sys.argv:
                     yield conn
                 batch_commits[0] += 1
                 if batch_commits[0] == 1:
-                    clock_prune.advance(1.0)
+                    clock_prune.advance(100.0)
 
             with mock.patch.object(app, '_check_db', side_effect=advance_after_first_batch):
                 self.assertFalse(
                     app.prune_check_history(
                         path, 2, cutoff_iso, batch_size=200,
-                        deadline=clock_prune.monotonic() + 0.5, mono_fn=clock_prune.monotonic, engine=eng,
+                        deadline=clock_prune.monotonic() + 60.0, mono_fn=clock_prune.monotonic, engine=eng,
                     )
                 )
             with sqlite3.connect(path) as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs').fetchone()[0], 200)
                 self.assertEqual([r[0] for r in conn.execute('SELECT id FROM check_ticks ORDER BY id')], [1, 2])
 
-        # End-to-end tick: 0.8s slow stub during step (8) prune with 0.15s end_work_deadline completes ok (rc=0)
+        # End-to-end tick: when step (8) prune hits caller end_work_deadline, prune is deferred and tick completes ok (rc=0)
         self._commit_config(
             '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
+        app.ensure_check_schema(self.db)
+        clock = FakeClock()
+        # Seed an expired run so prune runs
+        with sqlite3.connect(self.db) as conn, conn:
+            conn.execute(
+                "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(999, '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:01+00:00', 'ok', 0, 0, 0, 0)"
+            )
+            conn.execute(
+                "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(999, 'c1', '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:01+00:00', 0, 'ok_silent', '', '', 0, 0)"
+            )
+        orig_run_cmd = app.run_check_command
+        orig_invoke = app._invoke_core_adapter
+
+        def slow_cmd(*a, **kw):
+            res = orig_run_cmd(*a, **kw)
+            clock.advance(8.85)  # leaves 0.15s until end_work_deadline when step (8) starts
+            return res
+
+        def prune_timeout_at_deadline(payload, **kw):
+            if payload.get('op') == 'select_prune_targets':
+                clock.advance(0.20)  # caller end_work_deadline expires during prune call
+                raise app.CoreAdapterTimeoutError('prune timed out at deadline')
+            return orig_invoke(payload, **kw)
+
+        with mock.patch.object(app, 'run_check_command', side_effect=slow_cmd), \
+                mock.patch.object(app, '_invoke_core_adapter', side_effect=prune_timeout_at_deadline):
+            body, rc = app.run_check_tick(
+                self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic,
+                tick_budget=10.0, finalize_reserve=1.0, wake_enabled=False,
+            )
+        self.assertEqual((rc, body['status']), (0, 'ok'))
         with sqlite3.connect(self.db) as conn:
-            app.ensure_check_schema(self.db)
-        slow_prune_stub = self.root / 'slow-prune-stub'
-        _write_exec(
-            slow_prune_stub,
-            f"""#!/usr/bin/env python3
-import json, subprocess, sys, time
-raw = sys.stdin.read()
-req = json.loads(raw)
-if req.get('op') == 'select_prune_targets':
-    time.sleep(0.8)
-proc = subprocess.run([{str(self.adapter)!r}], input=raw, capture_output=True, text=True)
-sys.stdout.write(proc.stdout)
-sys.stderr.write(proc.stderr)
-sys.exit(proc.returncode)
-""",
-        )
-        with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(slow_prune_stub)}):
-            clock = FakeClock()
-            # Seed an expired run so prune runs
-            with sqlite3.connect(self.db) as conn, conn:
-                conn.execute(
-                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(999, '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:01+00:00', 'ok', 0, 0, 0, 0)"
-                )
-                conn.execute(
-                    "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(999, 'c1', '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:01+00:00', 0, 'ok_silent', '', '', 0, 0)"
-                )
-            # Advance clock inside check so 0.15s remains until end_work_deadline when step (8) starts
-            orig_run_cmd = app.run_check_command
-
-            def slow_cmd(*a, **kw):
-                res = orig_run_cmd(*a, **kw)
-                clock.advance(8.85)
-                return res
-
-            with mock.patch.object(app, 'run_check_command', side_effect=slow_cmd):
-                body, rc = app.run_check_tick(
-                    self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic,
-                    tick_budget=10.0, finalize_reserve=1.0, wake_enabled=False,
-                )
-            self.assertEqual((rc, body['status']), (0, 'ok'))
-            with sqlite3.connect(self.db) as conn:
-                self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs WHERE tick_id=999').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM check_runs WHERE tick_id=999').fetchone()[0], 1)
 
     def test_g2_finalize_tick_expired_deadline_preserves_aborted_status_matching_python(self):
         self._commit_config(
@@ -2920,6 +3257,142 @@ sys.exit(proc.returncode)
                     f'{c1_line}[[checks]]\nname = "{bad_name}"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
                 )
                 with self.assertRaises(app.CheckConfigError, msg=f'expected {bad_name!r} rejected (c1={c1_line!r})'):
+                    app.load_and_validate_checks_config(self.config)
+
+    def test_j2_c1_rust_non_json_toml_values_raise_check_config_error(self):
+        cases = (
+            ('timeout_nan', 'name = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = nan\nskill = "s1"\n'),
+            ('timeout_inf', 'name = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = inf\nskill = "s1"\n'),
+            ('interval_nan', 'name = "c1"\ninterval = nan\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n'),
+            ('timeout_date', 'name = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 2026-01-01\nskill = "s1"\n'),
+            ('name_datetime', 'name = 2026-01-01T00:00:00Z\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n'),
+        )
+        for label, toml_body in cases:
+            for c1 in ('python', 'rust'):
+                db_case = self.root / f'j2_{label}_{c1}.sqlite3'
+                self._commit_config(
+                    f'[core_engine]\nc1 = "{c1}"\n\n[[checks]]\n{toml_body}',
+                    {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+                )
+                clock = FakeClock()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    body, rc = app.run_check_tick(
+                        db_case, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False,
+                    )
+                self.assertEqual((rc, body['status']), (1, 'config_error'), f'{label} c1={c1}')
+                with sqlite3.connect(db_case) as conn:
+                    st = conn.execute('SELECT status FROM check_ticks ORDER BY id DESC LIMIT 1').fetchone()[0]
+                self.assertEqual(st, 'config_error', f'{label} c1={c1}')
+
+    def test_j3_python_c3_rejects_lone_surrogate_in_overwritten_duplicate_key(self):
+        bad_cases = (
+            b'{"title":"t","body":"b","x":"\\ud800","x":"ok"}\n',
+            b'{"title":"\\ud800","title":"t","body":"b"}\n',
+            b'{"title":"t","body":"b","meta":{"a":"\\udc00","a":"clean"}}\n',
+            b'{"title":"t","body":"b","arr":["\\ud800"],"arr":["clean"]}\n',
+            b'{"title":"t","body":"b","\\ud800":"first","\\ud800":"second"}\n',
+        )
+        for raw in bad_cases:
+            self.assertEqual(app.parse_check_jsonl(raw, engine='python'), (False, None), raw)
+            self.assertEqual(app.parse_check_jsonl(raw, engine='rust'), (False, None), raw)
+
+        # Normal duplicate key without surrogates remains accepted identically by Python and Rust
+        normal_dup = b'{"title":"first","title":"last","body":"b","x":1,"x":2}\n'
+        self.assertEqual(app.parse_check_jsonl(normal_dup, engine='python'), (True, [('', 'last', 'b')]))
+        self.assertEqual(app.parse_check_jsonl(normal_dup, engine='rust'), (True, [('', 'last', 'b')]))
+
+    def test_j4_commit_check_run_rust_accepts_open_tasks_over_1mib_and_caps_at_64mib(self):
+        # Case 1 (CR#4): 600-char check name + 1700 events each with 1 open task (> 1 MiB commit_req)
+        long_name = 'c' * 600
+        db_long = self.root / 'j4_long.sqlite3'
+        app.ensure_check_schema(db_long)
+        lines_long = [f'{{"key":"k{i:04d}","title":"t","body":""}}' for i in range(1700)]
+        raw_long = '\n'.join(lines_long).encode('utf-8')
+        self.assertLessEqual(len(raw_long), app.CHECK_STDOUT_LIMIT)
+        with contextlib.closing(sqlite3.connect(db_long)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES(?, 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')",
+                    (long_name,),
+                )
+                conn.executemany(
+                    "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES(?, 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')",
+                    [(f'{i:032x}',) for i in range(1700)],
+                )
+                conn.executemany(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES(?, ?, 'event', ?, 's1', 0, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00')",
+                    [(f'{i:032x}', long_name, f'k{i:04d}') for i in range(1700)],
+                )
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        chk_long = {'name': long_name, 'skill': 's1', 'fault_threshold': 3, 'clock_anomaly': False}
+        db_long_py = self.root / 'j4_long_py.sqlite3'
+        shutil.copyfile(db_long, db_long_py)
+        r_long_py = app.commit_check_run(
+            db_long_py, 1, chk_long, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
+            exit_code=0, raw_stdout=raw_long, raw_stderr=b'', timed_out=False, aborted=False,
+            c3_engine='python', c4_c8_engine='python',
+        )
+        r_long_rs = app.commit_check_run(
+            db_long, 1, chk_long, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
+            exit_code=0, raw_stdout=raw_long, raw_stderr=b'', timed_out=False, aborted=False,
+            c3_engine='python', c4_c8_engine='rust',
+        )
+        self.assertEqual(r_long_py['outcome'], 'suppressed')
+        self.assertEqual(r_long_rs['outcome'], r_long_py['outcome'])
+
+        # Case 2 (CR#4): short check name + 10,000 duplicate open tasks for same key (> 1 MiB commit_req)
+        db_dup = self.root / 'j4_dup.sqlite3'
+        app.ensure_check_schema(db_dup)
+        with contextlib.closing(sqlite3.connect(db_dup)) as conn:
+            with conn:
+                conn.execute("INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, updated_at) VALUES('c1', 60, '[\"x\"]', 10, 's1', '{}', 3, 1, 0, '2023-11-14T22:00:00+00:00')")
+                conn.executemany(
+                    "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES(?, 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')",
+                    [(f'{i:032x}',) for i in range(10000)],
+                )
+                conn.executemany(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES(?, 'c1', 'event', 'k1', 's1', 0, NULL, NULL, '2023-11-14T22:00:00+00:00')",
+                    [(f'{i:032x}',) for i in range(10000)],
+                )
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        chk_dup = {'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'clock_anomaly': False}
+        db_dup_py = self.root / 'j4_dup_py.sqlite3'
+        shutil.copyfile(db_dup, db_dup_py)
+        raw_dup = b'{"key":"k1","title":"t","body":"b"}\n'
+        r_dup_py = app.commit_check_run(
+            db_dup_py, 1, chk_dup, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
+            exit_code=0, raw_stdout=raw_dup, raw_stderr=b'', timed_out=False, aborted=False,
+            c3_engine='python', c4_c8_engine='python',
+        )
+        r_dup_rs = app.commit_check_run(
+            db_dup, 1, chk_dup, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
+            exit_code=0, raw_stdout=raw_dup, raw_stderr=b'', timed_out=False, aborted=False,
+            c3_engine='python', c4_c8_engine='rust',
+        )
+        self.assertEqual(r_dup_py['outcome'], 'suppressed')
+        self.assertEqual(r_dup_rs['outcome'], r_dup_py['outcome'])
+
+    def test_j11_c1_rejects_control_chars_in_skill_matching_c11(self):
+        for c1_line in ('', '[core_engine]\nc1 = "rust"\nc11 = "rust"\n\n'):
+            for good_skill in ('s1', 'skill one', 'skill\\u00a0one'):
+                self._commit_config(
+                    f'{c1_line}[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "{good_skill}"\n',
+                    {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+                )
+                _, _, checks_cfg, _, _ = app.load_and_validate_checks_config(self.config)
+                self.assertEqual(len(checks_cfg), 1)
+                w = app._invoke_core_adapter({
+                    'op': 'wake_plan_delivery',
+                    'candidate': {'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'skill': checks_cfg[0]['skill']},
+                    'issue_result': None,
+                }, op='wake_plan_delivery')
+                self.assertTrue(w['ok'])
+
+            for bad_skill in ('s1\\ninjected', 's1\\rs2', 's1\\ts2', 's1\\u001bs2', 's1\\u202es2', 's1\\u2028s2'):
+                self._commit_config(
+                    f'{c1_line}[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "{bad_skill}"\n',
+                )
+                with self.assertRaises(app.CheckConfigError, msg=f'expected skill {bad_skill!r} rejected (c1={c1_line!r})'):
                     app.load_and_validate_checks_config(self.config)
 
 

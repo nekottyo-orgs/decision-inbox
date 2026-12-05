@@ -331,7 +331,10 @@ impl fmt::Display for ConfigError {
                 "check {name:?} (index {index}) fault_threshold must be an integer in 1..={CHECK_MAX_FAULT_THRESHOLD}"
             ),
             ConfigError::InvalidSkill { index, name } => {
-                write!(f, "check {name:?} (index {index}) skill must be a non-empty string without NUL")
+                write!(
+                    f,
+                    "check {name:?} (index {index}) skill must be a non-empty printable/Zs string without NUL or control characters"
+                )
             }
             ConfigError::InvalidEnabled { index, name } => {
                 write!(f, "check {name:?} (index {index}) enabled must be a boolean")
@@ -534,7 +537,7 @@ pub fn validate_checks_config(
         let skill = entry
             .get("skill")
             .and_then(ConfigValue::as_str)
-            .filter(|s| is_non_blank_no_nul(s))
+            .filter(|s| is_valid_config_text(s))
             .ok_or_else(|| ConfigError::InvalidSkill {
                 index,
                 name: name.to_string(),
@@ -693,8 +696,12 @@ pub(crate) fn is_non_blank_no_nul(s: &str) -> bool {
     !s.contains('\0') && !s.chars().all(is_python_whitespace)
 }
 
-pub(crate) fn is_valid_check_name(s: &str) -> bool {
+pub(crate) fn is_valid_config_text(s: &str) -> bool {
     is_non_blank_no_nul(s) && s.chars().all(crate::wake::is_wake_body_char)
+}
+
+pub(crate) fn is_valid_check_name(s: &str) -> bool {
+    is_valid_config_text(s)
 }
 
 pub(crate) fn is_valid_env_key(k: &str) -> bool {
@@ -1033,15 +1040,39 @@ mod tests {
             assert_eq!(err.code(), "invalid_interval", "interval={bad_interval:?}");
         }
 
-        // empty/whitespace/NUL skill
-        for bad_skill in ["", "   ", "\x1c\x1f", "s\0k"] {
+        // empty/whitespace/NUL/control-char skill
+        for bad_skill in [
+            "",
+            "   ",
+            "\x1c\x1f",
+            "s\0k",
+            "s1\ninjected",
+            "s1\rs2",
+            "s1\ts2",
+            "s1\x1bs2",
+            "s1\x7fs2",
+            "s1\u{0085}s2",
+            "s1\u{2028}s2",
+            "s1\u{2029}s2",
+            "s1\u{202e}s2",
+            "\u{00a0}\u{3000}",
+        ] {
             let mut c = base_check_table();
             c.insert("skill".into(), ConfigValue::String(bad_skill.into()));
             assert_eq!(
                 validate_checks_config(&base_root(vec![ConfigValue::Table(c)]), &ctx)
                     .unwrap_err()
                     .code(),
-                "invalid_skill"
+                "invalid_skill",
+                "skill {bad_skill:?} should be rejected"
+            );
+        }
+        for good_skill in ["s1", "skill one", "skill\u{00a0}one", "技能\u{3000}確認"] {
+            let mut c = base_check_table();
+            c.insert("skill".into(), ConfigValue::String(good_skill.into()));
+            assert!(
+                validate_checks_config(&base_root(vec![ConfigValue::Table(c)]), &ctx).is_ok(),
+                "skill {good_skill:?} should be accepted"
             );
         }
 

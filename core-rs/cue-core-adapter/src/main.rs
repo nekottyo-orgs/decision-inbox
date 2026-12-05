@@ -69,6 +69,11 @@ const MAX_PLAN_MIRROR_SYNC_STDIN_BYTES: usize = 8 * 1024 * 1024;
 /// - `check_event_keys` / `wake_prepare` / `wake_evaluate_pass` /
 ///   `detect_stagnation`: cumulative `check_tasks` snapshots (and
 ///   `wake_prepare` -> `wake_evaluate_pass` handoff), which are not pruned.
+/// - `difftest_run` (`op` omitted/null with `schema` or `run`): carries the
+///   `open_tasks` snapshot from `check_tasks`/`tasks` (plus `parsed_events`
+///   and `checks`), so large check names × many events or many duplicate open
+///   tasks for a key can exceed 1 MiB while `raw_stdout` stays bounded at
+///   `CHECK_STDOUT_LIMIT` (64 KiB).
 ///
 /// Capping snapshot ops at 64 MiB (67,108,864 bytes) gives ~1.5x+ headroom
 /// above the ~40–42 MB 30-day worst case while still bounding memory.
@@ -2565,6 +2570,16 @@ fn max_stdin_bytes_for_op(op: Option<&str>) -> usize {
     }
 }
 
+fn max_stdin_bytes_for_header(header: Option<&RequestHeader>) -> usize {
+    match header {
+        Some(h) if h.op.is_none() && (h.schema.is_some() || h.run.is_some()) => {
+            MAX_SNAPSHOT_STDIN_BYTES
+        }
+        Some(h) => max_stdin_bytes_for_op(h.op.as_deref()),
+        None => MAX_STDIN_BYTES,
+    }
+}
+
 fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     let input = match read_bounded(reader, MAX_SNAPSHOT_STDIN_BYTES) {
         Ok(text) => text,
@@ -2578,11 +2593,12 @@ fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     }
 
     // Parse `RequestHeader` once to enforce the op-specific cap (1 MiB general,
-    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops) regardless of JSON key
-    // order, then pass the parsed header straight to dispatch. Duplicate/invalid
-    // `op` or non-object JSON falls back to `MAX_STDIN_BYTES` (1 MiB).
+    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops and `difftest_run`
+    // requests carrying `open_tasks`) regardless of JSON key order, then pass
+    // the parsed header straight to dispatch. Duplicate/invalid `op` or
+    // non-object JSON without `schema`/`run` falls back to `MAX_STDIN_BYTES` (1 MiB).
     let header_res = serde_json::from_str::<RequestHeader>(&input);
-    let limit = max_stdin_bytes_for_op(header_res.as_ref().ok().and_then(|h| h.op.as_deref()));
+    let limit = max_stdin_bytes_for_header(header_res.as_ref().ok());
     if input.len() > limit {
         return CliOutcome::StdinErr(format!("stdin exceeds {limit} byte limit"));
     }
@@ -4573,14 +4589,31 @@ mod tests {
             other => panic!("expected StdinErr above 64 MiB, got {other:?}"),
         }
 
-        // 3. Non-snapshot ops and difftest run cases stay capped at 1 MiB.
+        // 3. `difftest_run` (`op=None`) carries `open_tasks` snapshot so it gets
+        //    the 64 MiB snapshot limit (above 1 MiB succeeds, 64 MiB + 1 rejected),
+        //    while non-snapshot ops and malformed/duplicate-op inputs stay capped at 1 MiB.
+        let difftest_base = r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#;
+        let mut difftest_over_1mib = difftest_base.as_bytes().to_vec();
+        difftest_over_1mib.resize(MAX_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_1mib.as_slice()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["outcome"], "ok_silent"),
+            other => panic!("expected Ok above 1 MiB for difftest_run, got {other:?}"),
+        }
+
+        let mut difftest_over_64mib = difftest_base.as_bytes().to_vec();
+        difftest_over_64mib.resize(MAX_SNAPSHOT_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_64mib.as_slice()) {
+            CliOutcome::StdinErr(msg) => assert!(msg.contains("exceeds"), "got {msg}"),
+            other => panic!("expected StdinErr above 64 MiB for difftest_run, got {other:?}"),
+        }
+
         for base in [
             r#"{"op":"parse_events","stdout_b64":""}"#,
             r#"{"op":"select_due","tick_started_ts":1000.0,"checks":[]}"#,
             r#"{"op":"wake_plan_delivery","candidate":{"task_id":"t1","check_name":"c1","kind":"event","skill":"s1"},"issue_result":null}"#,
             r#"{"op":"wake_format_reasons","reasons":[],"limit":200}"#,
             r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":0,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":0,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{}"#,
             r#"{"op":"check_status_data","op":"due_info","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#,
         ] {
             let mut over_1mib = base.as_bytes().to_vec();

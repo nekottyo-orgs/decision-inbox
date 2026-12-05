@@ -2748,6 +2748,42 @@ def _has_surrogate(value):
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
+def _raise_on_non_dict_surrogate(value):
+    if type(value) is str:
+        if _has_surrogate(value):
+            raise ValueError('lone surrogate in JSON')
+    elif type(value) is list:
+        stack = [value]
+        while stack:
+            cur = stack.pop()
+            for elem in cur:
+                if type(elem) is str:
+                    if _has_surrogate(elem):
+                        raise ValueError('lone surrogate in JSON')
+                elif type(elem) is list:
+                    stack.append(elem)
+
+
+def _json_pairs_reject_surrogates(pairs):
+    out = {}
+    for key, val in pairs:
+        if _has_surrogate(key):
+            raise ValueError('lone surrogate in JSON key')
+        _raise_on_non_dict_surrogate(val)
+        out[key] = val
+    return out
+
+
+def _is_valid_config_text(value):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and '\x00' not in value
+        and not _has_surrogate(value)
+        and all(ch.isprintable() or unicodedata.category(ch) == 'Zs' for ch in value)
+    )
+
+
 def _json_contains_surrogate(root):
     stack = [root]
     while stack:
@@ -3182,7 +3218,14 @@ def _adapter_validate_core_engine(ce_val):
     return dict(ce_val)
 
 
-def _adapter_validate_finalize_tick(resp, *, expect_tick_update, expected_tick_id=None):
+def _adapter_validate_finalize_tick(
+    resp,
+    *,
+    expect_tick_update,
+    expected_tick_id=None,
+    proposed_status=None,
+    proposed_exit_code=None,
+):
     valid_statuses = ('ok', 'aborted', 'config_error', 'failed')
     tu = _adapter_require_key(resp, 'tick_update', 'finalize_tick')
     tu_status = None
@@ -3321,6 +3364,26 @@ def _adapter_validate_finalize_tick(resp, *, expect_tick_update, expected_tick_i
         raise CoreAdapterError(
             f'finalize_tick exit_code mismatch: status={rb_status!r}, exit_code={ec!r}'
         )
+    if expect_tick_update:
+        if proposed_status is not None and rb_status != proposed_status:
+            raise CoreAdapterError(
+                f'finalize_tick status mismatch: expected proposed_status={proposed_status!r}, got {rb_status!r}'
+            )
+        if proposed_exit_code is not None and ec != proposed_exit_code:
+            raise CoreAdapterError(
+                f'finalize_tick exit_code mismatch: expected proposed_exit_code={proposed_exit_code!r}, got {ec!r}'
+            )
+    else:
+        if rb_status in ('ok', 'aborted') or ec == 0:
+            raise CoreAdapterError(
+                f'finalize_tick status mismatch: cannot report {rb_status!r} / exit_code={ec!r} on db_error'
+            )
+        if proposed_status is not None:
+            expected_db_err_status = 'config_error' if proposed_status == 'config_error' else 'failed'
+            if rb_status != expected_db_err_status:
+                raise CoreAdapterError(
+                    f'finalize_tick db_error status mismatch: expected {expected_db_err_status!r}, got {rb_status!r}'
+                )
 
 
 def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC):
@@ -3545,6 +3608,17 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
                         'real_path': real_cmd,
                         'is_file': os.path.isfile(real_cmd),
                     }
+        try:
+            json.dumps(
+                parsed,
+                ensure_ascii=False,
+                separators=(',', ':'),
+                allow_nan=False,
+            ).encode('utf-8')
+        except (TypeError, ValueError, RecursionError) as error:
+            raise CheckConfigError(
+                f'checks.toml に JSON で表現できない設定値が含まれています: {error}'
+            ) from None
         resp = _invoke_core_adapter(
             {
                 'op': 'validate_config',
@@ -3581,12 +3655,12 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             for env_k, env_v in env_dict.items():
                 _adapter_require_str(env_k, f'validate_config.checks[{idx}].env key')
                 _adapter_require_str(env_v, f'validate_config.checks[{idx}].env[{env_k!r}]')
-            _adapter_require_int(item.get('fault_threshold'), f'validate_config.checks[{idx}].fault_threshold', min_value=1)
+            _adapter_require_int(item.get('fault_threshold'), f'validate_config.checks[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
             _adapter_require_bool(item.get('enabled'), f'validate_config.checks[{idx}].enabled')
-            _adapter_require_int(item.get('toml_order'), f'validate_config.checks[{idx}].toml_order', min_value=0)
+            _adapter_require_int(item.get('toml_order'), f'validate_config.checks[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX)
         stag_val = _adapter_require_dict(resp.get('task_stagnation'), 'validate_config.task_stagnation')
         _adapter_require_bool(stag_val.get('enabled'), 'validate_config.task_stagnation.enabled')
-        _adapter_require_int(stag_val.get('threshold_seconds'), 'validate_config.task_stagnation.threshold_seconds', min_value=1)
+        _adapter_require_int(stag_val.get('threshold_seconds'), 'validate_config.task_stagnation.threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
         ce_val = _adapter_validate_core_engine(resp.get('core_engine'))
 
         return checkout_root, config_dir, checks_val, stag_val, ce_val
@@ -3612,13 +3686,7 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             raise CheckConfigError(f'checks[{index}] に未知の項目があります: {", ".join(sorted(unknown_keys))}')
 
         name = entry.get('name')
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or '\x00' in name
-            or _has_surrogate(name)
-            or any(not (ch.isprintable() or unicodedata.category(ch) == 'Zs') for ch in name)
-        ):
+        if not _is_valid_config_text(name):
             raise CheckConfigError(f'checks[{index}].name は非空で制御文字を含まない文字列である必要があります')
         if name in seen_names:
             raise CheckConfigError(f'checks.toml 内で name が重複しています: {name}')
@@ -3647,8 +3715,8 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             )
 
         skill = entry.get('skill')
-        if not isinstance(skill, str) or not skill.strip() or '\x00' in skill or _has_surrogate(skill):
-            raise CheckConfigError(f'check {name!r} の skill は非空の文字列である必要があります')
+        if not _is_valid_config_text(skill):
+            raise CheckConfigError(f'check {name!r} の skill は非空で制御文字を含まない文字列である必要があります')
 
         enabled = entry.get('enabled', True)
         if not isinstance(enabled, bool):
@@ -3840,7 +3908,7 @@ def detect_task_stagnation(
                 kind = _adapter_require_str(task.get('kind'), 'detect_stagnation.task.kind')
                 dedup_key = _adapter_require_str(task.get('dedup_key'), 'detect_stagnation.task.dedup_key')
                 skill = _adapter_require_str(task.get('skill'), 'detect_stagnation.task.skill')
-                needs_wake = _adapter_require_int(task.get('needs_wake'), 'detect_stagnation.task.needs_wake', min_value=0)
+                needs_wake = _adapter_require_int(task.get('needs_wake'), 'detect_stagnation.task.needs_wake', min_value=0, max_value=SQLITE_INT64_MAX)
                 task_id = uuid.uuid4().hex
                 connection.execute(
                     '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
@@ -4014,10 +4082,10 @@ def sync_checks_mirror(
                             _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
                             _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
                             _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
-                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1),
+                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
                             1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0),
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0),
+                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
+                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
                             _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
                             now_iso,
                         ),
@@ -4034,10 +4102,10 @@ def sync_checks_mirror(
                             _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
                             _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
                             _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
-                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1),
+                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
                             1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0),
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0),
+                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
+                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
                             _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
                             now_iso, name,
                         ),
@@ -4047,7 +4115,7 @@ def sync_checks_mirror(
                         'UPDATE checks SET enabled=?, fault_count=?, updated_at=? WHERE name=?',
                         (
                             1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0),
+                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
                             now_iso, name,
                         ),
                     )
@@ -4262,7 +4330,11 @@ def parse_check_jsonl(raw_stdout, *, engine='python', timeout=CHECK_ADAPTER_TIME
         if not line.strip():
             continue
         try:
-            obj = json.loads(line, parse_constant=_reject_constant)
+            obj = json.loads(
+                line,
+                parse_constant=_reject_constant,
+                object_pairs_hook=_json_pairs_reject_surrogates,
+            )
         except (ValueError, RecursionError):
             return False, None
         if type(obj) is not dict or _json_contains_surrogate(obj):
@@ -4618,7 +4690,7 @@ def _commit_check_run_rust(
             raise CoreAdapterError(f'difftest_run returned unknown outcome {outcome!r}')
         tasks_created_spec = _adapter_require_list(decision.get('tasks_created'), 'difftest_run.tasks_created')
         events_spec = _adapter_require_list(decision.get('events'), 'difftest_run.events')
-        events_deferred = _adapter_require_int(decision.get('events_deferred'), 'difftest_run.events_deferred', min_value=0)
+        events_deferred = _adapter_require_int(decision.get('events_deferred'), 'difftest_run.events_deferred', min_value=0, max_value=SQLITE_INT64_MAX)
         fault_task_created = _adapter_require_bool(decision.get('fault_task_created'), 'difftest_run.fault_task_created')
 
         if outcome == 'aborted':
@@ -4645,7 +4717,7 @@ def _commit_check_run_rust(
             t_task_kind = _adapter_require_str(task.get('task_kind'), f'difftest_run.tasks_created[{idx}].task_kind')
             t_done_when = _adapter_require_str(task.get('done_when'), f'difftest_run.tasks_created[{idx}].done_when')
             t_skill = _adapter_require_str(task.get('skill'), f'difftest_run.tasks_created[{idx}].skill')
-            t_needs_wake = _adapter_require_int(task.get('needs_wake'), f'difftest_run.tasks_created[{idx}].needs_wake', min_value=0)
+            t_needs_wake = _adapter_require_int(task.get('needs_wake'), f'difftest_run.tasks_created[{idx}].needs_wake', min_value=0, max_value=SQLITE_INT64_MAX)
             task_id = uuid.uuid4().hex
             connection.execute(
                 '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
@@ -5213,6 +5285,9 @@ def run_wake_pass(
                         elif prep.get('candidates') is not None:
                             raise CoreAdapterError('wake_prepare.candidates: expected null when delivery_enabled=false')
                 except CoreAdapterError as adapter_error:
+                    if not local_recovery_done:
+                        _run_local_recovery(connection)
+                        local_recovery_done = True
                     failed_ids = eligible_ids if eligible_ids else {'__wake_prepare__'}
                     if failed_ids_out is not None:
                         failed_ids_out.update(failed_ids)
@@ -5327,9 +5402,9 @@ def run_wake_pass(
             for idx, tid in enumerate(raw_failed_ids):
                 _adapter_require_str(tid, f'wake_evaluate_pass.failed_task_ids[{idx}]')
             truncated = _adapter_require_bool(decision.get('truncated'), 'wake_evaluate_pass.truncated')
-            attempted_count = _adapter_require_int(decision.get('attempted_count'), 'wake_evaluate_pass.attempted_count', min_value=0)
+            attempted_count = _adapter_require_int(decision.get('attempted_count'), 'wake_evaluate_pass.attempted_count', min_value=0, max_value=SQLITE_INT64_MAX)
         except CoreAdapterTimeoutError as adapter_error:
-            if eval_rem <= CHECK_ADAPTER_TIMEOUT_SEC or _wake_rem_sec() <= 0:
+            if _wake_rem_sec() <= 0:
                 return set(delivery_failed_ids), loop_truncated, attempted
             failed_ids = set(delivery_failed_ids)
             if not failed_ids:
@@ -5582,12 +5657,12 @@ def prune_check_history(
                             timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
                         )
                     except CoreAdapterTimeoutError:
-                        if deadline is not None and (rem <= CHECK_ADAPTER_TIMEOUT_SEC or (_remaining_deadline_sec() or 0.0) <= 0):
+                        if deadline is not None and _remaining_deadline_sec() <= 0:
                             return False
                         raise
                     raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
                     run_ids = [
-                        _adapter_require_int(rid, f'select_prune_targets.run_ids[{idx}]')
+                        _adapter_require_int(rid, f'select_prune_targets.run_ids[{idx}]', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
                         for idx, rid in enumerate(raw_run_ids)
                     ]
                     rem_after = _remaining_deadline_sec()
@@ -5648,12 +5723,12 @@ def prune_check_history(
                             timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
                         )
                     except CoreAdapterTimeoutError:
-                        if deadline is not None and (rem <= CHECK_ADAPTER_TIMEOUT_SEC or (_remaining_deadline_sec() or 0.0) <= 0):
+                        if deadline is not None and _remaining_deadline_sec() <= 0:
                             return False
                         raise
                     raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
                     tick_ids = [
-                        _adapter_require_int(tid, f'select_prune_targets.tick_ids[{idx}]')
+                        _adapter_require_int(tid, f'select_prune_targets.tick_ids[{idx}]', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
                         for idx, tid in enumerate(raw_tick_ids)
                     ]
                     rem_after = _remaining_deadline_sec()
@@ -5829,7 +5904,13 @@ def run_check_tick(
                                     op='finalize_tick',
                                     timeout=fin_rem,
                                 )
-                                _adapter_validate_finalize_tick(resp, expect_tick_update=True, expected_tick_id=tick_id)
+                                _adapter_validate_finalize_tick(
+                                    resp,
+                                    expect_tick_update=True,
+                                    expected_tick_id=tick_id,
+                                    proposed_status=status,
+                                    proposed_exit_code=exit_code,
+                                )
                             except CoreAdapterError as adapter_error:
                                 if _is_finalize_budget_timeout(adapter_error):
                                     connection.execute(
@@ -5880,7 +5961,13 @@ def run_check_tick(
                                     op='finalize_tick',
                                     timeout=fin_rem,
                                 )
-                                _adapter_validate_finalize_tick(resp, expect_tick_update=False, expected_tick_id=tick_id)
+                                _adapter_validate_finalize_tick(
+                                    resp,
+                                    expect_tick_update=False,
+                                    expected_tick_id=tick_id,
+                                    proposed_status=status,
+                                    proposed_exit_code=exit_code,
+                                )
                                 result_body = resp['result_body']
                                 result_status = result_body['status']
                                 result_exit_code = int(resp['exit_code'])
@@ -6414,7 +6501,7 @@ def check_list_data(db_path, *, include_diagnostics=False, engine='python'):
             _adapter_require_str(_adapter_require_key(item, 'command', ctx), f'{ctx}.command')
             _adapter_require_str(_adapter_require_key(item, 'skill', ctx), f'{ctx}.skill')
             _adapter_require_num(_adapter_require_key(item, 'timeout', ctx), f'{ctx}.timeout', exclusive_min=0.0)
-            _adapter_require_int(_adapter_require_key(item, 'fault_threshold', ctx), f'{ctx}.fault_threshold', min_value=1)
+            _adapter_require_int(_adapter_require_key(item, 'fault_threshold', ctx), f'{ctx}.fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
             last_run = _adapter_require_key(item, 'last_run', ctx)
             if last_run is not None:
                 lr_ctx = f'{ctx}.last_run'
@@ -6423,10 +6510,10 @@ def check_list_data(db_path, *, include_diagnostics=False, engine='python'):
                 _adapter_require_str(_adapter_require_key(last_run, 'finished_at', lr_ctx), f'{lr_ctx}.finished_at')
                 lr_ec = _adapter_require_key(last_run, 'exit_code', lr_ctx)
                 if lr_ec is not None:
-                    _adapter_require_int(lr_ec, f'{lr_ctx}.exit_code')
+                    _adapter_require_int(lr_ec, f'{lr_ctx}.exit_code', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
                 _adapter_require_str(_adapter_require_key(last_run, 'outcome', lr_ctx), f'{lr_ctx}.outcome')
             if include_diagnostics:
-                _adapter_require_int(_adapter_require_key(item, 'fault_count', ctx), f'{ctx}.fault_count', min_value=0)
+                _adapter_require_int(_adapter_require_key(item, 'fault_count', ctx), f'{ctx}.fault_count', min_value=0, max_value=SQLITE_INT64_MAX)
             elif 'fault_count' in item:
                 raise CoreAdapterError(f'{ctx}: unexpected fault_count when include_diagnostics=false')
         return {'checks': checks_out}
@@ -6573,7 +6660,7 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
         for idx, tick in enumerate(recent_ticks):
             t_ctx = f'check_status_data.recent_ticks[{idx}]'
             _adapter_require_dict(tick, t_ctx)
-            _adapter_require_int(_adapter_require_key(tick, 'id', t_ctx), f'{t_ctx}.id')
+            _adapter_require_int(_adapter_require_key(tick, 'id', t_ctx), f'{t_ctx}.id', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
             _adapter_require_str(_adapter_require_key(tick, 'started_at', t_ctx), f'{t_ctx}.started_at')
             fin_at = _adapter_require_key(tick, 'finished_at', t_ctx)
             if fin_at is not None:
@@ -6581,32 +6668,35 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             t_status = _adapter_require_str(_adapter_require_key(tick, 'status', t_ctx), f'{t_ctx}.status')
             if t_status not in ('running', 'skipped', 'ok', 'aborted', 'config_error', 'failed'):
                 raise CoreAdapterError(f'{t_ctx}.status: invalid {t_status!r}')
-            _adapter_require_int(_adapter_require_key(tick, 'wake_failed', t_ctx), f'{t_ctx}.wake_failed', min_value=0)
-            _adapter_require_int(_adapter_require_key(tick, 'unnotified_tasks', t_ctx), f'{t_ctx}.unnotified_tasks', min_value=0)
+            _adapter_require_int(_adapter_require_key(tick, 'wake_failed', t_ctx), f'{t_ctx}.wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
+            _adapter_require_int(_adapter_require_key(tick, 'unnotified_tasks', t_ctx), f'{t_ctx}.unnotified_tasks', min_value=0, max_value=SQLITE_INT64_MAX)
             t_deferred = _adapter_require_key(tick, 'checks_deferred', t_ctx)
             if t_deferred is not None:
-                _adapter_require_int(t_deferred, f'{t_ctx}.checks_deferred', min_value=0)
-            t_wd = _adapter_require_int(_adapter_require_key(tick, 'wake_disabled', t_ctx), f'{t_ctx}.wake_disabled')
+                _adapter_require_int(t_deferred, f'{t_ctx}.checks_deferred', min_value=0, max_value=SQLITE_INT64_MAX)
+            t_wd = _adapter_require_int(_adapter_require_key(tick, 'wake_disabled', t_ctx), f'{t_ctx}.wake_disabled', min_value=0, max_value=1)
             if t_wd not in (0, 1):
                 raise CoreAdapterError(f'{t_ctx}.wake_disabled: expected 0 or 1, got {t_wd!r}')
         running_leftover = _adapter_require_int(
             _adapter_require_key(resp, 'running_leftover_count', 'check_status_data'),
             'check_status_data.running_leftover_count',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         running_in_prog = _adapter_require_int(
             _adapter_require_key(resp, 'running_in_progress_count', 'check_status_data'),
             'check_status_data.running_in_progress_count',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         unnotified_out = _adapter_require_int(
             _adapter_require_key(resp, 'unnotified_tasks', 'check_status_data'),
             'check_status_data.unnotified_tasks',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         last_comp_wf = _adapter_require_key(resp, 'last_completed_wake_failed', 'check_status_data')
         if last_comp_wf is not None:
-            _adapter_require_int(last_comp_wf, 'check_status_data.last_completed_wake_failed', min_value=0)
+            _adapter_require_int(last_comp_wf, 'check_status_data.last_completed_wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
         checks_def_24h = _adapter_require_dict(
             _adapter_require_key(resp, 'checks_deferred_24h', 'check_status_data'),
             'check_status_data.checks_deferred_24h',
@@ -6615,16 +6705,19 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             _adapter_require_key(checks_def_24h, 'total', 'check_status_data.checks_deferred_24h'),
             'check_status_data.checks_deferred_24h.total',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         _adapter_require_int(
             _adapter_require_key(checks_def_24h, 'ticks', 'check_status_data.checks_deferred_24h'),
             'check_status_data.checks_deferred_24h.ticks',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         events_def_24h = _adapter_require_int(
             _adapter_require_key(resp, 'events_deferred_24h', 'check_status_data'),
             'check_status_data.events_deferred_24h',
             min_value=0,
+            max_value=SQLITE_INT64_MAX,
         )
         max_overdue_sec = _adapter_require_num(
             _adapter_require_key(resp, 'max_overdue_sec', 'check_status_data'),

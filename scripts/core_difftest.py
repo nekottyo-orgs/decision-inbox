@@ -1593,6 +1593,9 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"t","body":"b"}\nnot-json\n')
     add_text('{"title":"t","body":"b","n":NaN}\n')
     add_text('{"title":"t","title":"second","body":"b"}\n')
+    add_text('{"title":"t","body":"b","x":"\\ud800","x":"ok"}\n')
+    add_text('{"title":"\\ud800","title":"t","body":"b"}\n')
+    add_text('{"title":"t","body":"b","meta":{"a":"\\udc00","a":"clean"}}\n')
     add_raw(b'{"title":"t","body":"b"}\n\xff\xfe\n')
 
     # Exact 64 KiB boundary (65536 valid vs 65537 invalid)
@@ -1869,6 +1872,7 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk()], 'core_engine': {k: 'rust' for k in ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')}})
     add({'checks': [base_chk(name='daily\u00a0probe')]})
     add({'checks': [base_chk(name='監視\u3000チェック')]})
+    add({'checks': [base_chk(skill='skill\u00a0one')]})
 
     # Policy rejections matching test_checks.py & test_stagnation.py
     add(None)
@@ -1897,6 +1901,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(fault_threshold=True)]})
     add({'checks': [base_chk(fault_threshold=1 << 63)]})
     add({'checks': [base_chk(skill='  ')]})
+    add({'checks': [base_chk(skill='s1\ninjected')]})
+    add({'checks': [base_chk(skill='s1\rs2')]})
+    add({'checks': [base_chk(skill='s1\ts2')]})
+    add({'checks': [base_chk(skill='s1\x1bs2')]})
+    add({'checks': [base_chk(skill='s1\u202es2')]})
     add({'checks': [base_chk(enabled='yes')]})
     add({'checks': [base_chk(env={'BAD=KEY': '1'})]})
     add({'checks': [base_chk(env={'': '1'})]})
