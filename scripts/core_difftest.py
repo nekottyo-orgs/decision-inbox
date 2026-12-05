@@ -1266,10 +1266,15 @@ def _eval_select_prune_targets(inp, env):
             run_calls[0] += 1
             return 0.0 if run_calls[0] == 1 else 100.0
 
-        app.prune_check_history(
+        ok_runs = app.prune_check_history(
             db_runs, current_tick_id, cutoff_at,
             batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_run_batch,
         )
+        # Normal completion calls mono_fn twice: once at start (0.0) and once after
+        # batch 1 (100.0) to stop before batch 2 / tick pruning (ok_runs=False, run_calls=2).
+        # Fewer than 2 calls means real-time deadline or contention aborted before batch 1.
+        if not ok_runs and run_calls[0] < 2:
+            raise RuntimeError('select_prune_targets の run 抽出で prune_check_history が deadline 切れになりました')
         with _connect_rw(db_runs) as conn:
             after_runs = {row[0] for row in conn.execute('SELECT id FROM check_runs')}
         selected_run_ids = sorted(before_runs - after_runs)
@@ -1318,10 +1323,16 @@ def _eval_select_prune_targets(inp, env):
             tick_calls[0] += 1
             return 0.0 if tick_calls[0] <= 2 else 100.0
 
-        app.prune_check_history(
+        ok_ticks = app.prune_check_history(
             db_ticks, current_tick_id, cutoff_at,
             batch_size=batch_size, deadline=10.0, mono_fn=mono_stop_after_one_tick_batch,
         )
+        # If no ticks are eligible, prune_check_history returns True (tick_calls=2).
+        # If >=1 tick batch is deleted, iteration 2 calls mono_fn a 3rd time (100.0) and
+        # returns False. Returning False with fewer than 3 calls means real-time deadline
+        # or contention aborted before batch 1 of check_ticks could complete.
+        if not ok_ticks and tick_calls[0] < 3:
+            raise RuntimeError('select_prune_targets の tick 抽出で prune_check_history が deadline 切れになりました')
         with _connect_rw(db_ticks) as conn:
             after_ticks = {row[0] for row in conn.execute('SELECT id FROM check_ticks')}
 
@@ -3306,7 +3317,7 @@ def _default_adapter_cmd():
     for tdir in target_dirs:
         for profile in ('release', 'debug'):
             candidate = tdir / profile / 'cue-core-adapter'
-            if candidate.is_file():
+            if candidate.is_file() and os.access(candidate, os.X_OK):
                 return [os.fspath(candidate)]
 
     cargo = shutil.which('cargo')

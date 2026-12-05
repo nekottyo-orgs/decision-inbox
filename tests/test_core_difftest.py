@@ -28,6 +28,25 @@ def _find_cargo():
     return None
 
 
+def _extract_adapter_executable(cargo_json_stdout):
+    executable = None
+    for line in cargo_json_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            msg = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get('reason') != 'compiler-artifact':
+            continue
+        target = msg.get('target') or {}
+        if target.get('name') == 'cue-core-adapter' and 'bin' in (target.get('kind') or ()):
+            if msg.get('executable'):
+                executable = msg['executable']
+    return executable
+
+
 class CoreDifftestUnitTests(unittest.TestCase):
     def test_compare_json_strict_distinguishes_bool_from_int(self):
         self.assertIsNotNone(core_difftest._compare_json_strict(True, 1))
@@ -356,6 +375,35 @@ class CoreDifftestUnitTests(unittest.TestCase):
             prune_res = core_difftest._eval_select_prune_targets(prune_case, env)
             self.assertEqual(prune_res['run_ids'], [1, 2])
             self.assertEqual(prune_res['tick_ids'], [2])
+
+            # H1: tick-phase real-time deadline expiration in prune_check_history must raise generation error
+            orig_prune = core_difftest.app.prune_check_history
+            prune_calls = [0]
+
+            def prune_with_tick_deadline_stall(*args, **kwargs):
+                prune_calls[0] += 1
+                if prune_calls[0] == 2:
+                    mono_seq = iter([1000.0, 1000.0, 1020.0])
+                    with mock.patch.object(
+                        core_difftest.app.time, 'monotonic',
+                        side_effect=lambda: next(mono_seq, 1020.0),
+                    ):
+                        return orig_prune(*args, **kwargs)
+                return orig_prune(*args, **kwargs)
+
+            with mock.patch.object(core_difftest.app, 'prune_check_history', side_effect=prune_with_tick_deadline_stall):
+                with self.assertRaises(RuntimeError):
+                    core_difftest._eval_select_prune_targets(prune_case, env)
+
+            prune_calls[0] = 0
+            with tempfile.TemporaryDirectory() as tmp:
+                err_out = Path(tmp) / 'failed-cases.jsonl'
+                with mock.patch.object(core_difftest.app, 'prune_check_history', side_effect=prune_with_tick_deadline_stall):
+                    rc = core_difftest.main([
+                        'generate', '--ops', 'select_prune_targets', '--random-per-op', '0', '--out', str(err_out),
+                    ])
+                self.assertEqual(rc, 2)
+                self.assertFalse(err_out.exists())
         finally:
             env.close()
 
@@ -393,22 +441,43 @@ class CoreDifftestUnitTests(unittest.TestCase):
             repo_release = fake_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
             repo_release.parent.mkdir(parents=True)
             repo_release.write_text('#!/bin/sh\n', encoding='utf-8')
+            repo_release.chmod(0o755)
 
             tdir = tmp_path / 'custom-target'
             (tdir / 'debug').mkdir(parents=True)
             custom_debug = tdir / 'debug' / 'cue-core-adapter'
             custom_debug.write_text('#!/bin/sh\n', encoding='utf-8')
+            custom_debug.chmod(0o755)
 
             with mock.patch.object(core_difftest, 'ROOT', fake_root), \
                     mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(tdir)}):
                 # CARGO_TARGET_DIR debug binary takes precedence over repo release binary
                 self.assertEqual(core_difftest._default_adapter_cmd(), [str(custom_debug)])
 
-                # CARGO_TARGET_DIR release binary takes precedence over CARGO_TARGET_DIR debug binary
+                # H2: non-executable release binary in CARGO_TARGET_DIR is skipped in favor of executable debug binary
                 (tdir / 'release').mkdir(parents=True)
                 custom_release = tdir / 'release' / 'cue-core-adapter'
                 custom_release.write_text('#!/bin/sh\n', encoding='utf-8')
+                custom_release.chmod(0o644)
+                self.assertEqual(core_difftest._default_adapter_cmd(), [str(custom_debug)])
+
+                # Once release binary becomes executable, it takes precedence over debug binary
+                custom_release.chmod(0o755)
                 self.assertEqual(core_difftest._default_adapter_cmd(), [str(custom_release)])
+
+            # Non-executable release binary alone falls back to cargo run (and not stale repo release)
+            nonexec_tdir = tmp_path / 'nonexec-target'
+            (nonexec_tdir / 'release').mkdir(parents=True)
+            nonexec_release = nonexec_tdir / 'release' / 'cue-core-adapter'
+            nonexec_release.write_text('#!/bin/sh\n', encoding='utf-8')
+            nonexec_release.chmod(0o644)
+            with mock.patch.object(core_difftest, 'ROOT', fake_root), \
+                    mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(nonexec_tdir)}), \
+                    mock.patch('shutil.which', return_value='/usr/bin/cargo'):
+                cmd = core_difftest._default_adapter_cmd()
+                self.assertEqual(cmd[0], '/usr/bin/cargo')
+                self.assertIn('--locked', cmd)
+                self.assertIn('--offline', cmd)
 
             # Empty CARGO_TARGET_DIR dir does not fall back to stale repo release binary
             empty_tdir = tmp_path / 'empty-target'
@@ -463,6 +532,25 @@ class CoreDifftestUnitTests(unittest.TestCase):
             for r in prunes
         ))
 
+    def test_extract_adapter_executable_handles_target_triple_and_ignores_non_bin(self):
+        sample_json = '\n'.join([
+            json.dumps({
+                'reason': 'compiler-artifact',
+                'target': {'name': 'cue-core', 'kind': ['lib']},
+                'executable': '/tmp/target/x86_64-unknown-linux-gnu/debug/libcue_core.rlib',
+            }),
+            json.dumps({
+                'reason': 'compiler-artifact',
+                'target': {'name': 'cue-core-adapter', 'kind': ['bin']},
+                'executable': '/tmp/target/x86_64-unknown-linux-gnu/debug/cue-core-adapter',
+            }),
+            json.dumps({'reason': 'build-finished', 'success': True}),
+        ])
+        self.assertEqual(
+            _extract_adapter_executable(sample_json),
+            '/tmp/target/x86_64-unknown-linux-gnu/debug/cue-core-adapter',
+        )
+
 
 class CoreDifftestRustAdapterTests(unittest.TestCase):
     adapter_bin = None
@@ -473,22 +561,23 @@ class CoreDifftestRustAdapterTests(unittest.TestCase):
         if cargo is None:
             raise unittest.SkipTest('cargo が見つからないため Rust アダプタとの difftest を skip します')
         manifest = ROOT / 'core-rs' / 'Cargo.toml'
-        meta = subprocess.run(
-            [cargo, 'metadata', '--format-version', '1', '--no-deps', '--manifest-path', str(manifest)],
-            capture_output=True, text=True, timeout=60,
-        )
-        if meta.returncode != 0:
-            raise AssertionError(f'cargo metadata failed:\n{meta.stdout}\n{meta.stderr}')
-        target_dir = Path(json.loads(meta.stdout)['target_directory'])
         build = subprocess.run(
-            [cargo, 'build', '--manifest-path', str(manifest), '-p', 'cue-core-adapter', '--locked'],
+            [
+                cargo, 'build', '--manifest-path', str(manifest),
+                '-p', 'cue-core-adapter', '--locked', '--message-format=json',
+            ],
             capture_output=True, text=True, timeout=300,
         )
         if build.returncode != 0:
             raise AssertionError(f'cargo build failed:\n{build.stdout}\n{build.stderr}')
-        bin_path = target_dir / 'debug' / 'cue-core-adapter'
-        if not bin_path.is_file():
-            raise AssertionError(f'built adapter binary missing: {bin_path}')
+        exe = _extract_adapter_executable(build.stdout)
+        if not exe:
+            raise AssertionError(
+                f'cue-core-adapter executable missing in cargo JSON output:\n{build.stdout}\n{build.stderr}'
+            )
+        bin_path = Path(exe)
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise AssertionError(f'built adapter binary missing or not executable: {bin_path}')
         cls.adapter_bin = str(bin_path)
 
     def test_small_deterministic_cases_match_rust_adapter_and_mutation_fails(self):

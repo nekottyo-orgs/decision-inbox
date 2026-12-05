@@ -199,7 +199,7 @@ PRIV_DIR="${PRIV_DIR:-$(mktemp -d)}"
 # 決定的合成ケース生成 (app.py の実関数から expected を計算)
 python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
 
-# Rust アダプタに対して実行 (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1)
+# Rust アダプタに対して実行 (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
 python3 scripts/core_difftest.py run \
   --cases "$PRIV_DIR/core-cases.jsonl" \
   --adapter-cmd ./core-rs/target/release/cue-core-adapter \
@@ -225,7 +225,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 | C6 | 起票の重複抑止 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`suppressed_by` / open fault 抑止)、op 単位 (`detect_stagnation` の通知更新、`check_event_keys`) |
 | C7 | fault 蓄積と故障起票 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (閾値到達・成功リセット)、op 単位 (`plan_mirror_sync` の `fault_count` リセット境界) |
 | C8 | task key / task id 規則 | 台帳ゴールデン再生 ＋ op 単位 | run ケース (`dedup_key` / 故障タスク仕様)、op 単位 (`parse_events` の `key` 検証、`detect_stagnation` の通知仕様) |
-| C9 | tick が起こす lane 遷移 | 台帳ゴールデン再生 (＋ op 単位) | run ケースの起票時 `tasks_created[].lane` (`'todo'`) 比較および `detect_stagnation` 通知起票時の `lane='todo'` 比較までを担保 (下流の Store 遷移は対象外。既知制約として `scripts/difftest.py` の外部アダプタ経路は `lane` 欠落を `'todo'` に補完する) |
+| C9 | tick が起こす lane 遷移 | op 単位 (＋台帳再生で一部) | op 単位 (`detect_stagnation`) で通知起票時の DB 上の `task.lane` (`'todo'`) と `detect_stagnation` / `wake_prepare` での `lane` 条件分岐を担保。台帳ゴールデン再生 (`difftest.py`) では、外部アダプタ経路で明示された非空の `tasks_created[].lane` との比較のみ行い (欠落・`null`・空文字は `'todo'` に補完)、Python 再生経路 (`_decision_from_db` / `_compare_stagnation`) および抽出は `_normalize_task` に常に `lane='todo'` を渡して `tasks.lane` を読まないため、この経路では DB 上の `lane` 自体は未比較 (下流の Store 遷移も対象外) |
 | C10 | 滞留検出 | op 単位 | **台帳再生では `--adapter-cmd` 指定時に `adapter_stagnation_unsupported` として比較対象外**のため、`detect_stagnation` で担保 |
 | C11 | wake / 通知の判断 | op 単位 | `wake_prepare`, `wake_evaluate_pass`, `wake_plan_delivery`, `wake_format_reasons` |
 | C12 | tick 確定・prune・読み取り・X1 | op 単位 | `finalize_tick` (X1 OTel 記録点含む), `select_prune_targets`, `check_event_keys`, `check_list_data`, `check_status_data` |
@@ -234,5 +234,6 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 - `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
-- アダプタの非ゼロ終了・タイムアウト・不正 JSON (RFC 8259 外の `NaN`/`Infinity` を含む)・`expected` 欠落・ケース形式不正はすべて `error_cases` として失敗計上し、1 件でも不一致・エラーまたは `compared_cases == 0` があれば終了コード `1` を返す (fail-closed)。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
+- `--cases` JSONL の読み込み段階 (`_read_jsonl`) で不正な JSON (RFC 8259 外の `NaN`/`Infinity` や `1e400` 等の非有限 float を含む) または JSON オブジェクト以外の行を検出した場合は、ケース実行・レポート生成に進む前に標準エラーへメッセージを出して終了コード `2` で失敗する (レポート JSON は出力されず、`error_cases` にも計上されない)。
+- JSON オブジェクト行として読み込まれた後の `run` 実行中におけるケース形式不正 (`op` 欠落・未対応 / `input` 不正 / `expected` 欠落または非オブジェクト) およびアダプタ応答エラー (非ゼロ終了・タイムアウト・不正 JSON / `NaN` / `Infinity` / オーバーフロー float を含む) はすべて `error_cases` として失敗計上してレポートを出力し、1 件でも不一致・エラーまたは `compared_cases == 0` があれば終了コード `1` を返す (fail-closed)。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
 - `--adapter-cmd` の信頼境界は §2.2 および §4 に準ずる: CLI 等から文字列で渡されたコマンドはシェル経由で実行され、呼び出し元と同じ権限・環境変数・作業ディレクトリを継承するため、**信頼できるアダプタだけを指定すること**。アダプタが非ゼロ終了した場合の標準エラー出力はレポート (`mismatches[].error`) に中継されるため、出力ファイル (既定で既存上書きを拒否し、上書きする場合は `--overwrite` を明示する。新規作成する親ディレクトリは mode `0700`、一時ファイルは mode `0600`) と合わせて機微情報として管理する。
