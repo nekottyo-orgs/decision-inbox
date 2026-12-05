@@ -9,6 +9,7 @@ pub mod config;
 pub mod due;
 pub mod events;
 pub mod mirror;
+pub mod stagnation;
 pub mod timestamp;
 
 pub use commit::{
@@ -36,5 +37,14 @@ pub use events::{
 };
 pub use mirror::{
     plan_checks_mirror_sync, ExistingCheckRow, MirrorCheckValues, MirrorError, MirrorOp,
+};
+pub use stagnation::{
+    build_stagnation_remaining, build_stagnation_request, decide, detect_task_stagnation,
+    is_exceeded, select_oldest_candidate, within_renotify, DetectStagnationInput,
+    OpenStagnationNotice, StagnationCandidate, StagnationCoreAction, StagnationDecision,
+    StagnationError, StagnationNoneReason, StagnationSuppressReason, StagnationTaskSpec,
+    CHECK_STAGNATION_CHECK_NAME, CHECK_STAGNATION_DONE_WHEN, CHECK_STAGNATION_KIND,
+    CHECK_STAGNATION_TITLE, MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, MIN_UTC_TIMESTAMP_SECONDS,
+    TASK_LIMIT_REMAINING,
 };
 pub use timestamp::{parse_iso_ts, TimestampError};

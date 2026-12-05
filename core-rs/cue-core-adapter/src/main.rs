@@ -9,11 +9,12 @@ use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    check_due_info, commit_check_run, parse_check_jsonl, plan_checks_mirror_sync,
-    select_due_checks, validate_checks_config, CheckRow, CommandResolutionContext,
-    CommitCheckRunInput, CommitError, ConfigValue, DueCheck, DueError, ExistingCheckRow,
-    MirrorCheckValues, MirrorOp, OpenTask, ResolvedCommandTarget, ValidatedCheck,
-    CHECK_STDOUT_LIMIT,
+    check_due_info, commit_check_run, detect_task_stagnation, parse_check_jsonl,
+    plan_checks_mirror_sync, select_due_checks, validate_checks_config, CheckRow,
+    CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
+    DueCheck, DueError, ExistingCheckRow, MirrorCheckValues, MirrorOp, OpenStagnationNotice,
+    OpenTask, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
+    TaskStagnationConfig, ValidatedCheck, CHECK_STAGNATION_KIND, CHECK_STDOUT_LIMIT,
 };
 use serde::{
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -893,6 +894,64 @@ impl_map_deserialize!(PlanMirrorSyncRequest, "a plan_mirror_sync request object"
     checks: Vec<ValidatedCheckInput> = required,
 });
 
+#[derive(Debug)]
+struct TaskStagnationConfigInput {
+    enabled: bool,
+    threshold_seconds: i64,
+}
+
+impl_map_deserialize!(deny_unknown_fields TaskStagnationConfigInput, "a task_stagnation config object" {
+    enabled: bool = required,
+    threshold_seconds: i64 = required,
+});
+
+#[derive(Debug)]
+struct StagnationCandidateInput {
+    task_id: String,
+    kind: String,
+    lane: String,
+    created_at: String,
+}
+
+impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" {
+    task_id: String = required,
+    kind: String = required,
+    lane: String = required,
+    created_at: String = required,
+});
+
+#[derive(Debug)]
+struct OpenStagnationNoticeInput {
+    task_id: String,
+    request: String,
+    kind: Option<String>,
+    lane: Option<String>,
+}
+
+impl_map_deserialize!(OpenStagnationNoticeInput, "an open stagnation notice object" {
+    task_id: String = required,
+    request: String = required,
+    kind: Option<String> = optional,
+    lane: Option<String> = optional,
+});
+
+#[derive(Debug)]
+struct DetectStagnationRequest {
+    config: TaskStagnationConfigInput,
+    now_ts: f64,
+    candidates: Vec<StagnationCandidateInput>,
+    open_notice: Option<OpenStagnationNoticeInput>,
+    last_done_at: Option<String>,
+}
+
+impl_map_deserialize!(DetectStagnationRequest, "a detect_stagnation request object" {
+    config: TaskStagnationConfigInput = required,
+    now_ts: f64 => FiniteF64 = required,
+    candidates: Vec<StagnationCandidateInput> = required,
+    open_notice: Option<OpenStagnationNoticeInput> = required,
+    last_done_at: Option<String> = required,
+});
+
 impl RowInput {
     fn into_check_row(self) -> CheckRow {
         CheckRow {
@@ -955,10 +1014,11 @@ fn handle_str(input: &str) -> Result<Value, AdapterError> {
             "select_due" => handle_select_due(input),
             "validate_config" => handle_validate_config(input),
             "plan_mirror_sync" => handle_plan_mirror_sync(input),
+            "detect_stagnation" => handle_detect_stagnation(input),
             other => Err(AdapterError::new(
                 "unsupported_op",
                 format!(
-                    "unsupported op {other:?}; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync"
+                    "unsupported op {other:?}; supported: parse_events, due_info, select_due, validate_config, plan_mirror_sync, detect_stagnation"
                 ),
             )),
         };
@@ -1216,6 +1276,130 @@ fn handle_plan_mirror_sync(input: &str) -> Result<Value, AdapterError> {
         "count": ops_json.len(),
         "ops": ops_json,
     }))
+}
+
+fn map_stagnation_error(error: StagnationError) -> AdapterError {
+    AdapterError::new(error.code(), error.to_string())
+}
+
+fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
+    let request: DetectStagnationRequest =
+        serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
+    let config = TaskStagnationConfig {
+        enabled: request.config.enabled,
+        threshold_seconds: request.config.threshold_seconds,
+    };
+    let candidates: Vec<StagnationCandidate> = request
+        .candidates
+        .into_iter()
+        .map(|c| StagnationCandidate {
+            task_id: c.task_id,
+            kind: c.kind,
+            lane: c.lane,
+            created_at: c.created_at,
+        })
+        .collect();
+    if let Some(notice) = &request.open_notice {
+        if let Some(kind) = notice.kind.as_deref() {
+            if kind != CHECK_STAGNATION_KIND {
+                return Err(AdapterError::new(
+                    "invalid_request",
+                    format!("open_notice.kind must be {CHECK_STAGNATION_KIND:?}, got {kind:?}"),
+                ));
+            }
+        }
+        if let Some(lane) = notice.lane.as_deref() {
+            if lane == "done" {
+                return Err(AdapterError::new(
+                    "invalid_request",
+                    "open_notice.lane must not be \"done\"",
+                ));
+            }
+        }
+    }
+    let open_notice = request.open_notice.map(|n| OpenStagnationNotice {
+        task_id: n.task_id,
+        request: n.request,
+    });
+
+    let decision = detect_task_stagnation(&DetectStagnationInput {
+        config: &config,
+        now_ts: request.now_ts,
+        candidates: &candidates,
+        open_notice: open_notice.as_ref(),
+        last_done_at: request.last_done_at.as_deref(),
+    })
+    .map_err(map_stagnation_error)?;
+
+    Ok(match decision {
+        StagnationDecision::Disabled => json!({
+            "ok": true,
+            "op": "detect_stagnation",
+            "action": "disabled",
+        }),
+        StagnationDecision::None {
+            reason,
+            oldest_task_id,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".to_string(), json!(true));
+            obj.insert("op".to_string(), json!("detect_stagnation"));
+            obj.insert("action".to_string(), json!("none"));
+            obj.insert("reason".to_string(), json!(reason.as_str()));
+            if let Some(oldest_task_id) = oldest_task_id {
+                obj.insert("oldest_task_id".to_string(), json!(oldest_task_id));
+            }
+            Value::Object(obj)
+        }
+        StagnationDecision::Updated {
+            task_id,
+            oldest_task_id,
+            request,
+            request_changed,
+        } => json!({
+            "ok": true,
+            "op": "detect_stagnation",
+            "action": "updated",
+            "task_id": task_id,
+            "oldest_task_id": oldest_task_id,
+            "request": request,
+            "request_changed": request_changed,
+        }),
+        StagnationDecision::Suppressed {
+            reason,
+            last_done_at,
+            oldest_task_id,
+        } => json!({
+            "ok": true,
+            "op": "detect_stagnation",
+            "action": "suppressed",
+            "reason": reason.as_str(),
+            "last_done_at": last_done_at,
+            "oldest_task_id": oldest_task_id,
+        }),
+        StagnationDecision::Created {
+            oldest_task_id,
+            task,
+        } => json!({
+            "ok": true,
+            "op": "detect_stagnation",
+            "action": "created",
+            "oldest_task_id": oldest_task_id,
+            "task": {
+                "check_name": task.check_name,
+                "kind": task.kind,
+                "dedup_key": task.dedup_key,
+                "title": task.title,
+                "request": task.request,
+                "remaining": task.remaining,
+                "lane": task.lane,
+                "task_kind": task.task_kind,
+                "done_when": task.done_when,
+                "skill": task.skill,
+                "needs_wake": task.needs_wake,
+            },
+        }),
+    })
 }
 
 fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
@@ -2376,6 +2560,246 @@ mod tests {
         match execute_reader(exact_1mib.as_bytes()) {
             CliOutcome::Ok(resp) => assert_eq!(resp["is_due"], true),
             other => panic!("expected Ok at exact 1 MiB boundary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adapter_detect_stagnation_covers_all_actions_and_fail_closed_inputs() {
+        let base_req = json!({
+            "op": "detect_stagnation",
+            "config": {"enabled": true, "threshold_seconds": 7200},
+            "now_ts": 1700000000.0,
+            "candidates": [
+                {
+                    "task_id": "old-event",
+                    "check_name": "c1",
+                    "kind": "event",
+                    "lane": "todo",
+                    "created_at": "2023-11-14T20:13:19.000000+00:00"
+                }
+            ],
+            "open_notice": null,
+            "last_done_at": null
+        });
+
+        // 1. created
+        let created = run_str(&base_req.to_string()).unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["op"], "detect_stagnation");
+        assert_eq!(created["action"], "created");
+        assert_eq!(created["oldest_task_id"], "old-event");
+        assert_eq!(created["task"]["check_name"], "task-stagnation");
+        assert_eq!(created["task"]["kind"], "stagnation");
+        assert_eq!(created["task"]["dedup_key"], "");
+        assert_eq!(created["task"]["lane"], "todo");
+        assert_eq!(created["task"]["task_kind"], "monitor");
+        assert_eq!(created["task"]["skill"], "");
+        assert_eq!(created["task"]["needs_wake"], 1);
+        assert_eq!(
+            created["task"]["remaining"],
+            "oldest=old-event age=7201s todo=1"
+        );
+
+        // 2. updated (changed and unchanged)
+        let mut updated_req = base_req.clone();
+        updated_req["now_ts"] = json!(1700000001.0);
+        updated_req["open_notice"] = json!({
+            "task_id": "notice-1",
+            "request": created["task"]["request"],
+            "updated_at": "2023-11-14T22:13:20.000000+00:00"
+        });
+        let updated = run_str(&updated_req.to_string()).unwrap();
+        assert_eq!(updated["action"], "updated");
+        assert_eq!(updated["task_id"], "notice-1");
+        assert_eq!(updated["request_changed"], true);
+        assert!(updated.get("remaining").is_none());
+
+        let mut unchanged_req = updated_req.clone();
+        unchanged_req["now_ts"] = json!(1700000001.5);
+        unchanged_req["open_notice"]["request"] = updated["request"].clone();
+        let unchanged = run_str(&unchanged_req.to_string()).unwrap();
+        assert_eq!(unchanged["action"], "updated");
+        assert_eq!(unchanged["request_changed"], false);
+        assert!(unchanged.get("remaining").is_none());
+
+        // Optional open_notice.kind / lane accept matching open stagnation values.
+        let mut explicit_open_notice_meta = updated_req.clone();
+        explicit_open_notice_meta["open_notice"]["kind"] = json!("stagnation");
+        explicit_open_notice_meta["open_notice"]["lane"] = json!("doing");
+        assert_eq!(
+            run_str(&explicit_open_notice_meta.to_string()).unwrap()["action"],
+            "updated"
+        );
+
+        // 3. suppressed & unparseable last_done_at fallback
+        let mut suppressed_req = base_req.clone();
+        suppressed_req["last_done_at"] = json!("2023-11-14T22:00:00.000000+00:00");
+        let suppressed = run_str(&suppressed_req.to_string()).unwrap();
+        assert_eq!(suppressed["action"], "suppressed");
+        assert_eq!(suppressed["reason"], "renotify_interval");
+        assert_eq!(
+            suppressed["last_done_at"],
+            "2023-11-14T22:00:00.000000+00:00"
+        );
+
+        let mut bad_done_req = base_req.clone();
+        bad_done_req["last_done_at"] = json!("not-a-timestamp");
+        let bad_done = run_str(&bad_done_req.to_string()).unwrap();
+        assert_eq!(bad_done["action"], "created");
+
+        // 4. none (within_threshold / no_candidates / invalid_created_at) and disabled
+        let mut within_req = base_req.clone();
+        within_req["now_ts"] = json!(1699999999.0);
+        let within = run_str(&within_req.to_string()).unwrap();
+        assert_eq!(within["action"], "none");
+        assert_eq!(within["reason"], "within_threshold");
+        assert_eq!(within["oldest_task_id"], "old-event");
+
+        let mut empty_req = base_req.clone();
+        empty_req["candidates"] = json!([]);
+        let empty = run_str(&empty_req.to_string()).unwrap();
+        assert_eq!(empty["action"], "none");
+        assert_eq!(empty["reason"], "no_candidates");
+        assert!(empty.get("oldest_task_id").is_none());
+
+        let mut invalid_ts_req = base_req.clone();
+        invalid_ts_req["candidates"][0]["created_at"] = json!("bad");
+        let invalid_ts = run_str(&invalid_ts_req.to_string()).unwrap();
+        assert_eq!(invalid_ts["action"], "none");
+        assert_eq!(invalid_ts["reason"], "invalid_created_at");
+
+        let mut disabled_req = base_req.clone();
+        disabled_req["config"]["enabled"] = json!(false);
+        let disabled = run_str(&disabled_req.to_string()).unwrap();
+        assert_eq!(disabled["action"], "disabled");
+
+        // 5. Fail-closed: missing required fields, wrong types, float/overflow threshold,
+        // non-finite now_ts, private::Number, positional arrays, unknown config keys.
+        for field in ["config", "now_ts", "candidates", "open_notice", "last_done_at"] {
+            let mut missing = base_req.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                run_str(&missing.to_string()).unwrap_err().code,
+                "invalid_request",
+                "omitting {field} must fail closed"
+            );
+        }
+        for cfg_field in ["enabled", "threshold_seconds"] {
+            let mut missing_cfg = base_req.clone();
+            missing_cfg["config"].as_object_mut().unwrap().remove(cfg_field);
+            assert_eq!(
+                run_str(&missing_cfg.to_string()).unwrap_err().code,
+                "invalid_request"
+            );
+        }
+        for cand_field in ["task_id", "kind", "lane", "created_at"] {
+            let mut missing_cand = base_req.clone();
+            missing_cand["candidates"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(cand_field);
+            assert_eq!(
+                run_str(&missing_cand.to_string()).unwrap_err().code,
+                "invalid_request"
+            );
+        }
+        for notice_field in ["task_id", "request"] {
+            let mut missing_notice = updated_req.clone();
+            missing_notice["open_notice"]
+                .as_object_mut()
+                .unwrap()
+                .remove(notice_field);
+            assert_eq!(
+                run_str(&missing_notice.to_string()).unwrap_err().code,
+                "invalid_request"
+            );
+        }
+
+        let mut zero_thresh = base_req.clone();
+        zero_thresh["config"]["threshold_seconds"] = json!(0);
+        assert_eq!(
+            run_str(&zero_thresh.to_string()).unwrap_err().code,
+            "invalid_threshold"
+        );
+
+        let raw_bad = [
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200.0},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":9223372036854775808},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200,"extra":1},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":{"$serde_json::private::Number":"7200"}},"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1e400,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":{"$serde_json::private::Number":"1700000000.0"},"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":[true,7200],"now_ts":1700000000.0,"candidates":[],"open_notice":null,"last_done_at":null}"#,
+            r#"{"op":"detect_stagnation","config":{"enabled":true,"threshold_seconds":7200},"now_ts":1700000000.0,"candidates":[["t1","event","todo","2023-11-14T20:13:19Z"]],"open_notice":null,"last_done_at":null}"#,
+        ];
+        for raw in raw_bad {
+            assert_eq!(
+                run_str(raw).unwrap_err().code,
+                "invalid_request",
+                "expected invalid_request for {raw}"
+            );
+        }
+
+        // F1 / F2 adapter fail-closed checks: open_notice.kind/lane, snapshot
+        // inconsistency, duplicate candidate task_id, and out-of-range now_ts.
+        let mut bad_notice_kind = updated_req.clone();
+        bad_notice_kind["open_notice"]["kind"] = json!("event");
+        assert_eq!(
+            run_str(&bad_notice_kind.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut bad_notice_lane = updated_req.clone();
+        bad_notice_lane["open_notice"]["lane"] = json!("done");
+        assert_eq!(
+            run_str(&bad_notice_lane.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut bad_notice_empty_id = updated_req.clone();
+        bad_notice_empty_id["open_notice"]["task_id"] = json!("");
+        assert_eq!(
+            run_str(&bad_notice_empty_id.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut dup_cand_req = base_req.clone();
+        dup_cand_req["candidates"] = json!([base_req["candidates"][0], base_req["candidates"][0]]);
+        assert_eq!(
+            run_str(&dup_cand_req.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut open_stag_without_notice = base_req.clone();
+        open_stag_without_notice["candidates"] = json!([
+            base_req["candidates"][0],
+            {
+                "task_id": "stag-1",
+                "kind": "stagnation",
+                "lane": "todo",
+                "created_at": "2023-11-14T22:00:00.000000+00:00"
+            }
+        ]);
+        assert_eq!(
+            run_str(&open_stag_without_notice.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let mut notice_matches_event = updated_req.clone();
+        notice_matches_event["open_notice"]["task_id"] = json!("old-event");
+        assert_eq!(
+            run_str(&notice_matches_event.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
+
+        for bad_now in [-62_135_596_801.0, 253_402_300_800.0, 1.7e12] {
+            let mut oor_req = base_req.clone();
+            oor_req["now_ts"] = json!(bad_now);
+            assert_eq!(
+                run_str(&oor_req.to_string()).unwrap_err().code,
+                "invalid_request",
+                "expected invalid_request for now_ts={bad_now}"
+            );
         }
     }
 }

@@ -480,7 +480,7 @@ pub fn commit_check_run(input: &CommitCheckRunInput<'_>) -> Result<CommitDecisio
     })
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => text[..idx].to_string(),
         None => text.to_string(),
