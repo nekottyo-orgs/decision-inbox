@@ -647,10 +647,11 @@ pub fn evaluate_wake_pass(
 
 /// Build the static metadata wake body without embedding untrusted event title/body.
 ///
-/// Rejects NUL and non-printable control characters (`!is_python_printable`) in
+/// Rejects NUL and non-printable control/format/line/paragraph characters in
 /// all 4 metadata fields so wake payloads passed to `run-inbox` remain
-/// single-line and free of line/escape/bidi injection. `check_name` must be
-/// non-blank (`is_non_blank_no_nul`), `kind` must be one of
+/// single-line and free of line/escape/bidi injection, while permitting Unicode
+/// space separators (`Zs`, e.g. U+00A0) accepted by config validation.
+/// `check_name` must be non-blank (`is_non_blank_no_nul`), `kind` must be one of
 /// `{"event", "fault", "stagnation"}`, `task_id` must be non-empty, and
 /// `skill` may be empty regardless of `kind` (e.g., for `stagnation` tasks) as
 /// long as it contains no NUL or control characters.
@@ -660,7 +661,7 @@ pub fn build_wake_body(
     task_id: &str,
     skill: &str,
 ) -> Result<String, WakeError> {
-    if !is_non_blank_no_nul(check_name) || !check_name.chars().all(is_python_printable) {
+    if !is_non_blank_no_nul(check_name) || !check_name.chars().all(is_wake_body_char) {
         return Err(WakeError::InvalidCheckName {
             detail: "check_name must be non-blank without NUL or control characters",
         });
@@ -671,12 +672,12 @@ pub fn build_wake_body(
         });
     }
     validate_task_id(task_id)?;
-    if !task_id.chars().all(is_python_printable) {
+    if !task_id.chars().all(is_wake_body_char) {
         return Err(WakeError::InvalidTaskId {
             detail: "task_id must not contain control characters",
         });
     }
-    if skill.contains('\0') || !skill.chars().all(is_python_printable) {
+    if skill.contains('\0') || !skill.chars().all(is_wake_body_char) {
         return Err(WakeError::InvalidSkill {
             detail: "skill must not contain NUL or control characters",
         });
@@ -823,6 +824,19 @@ pub fn format_wake_failure_reasons<S: AsRef<str>>(reasons: &[S]) -> String {
         .map(|r| sanitize_wake_failure_reason(r.as_ref(), CHECK_WAKE_REASON_LOG_LIMIT))
         .collect();
     format!(" reasons=[{}]", formatted.join("; "))
+}
+
+/// Unicode `Zs` (Space_Separator) code points accepted in single-line wake body
+/// metadata alongside `is_python_printable` (e.g. U+00A0 NBSP, U+3000).
+fn is_unicode_space_separator(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
+}
+
+fn is_wake_body_char(ch: char) -> bool {
+    is_python_printable(ch) || is_unicode_space_separator(ch)
 }
 
 /// Match CPython 3.12.3 `str.isprintable()` across all Unicode scalar values:
@@ -1763,6 +1777,17 @@ mod tests {
                 format!("check=c1 kind={kind} task_id=t1 skill=")
             );
         }
+
+        // Non-ASCII Unicode Zs space separators (e.g. U+00A0 NBSP, U+3000) accepted
+        assert_eq!(
+            build_wake_body("daily\u{00a0}probe", "event", "t1", "sk\u{3000}1").unwrap(),
+            "check=daily\u{00a0}probe kind=event task_id=t1 skill=sk\u{3000}1"
+        );
+        // Whitespace-only name with U+00A0 is still blank and rejected
+        assert!(matches!(
+            build_wake_body("\u{00a0}", "event", "t1", "s1"),
+            Err(WakeError::InvalidCheckName { .. })
+        ));
     }
 
     #[test]

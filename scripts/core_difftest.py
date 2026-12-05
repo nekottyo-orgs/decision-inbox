@@ -1579,6 +1579,7 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"a\\u0000b","body":"b"}\n')
     add_text('{"title":"\\ud800","body":"b"}\n')
     add_text('{"title":"t","body":"\\udfff"}\n')
+    add_text('{"title":"t","body":"b","extra":"\\ud800"}\n')
     add_text('{"title":123,"body":"b"}\n')
     add_text('{"title":"t","body":null}\n')
     add_text('{"body":"b"}\n')
@@ -2423,10 +2424,12 @@ def _gen_wake_plan_delivery(rng, rand_count):
         cases.append({'op': 'wake_plan_delivery', 'candidate': cand, 'issue_result': issue_result})
 
     base_cand = {'task_id': 't1', 'check_name': 'chk', 'kind': 'event', 'skill': 'sk1'}
+    nbsp_cand = {'task_id': 't1b', 'check_name': 'daily\u00a0probe', 'kind': 'event', 'skill': 'sk\u30001'}
     stag_cand = {'task_id': 't2', 'check_name': 'task-stagnation', 'kind': 'stagnation', 'skill': ''}
     fault_cand = {'task_id': 't3', 'check_name': 'chk', 'kind': 'fault', 'skill': 'check-fault'}
 
     add(base_cand, None)
+    add(nbsp_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(stag_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(fault_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 0.0})
     add(base_cand, {'timed_out': True, 'exit_code': None, 'stderr': 'timeout', 'remaining_after_issue': 1.0})

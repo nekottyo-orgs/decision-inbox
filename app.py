@@ -2644,6 +2644,10 @@ class CoreAdapterError(Exception):
     """cue-core-adapter の呼び出し失敗・不正応答・ok=false 応答。"""
 
 
+class CoreAdapterTimeoutError(CoreAdapterError):
+    """cue-core-adapter の呼び出し前に予算切れ、または実行が timeout で打ち切られた。"""
+
+
 def default_core_engine_config():
     return {key: 'python' for key in CORE_ENGINE_KEYS}
 
@@ -2741,6 +2745,26 @@ def _parse_iso_ts(value):
 
 def _has_surrogate(value):
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _json_contains_surrogate(root):
+    stack = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _has_surrogate(item):
+                return True
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                if isinstance(key, str) and _has_surrogate(key):
+                    return True
+                if isinstance(val, (str, dict, list)):
+                    stack.append(val)
+        elif isinstance(item, list):
+            for elem in item:
+                if isinstance(elem, (str, dict, list)):
+                    stack.append(elem)
+    return False
 
 
 def _excerpt_4k(raw):
@@ -3064,6 +3088,15 @@ def _parse_adapter_finite_float(token):
     return value
 
 
+def _reject_adapter_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate JSON key: {key!r}')
+        result[key] = value
+    return result
+
+
 def _write_stdin_pipe(stream, data, state):
     try:
         view = memoryview(data)
@@ -3113,7 +3146,13 @@ def _adapter_require_int(val, ctx, *, min_value=None):
     return val
 
 
-def _adapter_require_num(val, ctx, *, min_value=None):
+def _adapter_require_key(mapping, key, ctx):
+    if key not in mapping:
+        raise CoreAdapterError(f'{ctx}: missing required key {key!r}')
+    return mapping[key]
+
+
+def _adapter_require_num(val, ctx, *, min_value=None, exclusive_min=None):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise CoreAdapterError(f'{ctx}: expected finite number')
     fval = float(val)
@@ -3121,6 +3160,8 @@ def _adapter_require_num(val, ctx, *, min_value=None):
         raise CoreAdapterError(f'{ctx}: expected finite number')
     if min_value is not None and fval < min_value:
         raise CoreAdapterError(f'{ctx}: expected number >= {min_value}')
+    if exclusive_min is not None and fval <= exclusive_min:
+        raise CoreAdapterError(f'{ctx}: expected number > {exclusive_min}')
     return fval
 
 
@@ -3134,46 +3175,103 @@ def _adapter_validate_core_engine(ce_val):
     return dict(ce_val)
 
 
-def _adapter_validate_finalize_tick(resp, *, expect_tick_update):
+def _adapter_validate_finalize_tick(resp, *, expect_tick_update, expected_tick_id=None):
     valid_statuses = ('ok', 'aborted', 'config_error', 'failed')
-    tu = resp.get('tick_update')
+    tu = _adapter_require_key(resp, 'tick_update', 'finalize_tick')
     if expect_tick_update:
         _adapter_require_dict(tu, 'finalize_tick.tick_update')
-        _adapter_require_int(tu.get('tick_id'), 'finalize_tick.tick_update.tick_id')
-        _adapter_require_str(tu.get('finished_at'), 'finalize_tick.tick_update.finished_at')
-        tu_status = _adapter_require_str(tu.get('status'), 'finalize_tick.tick_update.status')
+        tu_tick_id = _adapter_require_int(
+            _adapter_require_key(tu, 'tick_id', 'finalize_tick.tick_update'),
+            'finalize_tick.tick_update.tick_id',
+        )
+        if expected_tick_id is not None and tu_tick_id != expected_tick_id:
+            raise CoreAdapterError(
+                f'finalize_tick.tick_update.tick_id mismatch: expected {expected_tick_id}, got {tu_tick_id}'
+            )
+        _adapter_require_str(
+            _adapter_require_key(tu, 'finished_at', 'finalize_tick.tick_update'),
+            'finalize_tick.tick_update.finished_at',
+        )
+        tu_status = _adapter_require_str(
+            _adapter_require_key(tu, 'status', 'finalize_tick.tick_update'),
+            'finalize_tick.tick_update.status',
+        )
         if tu_status not in valid_statuses:
             raise CoreAdapterError(f'finalize_tick.tick_update.status: invalid {tu_status!r}')
-        _adapter_require_int(tu.get('wake_failed'), 'finalize_tick.tick_update.wake_failed', min_value=0)
-        unnotified = tu.get('unnotified_tasks')
-        if unnotified is not None:
-            _adapter_require_int(unnotified, 'finalize_tick.tick_update.unnotified_tasks', min_value=0)
-        deferred = tu.get('checks_deferred')
+        _adapter_require_int(
+            _adapter_require_key(tu, 'wake_failed', 'finalize_tick.tick_update'),
+            'finalize_tick.tick_update.wake_failed',
+            min_value=0,
+        )
+        _adapter_require_int(
+            _adapter_require_key(tu, 'unnotified_tasks', 'finalize_tick.tick_update'),
+            'finalize_tick.tick_update.unnotified_tasks',
+            min_value=0,
+        )
+        deferred = _adapter_require_key(tu, 'checks_deferred', 'finalize_tick.tick_update')
         if deferred is not None:
             _adapter_require_int(deferred, 'finalize_tick.tick_update.checks_deferred', min_value=0)
     elif tu is not None:
         raise CoreAdapterError('finalize_tick.tick_update: expected null on db_error')
 
-    rb = _adapter_require_dict(resp.get('result_body'), 'finalize_tick.result_body')
-    _adapter_require_int(rb.get('tick_id'), 'finalize_tick.result_body.tick_id')
-    rb_status = _adapter_require_str(rb.get('status'), 'finalize_tick.result_body.status')
+    rb = _adapter_require_dict(
+        _adapter_require_key(resp, 'result_body', 'finalize_tick'),
+        'finalize_tick.result_body',
+    )
+    rb_tick_id = _adapter_require_int(
+        _adapter_require_key(rb, 'tick_id', 'finalize_tick.result_body'),
+        'finalize_tick.result_body.tick_id',
+    )
+    if expected_tick_id is not None and rb_tick_id != expected_tick_id:
+        raise CoreAdapterError(
+            f'finalize_tick.result_body.tick_id mismatch: expected {expected_tick_id}, got {rb_tick_id}'
+        )
+    rb_status = _adapter_require_str(
+        _adapter_require_key(rb, 'status', 'finalize_tick.result_body'),
+        'finalize_tick.result_body.status',
+    )
     if rb_status not in valid_statuses:
         raise CoreAdapterError(f'finalize_tick.result_body.status: invalid {rb_status!r}')
-    _adapter_require_str(rb.get('started_at'), 'finalize_tick.result_body.started_at')
-    _adapter_require_str(rb.get('finished_at'), 'finalize_tick.result_body.finished_at')
-    _adapter_require_int(rb.get('wake_failed'), 'finalize_tick.result_body.wake_failed', min_value=0)
+    _adapter_require_str(
+        _adapter_require_key(rb, 'started_at', 'finalize_tick.result_body'),
+        'finalize_tick.result_body.started_at',
+    )
+    _adapter_require_str(
+        _adapter_require_key(rb, 'finished_at', 'finalize_tick.result_body'),
+        'finalize_tick.result_body.finished_at',
+    )
+    _adapter_require_int(
+        _adapter_require_key(rb, 'wake_failed', 'finalize_tick.result_body'),
+        'finalize_tick.result_body.wake_failed',
+        min_value=0,
+    )
+    rb_unnotified = _adapter_require_key(rb, 'unnotified_tasks', 'finalize_tick.result_body')
+    if expect_tick_update:
+        _adapter_require_int(rb_unnotified, 'finalize_tick.result_body.unnotified_tasks', min_value=0)
+    elif rb_unnotified is not None:
+        _adapter_require_int(rb_unnotified, 'finalize_tick.result_body.unnotified_tasks', min_value=0)
+    rb_deferred = _adapter_require_key(rb, 'checks_deferred', 'finalize_tick.result_body')
+    if rb_deferred is not None:
+        _adapter_require_int(rb_deferred, 'finalize_tick.result_body.checks_deferred', min_value=0)
     if rb.get('error') is not None:
         _adapter_require_str(rb.get('error'), 'finalize_tick.result_body.error')
 
-    ec = _adapter_require_int(resp.get('exit_code'), 'finalize_tick.exit_code')
+    ec = _adapter_require_int(_adapter_require_key(resp, 'exit_code', 'finalize_tick'), 'finalize_tick.exit_code')
     if ec not in (0, 1):
         raise CoreAdapterError(f'finalize_tick.exit_code: invalid {ec!r}')
-    _adapter_require_bool(resp.get('end_wake_truncated'), 'finalize_tick.end_wake_truncated')
-    otel_obj = _adapter_require_dict(resp.get('otel'), 'finalize_tick.otel')
-    otel_st = _adapter_require_str(otel_obj.get('status'), 'finalize_tick.otel.status')
+    _adapter_require_bool(
+        _adapter_require_key(resp, 'end_wake_truncated', 'finalize_tick'),
+        'finalize_tick.end_wake_truncated',
+    )
+    otel_obj = _adapter_require_dict(_adapter_require_key(resp, 'otel', 'finalize_tick'), 'finalize_tick.otel')
+    otel_st = _adapter_require_str(_adapter_require_key(otel_obj, 'status', 'finalize_tick.otel'), 'finalize_tick.otel.status')
     if otel_st not in valid_statuses:
         raise CoreAdapterError(f'finalize_tick.otel.status: invalid {otel_st!r}')
-    _adapter_require_num(otel_obj.get('duration_sec'), 'finalize_tick.otel.duration_sec', min_value=0.0)
+    _adapter_require_num(
+        _adapter_require_key(otel_obj, 'duration_sec', 'finalize_tick.otel'),
+        'finalize_tick.otel.duration_sec',
+        min_value=0.0,
+    )
 
 
 def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC):
@@ -3182,9 +3280,13 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
         timeout_val = CHECK_ADAPTER_TIMEOUT_SEC
     else:
         timeout_f = float(timeout)
-        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
-            raise CoreAdapterError(f'core adapter budget exhausted before launch ({timeout_f:.3f}s)')
+        if not math.isfinite(timeout_f):
+            raise CoreAdapterError(f'core adapter invalid timeout ({timeout_f!r})')
+        if timeout_f <= 0.0:
+            raise CoreAdapterTimeoutError(f'core adapter budget exhausted before launch ({timeout_f:.3f}s)')
         timeout_val = min(CHECK_ADAPTER_TIMEOUT_SEC, timeout_f)
+
+    real_deadline = time.monotonic() + timeout_val
 
     try:
         payload_bytes = json.dumps(
@@ -3192,6 +3294,9 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
         ).encode('utf-8')
     except (TypeError, ValueError) as error:
         raise CoreAdapterError(f'failed to encode core adapter request: {error}') from error
+
+    if time.monotonic() >= real_deadline:
+        raise CoreAdapterTimeoutError(f'core adapter budget exhausted before launch ({timeout_val:.3f}s)')
 
     adapter_path = resolve_core_adapter_path()
     try:
@@ -3215,14 +3320,24 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
     out_thread.start()
     err_thread.start()
 
-    real_deadline = time.monotonic() + timeout_val
+    cleanup_reserve = min(0.5, timeout_val * 0.35)
+    wait_deadline = max(time.monotonic(), real_deadline - cleanup_reserve)
 
-    def _cleanup_adapter_group(grace):
-        _terminate_process_group(process, grace)
-        join_deadline = time.monotonic() + CHECK_DRAIN_JOIN_SEC
+    def _cleanup_adapter_group(grace, *, deadline=None):
+        dl = real_deadline if deadline is None else deadline
+        rem_total = max(0.0, dl - time.monotonic())
+        tail_reserve = min(CHECK_DRAIN_JOIN_SEC, rem_total * 0.25)
+        _terminate_process_group(
+            process,
+            grace,
+            kill_wait_sec=CHECK_KILL_WAIT_SEC,
+            deadline=dl,
+            tail_reserve_sec=tail_reserve,
+            mono_fn=time.monotonic,
+        )
         for thread, stream in ((out_thread, process.stdout), (err_thread, process.stderr), (in_thread, process.stdin)):
             if thread.is_alive():
-                rem_t = max(0.0, join_deadline - time.monotonic())
+                rem_t = max(0.0, dl - time.monotonic())
                 if rem_t > 0:
                     thread.join(timeout=rem_t)
             # スレッドがまだ生きている間に stream を close しない
@@ -3231,15 +3346,15 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
                     stream.close()
 
     try:
-        wait_rem = max(0.0, real_deadline - time.monotonic())
+        wait_rem = max(0.0, wait_deadline - time.monotonic())
         try:
             process.wait(timeout=wait_rem)
         except subprocess.TimeoutExpired as error:
             _cleanup_adapter_group(0.5)
-            raise CoreAdapterError(f'core adapter timed out after {timeout_val:.2f}s') from error
+            raise CoreAdapterTimeoutError(f'core adapter timed out after {timeout_val:.2f}s') from error
 
         for thread in (out_thread, err_thread, in_thread):
-            rem_join = max(0.01, min(CHECK_DRAIN_JOIN_SEC, real_deadline - time.monotonic()))
+            rem_join = max(0.05, min(CHECK_DRAIN_JOIN_SEC, real_deadline - time.monotonic()))
             thread.join(timeout=rem_join)
         if out_thread.is_alive() or err_thread.is_alive() or in_thread.is_alive():
             _cleanup_adapter_group(0.2)
@@ -3249,7 +3364,13 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
     except CoreAdapterError:
         raise
     except BaseException:
-        _cleanup_adapter_group(CHECK_INTERRUPT_KILL_GRACE_SEC)
+        _cleanup_adapter_group(
+            CHECK_INTERRUPT_KILL_GRACE_SEC,
+            deadline=min(
+                real_deadline,
+                time.monotonic() + CHECK_INTERRUPT_KILL_GRACE_SEC + CHECK_KILL_WAIT_SEC + CHECK_DRAIN_JOIN_SEC,
+            ),
+        )
         raise
 
     raw_stdout = b''.join(out_state['chunks'])
@@ -3268,6 +3389,7 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
             stdout_text,
             parse_constant=_reject_adapter_json_constant,
             parse_float=_parse_adapter_finite_float,
+            object_pairs_hook=_reject_adapter_duplicate_keys,
         )
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise CoreAdapterError(f'core adapter returned invalid JSON: {error}') from error
@@ -3399,15 +3521,18 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
             for idx, item in enumerate(checks_val):
                 _adapter_require_dict(item, f'validate_config.checks[{idx}]')
                 _adapter_require_str(item.get('name'), f'validate_config.checks[{idx}].name')
-                _adapter_require_num(item.get('interval'), f'validate_config.checks[{idx}].interval')
+                _adapter_require_num(item.get('interval'), f'validate_config.checks[{idx}].interval', exclusive_min=0.0)
                 _adapter_require_str(item.get('command'), f'validate_config.checks[{idx}].command')
                 _adapter_require_str(item.get('command_identity'), f'validate_config.checks[{idx}].command_identity')
                 argv_val = _adapter_require_list(item.get('argv'), f'validate_config.checks[{idx}].argv')
                 for arg_i, arg in enumerate(argv_val):
                     _adapter_require_str(arg, f'validate_config.checks[{idx}].argv[{arg_i}]')
-                _adapter_require_num(item.get('timeout'), f'validate_config.checks[{idx}].timeout')
+                _adapter_require_num(item.get('timeout'), f'validate_config.checks[{idx}].timeout', exclusive_min=0.0)
                 _adapter_require_str(item.get('skill'), f'validate_config.checks[{idx}].skill')
-                _adapter_require_dict(item.get('env'), f'validate_config.checks[{idx}].env')
+                env_dict = _adapter_require_dict(item.get('env'), f'validate_config.checks[{idx}].env')
+                for env_k, env_v in env_dict.items():
+                    _adapter_require_str(env_k, f'validate_config.checks[{idx}].env key')
+                    _adapter_require_str(env_v, f'validate_config.checks[{idx}].env[{env_k!r}]')
                 _adapter_require_int(item.get('fault_threshold'), f'validate_config.checks[{idx}].fault_threshold', min_value=1)
                 _adapter_require_bool(item.get('enabled'), f'validate_config.checks[{idx}].enabled')
                 _adapter_require_int(item.get('toml_order'), f'validate_config.checks[{idx}].toml_order', min_value=0)
@@ -3954,6 +4079,7 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
         rows = [dict(row) for row in connection.execute('SELECT * FROM checks WHERE enabled=1')]
 
     if engine == 'rust':
+        real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
         row_by_name = {row['name']: row for row in rows}
         adapter_checks = []
         for row in rows:
@@ -3971,39 +4097,53 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
                 'toml_enabled': bool(cfg['enabled']),
             })
         adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
+        rem = None
+        use_local_due = False
         if deadline is not None:
-            rem = deadline - mono_fn()
+            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
             if rem <= 0:
-                raise CoreAdapterError('select_due deadline exceeded')
-            adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-        resp = _invoke_core_adapter(
-            {
-                'op': 'select_due',
-                'tick_started_ts': float(tick_started_ts),
-                'checks': adapter_checks,
-            },
-            op='select_due',
-            timeout=adapter_timeout,
-        )
-        due_list = _adapter_require_list(resp.get('due'), 'select_due.due')
-        result = []
-        for idx, item in enumerate(due_list):
-            _adapter_require_dict(item, f'select_due.due[{idx}]')
-            name = _adapter_require_str(item.get('name'), f'select_due.due[{idx}].name')
-            clock_anomaly = _adapter_require_bool(item.get('clock_anomaly'), f'select_due.due[{idx}].clock_anomaly')
-            if name not in row_by_name or name not in cfg_by_name:
-                raise CoreAdapterError(f'select_due returned unknown check name {name!r}')
-            row = row_by_name[name]
-            cfg = cfg_by_name[name]
-            result.append({
-                **cfg,
-                'clock_anomaly': clock_anomaly,
-                'last_started': row['last_started'],
-                'last_actual_started_at': row['last_actual_started_at'],
-                'last_outcome': row['last_outcome'],
-                'fault_count': row['fault_count'],
-            })
-        return result
+                use_local_due = True
+            else:
+                adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
+        if not use_local_due:
+            try:
+                resp = _invoke_core_adapter(
+                    {
+                        'op': 'select_due',
+                        'tick_started_ts': float(tick_started_ts),
+                        'checks': adapter_checks,
+                    },
+                    op='select_due',
+                    timeout=adapter_timeout,
+                )
+            except CoreAdapterTimeoutError:
+                if deadline is not None and (
+                    rem <= CHECK_ADAPTER_TIMEOUT_SEC
+                    or min(deadline - mono_fn(), real_deadline - time.monotonic()) <= 0
+                ):
+                    use_local_due = True
+                else:
+                    raise
+        if not use_local_due:
+            due_list = _adapter_require_list(resp.get('due'), 'select_due.due')
+            result = []
+            for idx, item in enumerate(due_list):
+                _adapter_require_dict(item, f'select_due.due[{idx}]')
+                name = _adapter_require_str(item.get('name'), f'select_due.due[{idx}].name')
+                clock_anomaly = _adapter_require_bool(item.get('clock_anomaly'), f'select_due.due[{idx}].clock_anomaly')
+                if name not in row_by_name or name not in cfg_by_name:
+                    raise CoreAdapterError(f'select_due returned unknown check name {name!r}')
+                row = row_by_name[name]
+                cfg = cfg_by_name[name]
+                result.append({
+                    **cfg,
+                    'clock_anomaly': clock_anomaly,
+                    'last_started': row['last_started'],
+                    'last_actual_started_at': row['last_actual_started_at'],
+                    'last_outcome': row['last_outcome'],
+                    'fault_count': row['fault_count'],
+                })
+            return result
 
     due_entries = []
     for row in rows:
@@ -4076,7 +4216,7 @@ def parse_check_jsonl(raw_stdout, *, engine='python', timeout=CHECK_ADAPTER_TIME
             obj = json.loads(line, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
             return False, None
-        if type(obj) is not dict:
+        if type(obj) is not dict or _json_contains_surrogate(obj):
             return False, None
         if 'title' not in obj or 'body' not in obj:
             return False, None
@@ -4288,7 +4428,7 @@ def _commit_check_run_rust(
             return CHECK_ADAPTER_TIMEOUT_SEC
         rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
         if rem <= 0:
-            raise CoreAdapterError('commit_check_run deadline exceeded')
+            raise CoreAdapterTimeoutError('commit_check_run deadline exceeded')
         return min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
 
     if timed_out or aborted or exit_code != 0:
@@ -4301,7 +4441,10 @@ def _commit_check_run_rust(
             event_keys = []
         else:
             # 原 stdout は Python が UTF-8 とサイズ上限を検証済みなので、再エンコード膨張を避け原文を渡す
-            case_stdout = raw_stdout.decode('utf-8')
+            try:
+                case_stdout = raw_stdout.decode('utf-8')
+            except UnicodeDecodeError as error:
+                raise CoreAdapterError(f'parse_events accepted non-UTF-8 stdout: {error}') from error
             event_keys = [k for k, _t, _b in events]
     else:
         valid, events = parse_check_jsonl(raw_stdout, engine='rust', timeout=_commit_rem_timeout())
@@ -4309,12 +4452,22 @@ def _commit_check_run_rust(
             case_stdout = '{invalid'
             event_keys = []
         else:
-            case_stdout = raw_stdout.decode('utf-8')
+            try:
+                case_stdout = raw_stdout.decode('utf-8')
+            except UnicodeDecodeError as error:
+                raise CoreAdapterError(f'parse_events accepted non-UTF-8 stdout: {error}') from error
             event_keys = [k for k, _t, _b in events]
 
     unique_event_keys = list(dict.fromkeys(event_keys))
 
-    with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
+    effective_busy_ms = busy_timeout_ms
+    if deadline is not None:
+        rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
+        if rem <= 0:
+            raise CoreAdapterTimeoutError('commit_check_run deadline exceeded')
+        effective_busy_ms = min(max(0, int(busy_timeout_ms)), max(0, int(rem * 1000)))
+
+    with _check_db(db_path, busy_timeout_ms=effective_busy_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
         cur_row = connection.execute(
             'SELECT fault_count, fault_threshold FROM checks WHERE name=?',
@@ -4535,6 +4688,7 @@ def commit_check_run(
     stdout_excerpt = _excerpt_4k(raw_stdout)
     stderr_excerpt = _excerpt_4k(raw_stderr)
     clock_anomaly_int = 1 if chk['clock_anomaly'] else 0
+    real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
 
     # outcome 優先順位: failed_timeout > aborted > failed_exit > failed_output > 正常系
     events = None
@@ -4547,14 +4701,21 @@ def commit_check_run(
     else:
         parse_timeout = CHECK_ADAPTER_TIMEOUT_SEC
         if c3_engine == 'rust' and deadline is not None:
-            rem = deadline - mono_fn()
+            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
             if rem <= 0:
-                raise CoreAdapterError('parse_events deadline exceeded')
+                raise CoreAdapterTimeoutError('parse_events deadline exceeded')
             parse_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
         valid, events = parse_check_jsonl(raw_stdout, engine=c3_engine, timeout=parse_timeout)
         pre_outcome = None if valid else 'failed_output'
 
-    with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
+    effective_busy_ms = busy_timeout_ms
+    if deadline is not None:
+        rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
+        if rem <= 0:
+            raise sqlite3.OperationalError('commit deadline exceeded before write')
+        effective_busy_ms = min(max(0, int(busy_timeout_ms)), max(0, int(rem * 1000)))
+
+    with _check_db(db_path, busy_timeout_ms=effective_busy_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
         if pre_outcome == 'aborted':
             cursor = connection.execute(
@@ -4903,6 +5064,22 @@ def run_wake_pass(
 
     if engine == 'rust':
         rows_payload = []
+
+        def _run_local_recovery(conn):
+            conn.execute(
+                '''UPDATE check_tasks
+                   SET needs_wake = 0
+                   WHERE needs_wake = 1
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tasks
+                         WHERE tasks.id = check_tasks.task_id
+                           AND tasks.lane = 'todo'
+                           AND tasks.pane = ''
+                           AND tasks.run = ''
+                     )'''
+            )
+
+        local_recovery_done = False
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
                 connection.execute('BEGIN IMMEDIATE')
@@ -4937,32 +5114,45 @@ def run_wake_pass(
                 try:
                     prep_rem = _wake_rem_sec()
                     if prep_rem <= 0:
-                        raise CoreAdapterError('wake_prepare pass budget exceeded')
-                    prep = _invoke_core_adapter(
-                        {
-                            'op': 'wake_prepare',
-                            'rows': rows_payload,
-                            'skip_task_ids': list(skip),
-                            'delivery_enabled': bool(delivery_enabled),
-                        },
-                        op='wake_prepare',
-                        timeout=prep_rem,
-                    )
-                    recovery_obj = _adapter_require_dict(prep.get('recovery'), 'wake_prepare.recovery')
-                    recovery_ids = _adapter_require_list(recovery_obj.get('task_ids'), 'wake_prepare.recovery.task_ids')
-                    for idx, tid in enumerate(recovery_ids):
-                        _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
-                    if delivery_enabled:
-                        candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
-                        for idx, cand in enumerate(candidates):
-                            _adapter_require_dict(cand, f'wake_prepare.candidates[{idx}]')
-                            _adapter_require_str(cand.get('task_id'), f'wake_prepare.candidates[{idx}].task_id')
-                            _adapter_require_str(cand.get('check_name'), f'wake_prepare.candidates[{idx}].check_name')
-                            _adapter_require_str(cand.get('kind'), f'wake_prepare.candidates[{idx}].kind')
-                            _adapter_require_str(cand.get('skill'), f'wake_prepare.candidates[{idx}].skill')
-                            _adapter_require_str(cand.get('created_at'), f'wake_prepare.candidates[{idx}].created_at')
-                    elif prep.get('candidates') is not None:
-                        raise CoreAdapterError('wake_prepare.candidates: expected null when delivery_enabled=false')
+                        if not delivery_enabled:
+                            _run_local_recovery(connection)
+                            local_recovery_done = True
+                        else:
+                            raise CoreAdapterTimeoutError('wake_prepare pass budget exceeded')
+                    if not local_recovery_done:
+                        try:
+                            prep = _invoke_core_adapter(
+                                {
+                                    'op': 'wake_prepare',
+                                    'rows': rows_payload,
+                                    'skip_task_ids': list(skip),
+                                    'delivery_enabled': bool(delivery_enabled),
+                                },
+                                op='wake_prepare',
+                                timeout=prep_rem,
+                            )
+                        except CoreAdapterTimeoutError:
+                            if not delivery_enabled and (prep_rem <= CHECK_ADAPTER_TIMEOUT_SEC or _wake_rem_sec() <= 0):
+                                _run_local_recovery(connection)
+                                local_recovery_done = True
+                            else:
+                                raise
+                    if not local_recovery_done:
+                        recovery_obj = _adapter_require_dict(prep.get('recovery'), 'wake_prepare.recovery')
+                        recovery_ids = _adapter_require_list(recovery_obj.get('task_ids'), 'wake_prepare.recovery.task_ids')
+                        for idx, tid in enumerate(recovery_ids):
+                            _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
+                        if delivery_enabled:
+                            candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
+                            for idx, cand in enumerate(candidates):
+                                _adapter_require_dict(cand, f'wake_prepare.candidates[{idx}]')
+                                _adapter_require_str(cand.get('task_id'), f'wake_prepare.candidates[{idx}].task_id')
+                                _adapter_require_str(cand.get('check_name'), f'wake_prepare.candidates[{idx}].check_name')
+                                _adapter_require_str(cand.get('kind'), f'wake_prepare.candidates[{idx}].kind')
+                                _adapter_require_str(cand.get('skill'), f'wake_prepare.candidates[{idx}].skill')
+                                _adapter_require_str(cand.get('created_at'), f'wake_prepare.candidates[{idx}].created_at')
+                        elif prep.get('candidates') is not None:
+                            raise CoreAdapterError('wake_prepare.candidates: expected null when delivery_enabled=false')
                 except CoreAdapterError as adapter_error:
                     eligible_ids = {
                         r['task_id']
@@ -4981,8 +5171,9 @@ def run_wake_pass(
                         failure_reasons_out.append(f'wake_prepare: {adapter_error}')
                     return failed_ids, True, 0
 
-                for tid in recovery_ids:
-                    connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
+                if not local_recovery_done:
+                    for tid in recovery_ids:
+                        connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
         except sqlite3.Error as db_error:
             if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
                 return set(), True, 0
@@ -4996,17 +5187,20 @@ def run_wake_pass(
         delivery_reasons = []
         consecutive_failures = 0
         attempted = 0
+        loop_truncated = False
         run_id_box = [wake_run_id or os.environ.get('CUE_WAKE_RUN_ID') or None]
         inbox_bin = run_inbox_bin or default_run_inbox_bin()
 
         for candidate in candidates:
-            remaining = pass_deadline - mono_fn()
-            if remaining < item_timeout or _wake_rem_sec() <= 0:
+            remaining = _wake_rem_sec()
+            if remaining < item_timeout or remaining <= 0:
+                loop_truncated = True
+                outcome_rem = remaining if remaining < item_timeout else (item_timeout - 1e-9)
                 outcomes.append({
                     'task_id': candidate['task_id'],
                     'delivered': False,
                     'attempt_at': None,
-                    'remaining_budget_sec': float(remaining),
+                    'remaining_budget_sec': float(outcome_rem),
                 })
                 break
             attempted += 1
@@ -5033,8 +5227,13 @@ def run_wake_pass(
             if ok:
                 consecutive_failures = 0
             else:
+                reason_line = f"{candidate['task_id']}: {reason or 'unknown failure reason'}"
                 delivery_failed_ids.add(candidate['task_id'])
-                delivery_reasons.append(f"{candidate['task_id']}: {reason or 'unknown failure reason'}")
+                delivery_reasons.append(reason_line)
+                if failed_ids_out is not None:
+                    failed_ids_out.add(candidate['task_id'])
+                if failure_reasons_out is not None:
+                    failure_reasons_out.append(reason_line)
                 consecutive_failures += 1
             # 配送 attempt ごとに即時永続化し、後続の wake_evaluate_pass 失敗でも記録を失わない
             try:
@@ -5052,19 +5251,16 @@ def run_wake_pass(
                         )
             except sqlite3.Error as db_error:
                 if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                    if failed_ids_out is not None:
-                        failed_ids_out.update(delivery_failed_ids)
-                    if failure_reasons_out is not None:
-                        failure_reasons_out.extend(delivery_reasons)
                     return delivery_failed_ids, True, attempted
                 raise
             if consecutive_failures >= cb_limit:
                 break
 
+        eval_rem = _wake_rem_sec()
+        if eval_rem <= 0:
+            return set(delivery_failed_ids), loop_truncated, attempted
+
         try:
-            eval_rem = _wake_rem_sec()
-            if eval_rem <= 0:
-                raise CoreAdapterError('wake_evaluate_pass pass budget exceeded')
             decision = _invoke_core_adapter(
                 {
                     'op': 'wake_evaluate_pass',
@@ -5081,22 +5277,30 @@ def run_wake_pass(
                 _adapter_require_str(tid, f'wake_evaluate_pass.failed_task_ids[{idx}]')
             truncated = _adapter_require_bool(decision.get('truncated'), 'wake_evaluate_pass.truncated')
             attempted_count = _adapter_require_int(decision.get('attempted_count'), 'wake_evaluate_pass.attempted_count', min_value=0)
+        except CoreAdapterTimeoutError as adapter_error:
+            if eval_rem <= CHECK_ADAPTER_TIMEOUT_SEC or _wake_rem_sec() <= 0:
+                return set(delivery_failed_ids), loop_truncated, attempted
+            failed_ids = set(delivery_failed_ids)
+            if not failed_ids:
+                failed_ids = {'__wake_evaluate_pass__'}
+                if failed_ids_out is not None:
+                    failed_ids_out.update(failed_ids)
+            if failure_reasons_out is not None:
+                failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
+            return failed_ids, True, attempted
         except CoreAdapterError as adapter_error:
             failed_ids = set(delivery_failed_ids)
             if not failed_ids:
                 failed_ids = {'__wake_evaluate_pass__'}
-            if failed_ids_out is not None:
-                failed_ids_out.update(failed_ids)
+                if failed_ids_out is not None:
+                    failed_ids_out.update(failed_ids)
             if failure_reasons_out is not None:
-                failure_reasons_out.extend(delivery_reasons)
                 failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
             return failed_ids, True, attempted
 
         failed_ids = set(raw_failed_ids)
         if failed_ids_out is not None:
             failed_ids_out.update(failed_ids)
-        if failure_reasons_out is not None:
-            failure_reasons_out.extend(delivery_reasons)
 
         return failed_ids, truncated, attempted_count
 
@@ -5313,18 +5517,23 @@ def prune_check_history(
                     rem = _remaining_deadline_sec()
                     if rem is not None and rem <= 0:
                         return False
-                    resp = _invoke_core_adapter(
-                        {
-                            'op': 'select_prune_targets',
-                            'cutoff_at': cutoff_iso,
-                            'current_tick_id': int(current_tick_id),
-                            'batch_size': int(batch_size),
-                            'runs': runs_snapshot,
-                            'ticks': [],
-                        },
-                        op='select_prune_targets',
-                        timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
-                    )
+                    try:
+                        resp = _invoke_core_adapter(
+                            {
+                                'op': 'select_prune_targets',
+                                'cutoff_at': cutoff_iso,
+                                'current_tick_id': int(current_tick_id),
+                                'batch_size': int(batch_size),
+                                'runs': runs_snapshot,
+                                'ticks': [],
+                            },
+                            op='select_prune_targets',
+                            timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
+                        )
+                    except CoreAdapterTimeoutError:
+                        if deadline is not None and (rem <= CHECK_ADAPTER_TIMEOUT_SEC or (_remaining_deadline_sec() or 0.0) <= 0):
+                            return False
+                        raise
                     raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
                     run_ids = [
                         _adapter_require_int(rid, f'select_prune_targets.run_ids[{idx}]')
@@ -5374,18 +5583,23 @@ def prune_check_history(
                     rem = _remaining_deadline_sec()
                     if rem is not None and rem <= 0:
                         return False
-                    resp = _invoke_core_adapter(
-                        {
-                            'op': 'select_prune_targets',
-                            'cutoff_at': cutoff_iso,
-                            'current_tick_id': int(current_tick_id),
-                            'batch_size': int(batch_size),
-                            'runs': [],
-                            'ticks': ticks_snapshot,
-                        },
-                        op='select_prune_targets',
-                        timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
-                    )
+                    try:
+                        resp = _invoke_core_adapter(
+                            {
+                                'op': 'select_prune_targets',
+                                'cutoff_at': cutoff_iso,
+                                'current_tick_id': int(current_tick_id),
+                                'batch_size': int(batch_size),
+                                'runs': [],
+                                'ticks': ticks_snapshot,
+                            },
+                            op='select_prune_targets',
+                            timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
+                        )
+                    except CoreAdapterTimeoutError:
+                        if deadline is not None and (rem <= CHECK_ADAPTER_TIMEOUT_SEC or (_remaining_deadline_sec() or 0.0) <= 0):
+                            return False
+                        raise
                     raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
                     tick_ids = [
                         _adapter_require_int(tid, f'select_prune_targets.tick_ids[{idx}]')
@@ -5519,98 +5733,125 @@ def run_check_tick(
             def _finalize_rem_sec():
                 return min(tick_deadline - mono_fn(), finalize_real_deadline - time.monotonic())
 
+            def _is_finalize_budget_timeout(err, rem_at_call):
+                return isinstance(err, CoreAdapterTimeoutError) and (
+                    rem_at_call <= CHECK_ADAPTER_TIMEOUT_SEC or _finalize_rem_sec() <= 0
+                )
+
+            def _apply_local_db_error_fallback(db_err):
+                nonlocal result_status, result_exit_code, result_error
+                if result_status != 'config_error':
+                    result_status = 'failed'
+                    result_exit_code = 1
+                if result_error is None:
+                    result_error = str(db_err)
+
             if use_c12 == 'rust':
                 try:
                     with _check_db(db_path, busy_timeout_ms=finalize_busy_ms) as connection:
                         connection.execute('BEGIN IMMEDIATE')
                         unnotified = connection.execute('SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1').fetchone()[0]
                         elapsed_sec = max(0.0, mono_fn() - mono_start)
-                        try:
-                            fin_rem = _finalize_rem_sec()
-                            if fin_rem <= 0:
-                                raise CoreAdapterError('finalize_tick deadline exceeded')
-                            resp = _invoke_core_adapter(
-                                {
-                                    'op': 'finalize_tick',
-                                    'tick_id': tick_id,
-                                    'proposed_status': status,
-                                    'proposed_exit_code': exit_code,
-                                    'started_at': tick_started_iso,
-                                    'finished_at': finished_iso,
-                                    'checks_deferred': checks_deferred_val,
-                                    'wake_failed': len(all_failed),
-                                    'unnotified_tasks': unnotified,
-                                    'elapsed_sec': elapsed_sec,
-                                    'error_msg': error_msg,
-                                    'db_error': None,
-                                    'end_wake_skipped': bool(end_wake_skipped),
-                                },
-                                op='finalize_tick',
-                                timeout=fin_rem,
-                            )
-                            _adapter_validate_finalize_tick(resp, expect_tick_update=True)
-                        except CoreAdapterError as adapter_error:
-                            adapter_failed = True
-                            result_status = 'failed'
-                            result_exit_code = 1
-                            result_error = f'{error_msg}; {adapter_error}' if error_msg is not None else str(adapter_error)
-                            print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
+                        fin_rem = _finalize_rem_sec()
+                        if fin_rem <= 0:
                             connection.execute(
                                 'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
-                                (finished_iso, 'failed', len(all_failed), unnotified, checks_deferred_val, tick_id),
+                                (finished_iso, status, len(all_failed), unnotified, checks_deferred_val, tick_id),
                             )
                         else:
-                            tu = resp['tick_update']
-                            connection.execute(
-                                'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
-                                (tu['finished_at'], tu['status'], tu['wake_failed'], tu['unnotified_tasks'], tu['checks_deferred'], tu['tick_id']),
-                            )
-                            result_body = resp['result_body']
-                            result_status = result_body['status']
-                            result_exit_code = int(resp['exit_code'])
-                            result_error = result_body.get('error')
-                            end_wake_truncated = bool(resp['end_wake_truncated'])
-                            otel_status = resp['otel']['status']
-                            otel_duration = float(resp['otel']['duration_sec'])
+                            try:
+                                resp = _invoke_core_adapter(
+                                    {
+                                        'op': 'finalize_tick',
+                                        'tick_id': tick_id,
+                                        'proposed_status': status,
+                                        'proposed_exit_code': exit_code,
+                                        'started_at': tick_started_iso,
+                                        'finished_at': finished_iso,
+                                        'checks_deferred': checks_deferred_val,
+                                        'wake_failed': len(all_failed),
+                                        'unnotified_tasks': unnotified,
+                                        'elapsed_sec': elapsed_sec,
+                                        'error_msg': error_msg,
+                                        'db_error': None,
+                                        'end_wake_skipped': bool(end_wake_skipped),
+                                    },
+                                    op='finalize_tick',
+                                    timeout=fin_rem,
+                                )
+                                _adapter_validate_finalize_tick(resp, expect_tick_update=True, expected_tick_id=tick_id)
+                            except CoreAdapterError as adapter_error:
+                                if _is_finalize_budget_timeout(adapter_error, fin_rem):
+                                    connection.execute(
+                                        'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                                        (finished_iso, status, len(all_failed), unnotified, checks_deferred_val, tick_id),
+                                    )
+                                else:
+                                    adapter_failed = True
+                                    result_status = 'failed'
+                                    result_exit_code = 1
+                                    result_error = f'{error_msg}; {adapter_error}' if error_msg is not None else str(adapter_error)
+                                    print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
+                                    connection.execute(
+                                        'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                                        (finished_iso, 'failed', len(all_failed), unnotified, checks_deferred_val, tick_id),
+                                    )
+                            else:
+                                tu = resp['tick_update']
+                                connection.execute(
+                                    'UPDATE check_ticks SET finished_at=?, status=?, wake_failed=?, unnotified_tasks=?, checks_deferred=? WHERE id=?',
+                                    (tu['finished_at'], tu['status'], tu['wake_failed'], tu['unnotified_tasks'], tu['checks_deferred'], tick_id),
+                                )
+                                result_body = resp['result_body']
+                                result_status = result_body['status']
+                                result_exit_code = int(resp['exit_code'])
+                                result_error = result_body.get('error')
+                                end_wake_truncated = bool(resp['end_wake_truncated'])
+                                otel_status = resp['otel']['status']
+                                otel_duration = float(resp['otel']['duration_sec'])
                 except sqlite3.Error as db_error:
                     print(f'error: failed to finalize check tick {tick_id}: {db_error}', file=sys.stderr)
                     if not adapter_failed:
-                        try:
-                            fin_rem = _finalize_rem_sec()
-                            if fin_rem <= 0:
-                                raise CoreAdapterError('finalize_tick deadline exceeded')
-                            resp = _invoke_core_adapter(
-                                {
-                                    'op': 'finalize_tick',
-                                    'tick_id': tick_id,
-                                    'proposed_status': status,
-                                    'proposed_exit_code': exit_code,
-                                    'started_at': tick_started_iso,
-                                    'finished_at': finished_iso,
-                                    'checks_deferred': checks_deferred_val,
-                                    'wake_failed': len(all_failed),
-                                    'unnotified_tasks': unnotified,
-                                    'elapsed_sec': max(0.0, mono_fn() - mono_start),
-                                    'error_msg': error_msg,
-                                    'db_error': str(db_error),
-                                    'end_wake_skipped': bool(end_wake_skipped),
-                                },
-                                op='finalize_tick',
-                                timeout=fin_rem,
-                            )
-                            _adapter_validate_finalize_tick(resp, expect_tick_update=False)
-                            result_body = resp['result_body']
-                            result_status = result_body['status']
-                            result_exit_code = int(resp['exit_code'])
-                            result_error = result_body.get('error')
-                            end_wake_truncated = bool(resp['end_wake_truncated'])
-                            otel_status = resp['otel']['status']
-                            otel_duration = float(resp['otel']['duration_sec'])
-                        except CoreAdapterError as adapter_error:
-                            print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
-                            result_status = 'failed'
-                            result_exit_code = 1
-                            result_error = f'{error_msg}; {db_error}; {adapter_error}' if error_msg is not None else f'{db_error}; {adapter_error}'
+                        fin_rem = _finalize_rem_sec()
+                        if fin_rem <= 0:
+                            _apply_local_db_error_fallback(db_error)
+                        else:
+                            try:
+                                resp = _invoke_core_adapter(
+                                    {
+                                        'op': 'finalize_tick',
+                                        'tick_id': tick_id,
+                                        'proposed_status': status,
+                                        'proposed_exit_code': exit_code,
+                                        'started_at': tick_started_iso,
+                                        'finished_at': finished_iso,
+                                        'checks_deferred': checks_deferred_val,
+                                        'wake_failed': len(all_failed),
+                                        'unnotified_tasks': unnotified,
+                                        'elapsed_sec': max(0.0, mono_fn() - mono_start),
+                                        'error_msg': error_msg,
+                                        'db_error': str(db_error),
+                                        'end_wake_skipped': bool(end_wake_skipped),
+                                    },
+                                    op='finalize_tick',
+                                    timeout=fin_rem,
+                                )
+                                _adapter_validate_finalize_tick(resp, expect_tick_update=False, expected_tick_id=tick_id)
+                                result_body = resp['result_body']
+                                result_status = result_body['status']
+                                result_exit_code = int(resp['exit_code'])
+                                result_error = result_body.get('error')
+                                end_wake_truncated = bool(resp['end_wake_truncated'])
+                                otel_status = resp['otel']['status']
+                                otel_duration = float(resp['otel']['duration_sec'])
+                            except CoreAdapterError as adapter_error:
+                                if _is_finalize_budget_timeout(adapter_error, fin_rem):
+                                    _apply_local_db_error_fallback(db_error)
+                                else:
+                                    print(f'error: failed to finalize check tick {tick_id} via core adapter: {adapter_error}', file=sys.stderr)
+                                    result_status = 'failed'
+                                    result_exit_code = 1
+                                    result_error = f'{error_msg}; {db_error}; {adapter_error}' if error_msg is not None else f'{db_error}; {adapter_error}'
                     else:
                         if result_status != 'config_error':
                             result_status = 'failed'
@@ -5627,11 +5868,7 @@ def run_check_tick(
                         )
                 except sqlite3.Error as db_error:
                     print(f'error: failed to finalize check tick {tick_id}: {db_error}', file=sys.stderr)
-                    if result_status != 'config_error':
-                        result_status = 'failed'
-                        result_exit_code = 1
-                    if result_error is None:
-                        result_error = str(db_error)
+                    _apply_local_db_error_fallback(db_error)
 
             if result_body is None:
                 if end_wake_skipped and (unnotified is None or unnotified > 0):
@@ -5649,15 +5886,20 @@ def run_check_tick(
             if end_wake_truncated:
                 any_wake_truncated = True
 
-            if wake_enabled and (all_failed or any_wake_truncated):
+            if all_failed or (wake_enabled and any_wake_truncated):
                 if engine_cfg['c11'] == 'rust':
-                    try:
-                        fmt_rem = _finalize_rem_sec()
-                        if fmt_rem <= 0:
-                            raise CoreAdapterError('wake_format_reasons deadline exceeded')
-                        formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons, engine='rust', timeout=fmt_rem)
-                    except CoreAdapterError as adapter_error:
-                        formatted_reasons = ' reasons=[' + _sanitize_wake_failure_reason(f'wake_format_reasons failed: {adapter_error}') + ']'
+                    fmt_rem = _finalize_rem_sec()
+                    if fmt_rem <= 0:
+                        formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
+                    else:
+                        try:
+                            formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons, engine='rust', timeout=fmt_rem)
+                        except CoreAdapterError as adapter_error:
+                            if _is_finalize_budget_timeout(adapter_error, fmt_rem):
+                                formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
+                            else:
+                                combined_reasons = [*wake_failure_reasons, f'wake_format_reasons failed: {adapter_error}']
+                                formatted_reasons = ' reasons=[' + '; '.join(_sanitize_wake_failure_reason(r) for r in combined_reasons) + ']'
                 else:
                     formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
                 print(
@@ -6104,10 +6346,32 @@ def check_list_data(db_path, *, include_diagnostics=False, engine='python'):
             },
             op='check_list_data',
         )
-        _adapter_require_bool(resp.get('table_present'), 'check_list_data.table_present')
-        checks_out = _adapter_require_list(resp.get('checks'), 'check_list_data.checks')
+        _adapter_require_bool(_adapter_require_key(resp, 'table_present', 'check_list_data'), 'check_list_data.table_present')
+        checks_out = _adapter_require_list(_adapter_require_key(resp, 'checks', 'check_list_data'), 'check_list_data.checks')
         for idx, item in enumerate(checks_out):
-            _adapter_require_dict(item, f'check_list_data.checks[{idx}]')
+            ctx = f'check_list_data.checks[{idx}]'
+            _adapter_require_dict(item, ctx)
+            _adapter_require_str(_adapter_require_key(item, 'name', ctx), f'{ctx}.name')
+            _adapter_require_bool(_adapter_require_key(item, 'enabled', ctx), f'{ctx}.enabled')
+            _adapter_require_num(_adapter_require_key(item, 'interval', ctx), f'{ctx}.interval', exclusive_min=0.0)
+            _adapter_require_str(_adapter_require_key(item, 'command', ctx), f'{ctx}.command')
+            _adapter_require_str(_adapter_require_key(item, 'skill', ctx), f'{ctx}.skill')
+            _adapter_require_num(_adapter_require_key(item, 'timeout', ctx), f'{ctx}.timeout', exclusive_min=0.0)
+            _adapter_require_int(_adapter_require_key(item, 'fault_threshold', ctx), f'{ctx}.fault_threshold', min_value=1)
+            last_run = _adapter_require_key(item, 'last_run', ctx)
+            if last_run is not None:
+                lr_ctx = f'{ctx}.last_run'
+                _adapter_require_dict(last_run, lr_ctx)
+                _adapter_require_str(_adapter_require_key(last_run, 'started_at', lr_ctx), f'{lr_ctx}.started_at')
+                _adapter_require_str(_adapter_require_key(last_run, 'finished_at', lr_ctx), f'{lr_ctx}.finished_at')
+                lr_ec = _adapter_require_key(last_run, 'exit_code', lr_ctx)
+                if lr_ec is not None:
+                    _adapter_require_int(lr_ec, f'{lr_ctx}.exit_code')
+                _adapter_require_str(_adapter_require_key(last_run, 'outcome', lr_ctx), f'{lr_ctx}.outcome')
+            if include_diagnostics:
+                _adapter_require_int(_adapter_require_key(item, 'fault_count', ctx), f'{ctx}.fault_count', min_value=0)
+            elif 'fault_count' in item:
+                raise CoreAdapterError(f'{ctx}: unexpected fault_count when include_diagnostics=false')
         return {'checks': checks_out}
 
     with _check_readonly_db(db_path) as connection:
@@ -6159,6 +6423,10 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
     env_now = _parse_check_now_env() if now_fn is None else None
     now_ts = float(now_fn()) if now_fn is not None else (env_now if env_now is not None else time.time())
     if engine == 'rust':
+        try:
+            cutoff_24h = _iso_utc(now_ts - 86400)
+        except (ValueError, OverflowError, OSError):
+            cutoff_24h = None
         with _check_readonly_db(db_path) as connection:
             if connection is None:
                 check_ticks = None
@@ -6194,12 +6462,19 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
                 else:
                     unnotified_tasks = None
                 if _table_exists(connection, 'check_runs'):
+                    if cutoff_24h is not None:
+                        run_cursor = connection.execute(
+                            'SELECT started_at, events_deferred FROM check_runs WHERE started_at >= ?',
+                            (cutoff_24h,),
+                        )
+                    else:
+                        run_cursor = connection.execute('SELECT started_at, events_deferred FROM check_runs')
                     check_runs = [
                         {
                             'started_at': row['started_at'],
                             'events_deferred': row['events_deferred'],
                         }
-                        for row in connection.execute('SELECT started_at, events_deferred FROM check_runs')
+                        for row in run_cursor
                     ]
                 else:
                     check_runs = None
@@ -6231,25 +6506,79 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             },
             op='check_status_data',
         )
-        if resp.get('last_ok_tick_at') is not None:
-            _adapter_require_str(resp.get('last_ok_tick_at'), 'check_status_data.last_ok_tick_at')
-        recent_ticks = _adapter_require_list(resp.get('recent_ticks'), 'check_status_data.recent_ticks')
-        running_leftover = _adapter_require_int(resp.get('running_leftover_count'), 'check_status_data.running_leftover_count', min_value=0)
-        running_in_prog = _adapter_require_int(resp.get('running_in_progress_count'), 'check_status_data.running_in_progress_count', min_value=0)
-        unnotified_out = _adapter_require_int(resp.get('unnotified_tasks'), 'check_status_data.unnotified_tasks', min_value=0)
-        last_comp_wf = resp.get('last_completed_wake_failed')
+        last_ok_tick_at = _adapter_require_key(resp, 'last_ok_tick_at', 'check_status_data')
+        if last_ok_tick_at is not None:
+            _adapter_require_str(last_ok_tick_at, 'check_status_data.last_ok_tick_at')
+        recent_ticks = _adapter_require_list(
+            _adapter_require_key(resp, 'recent_ticks', 'check_status_data'),
+            'check_status_data.recent_ticks',
+        )
+        for idx, tick in enumerate(recent_ticks):
+            t_ctx = f'check_status_data.recent_ticks[{idx}]'
+            _adapter_require_dict(tick, t_ctx)
+            _adapter_require_int(_adapter_require_key(tick, 'id', t_ctx), f'{t_ctx}.id')
+            _adapter_require_str(_adapter_require_key(tick, 'started_at', t_ctx), f'{t_ctx}.started_at')
+            fin_at = _adapter_require_key(tick, 'finished_at', t_ctx)
+            if fin_at is not None:
+                _adapter_require_str(fin_at, f'{t_ctx}.finished_at')
+            t_status = _adapter_require_str(_adapter_require_key(tick, 'status', t_ctx), f'{t_ctx}.status')
+            if t_status not in ('running', 'skipped', 'ok', 'aborted', 'config_error', 'failed'):
+                raise CoreAdapterError(f'{t_ctx}.status: invalid {t_status!r}')
+            _adapter_require_int(_adapter_require_key(tick, 'wake_failed', t_ctx), f'{t_ctx}.wake_failed', min_value=0)
+            _adapter_require_int(_adapter_require_key(tick, 'unnotified_tasks', t_ctx), f'{t_ctx}.unnotified_tasks', min_value=0)
+            t_deferred = _adapter_require_key(tick, 'checks_deferred', t_ctx)
+            if t_deferred is not None:
+                _adapter_require_int(t_deferred, f'{t_ctx}.checks_deferred', min_value=0)
+            t_wd = _adapter_require_int(_adapter_require_key(tick, 'wake_disabled', t_ctx), f'{t_ctx}.wake_disabled')
+            if t_wd not in (0, 1):
+                raise CoreAdapterError(f'{t_ctx}.wake_disabled: expected 0 or 1, got {t_wd!r}')
+        running_leftover = _adapter_require_int(
+            _adapter_require_key(resp, 'running_leftover_count', 'check_status_data'),
+            'check_status_data.running_leftover_count',
+            min_value=0,
+        )
+        running_in_prog = _adapter_require_int(
+            _adapter_require_key(resp, 'running_in_progress_count', 'check_status_data'),
+            'check_status_data.running_in_progress_count',
+            min_value=0,
+        )
+        unnotified_out = _adapter_require_int(
+            _adapter_require_key(resp, 'unnotified_tasks', 'check_status_data'),
+            'check_status_data.unnotified_tasks',
+            min_value=0,
+        )
+        last_comp_wf = _adapter_require_key(resp, 'last_completed_wake_failed', 'check_status_data')
         if last_comp_wf is not None:
             _adapter_require_int(last_comp_wf, 'check_status_data.last_completed_wake_failed', min_value=0)
-        checks_def_24h = _adapter_require_dict(resp.get('checks_deferred_24h'), 'check_status_data.checks_deferred_24h')
-        _adapter_require_int(checks_def_24h.get('total'), 'check_status_data.checks_deferred_24h.total', min_value=0)
-        _adapter_require_int(checks_def_24h.get('ticks'), 'check_status_data.checks_deferred_24h.ticks', min_value=0)
-        events_def_24h = _adapter_require_int(resp.get('events_deferred_24h'), 'check_status_data.events_deferred_24h', min_value=0)
-        max_overdue_sec = _adapter_require_num(resp.get('max_overdue_sec'), 'check_status_data.max_overdue_sec', min_value=0.0)
-        max_overdue_check = resp.get('max_overdue_check')
+        checks_def_24h = _adapter_require_dict(
+            _adapter_require_key(resp, 'checks_deferred_24h', 'check_status_data'),
+            'check_status_data.checks_deferred_24h',
+        )
+        _adapter_require_int(
+            _adapter_require_key(checks_def_24h, 'total', 'check_status_data.checks_deferred_24h'),
+            'check_status_data.checks_deferred_24h.total',
+            min_value=0,
+        )
+        _adapter_require_int(
+            _adapter_require_key(checks_def_24h, 'ticks', 'check_status_data.checks_deferred_24h'),
+            'check_status_data.checks_deferred_24h.ticks',
+            min_value=0,
+        )
+        events_def_24h = _adapter_require_int(
+            _adapter_require_key(resp, 'events_deferred_24h', 'check_status_data'),
+            'check_status_data.events_deferred_24h',
+            min_value=0,
+        )
+        max_overdue_sec = _adapter_require_num(
+            _adapter_require_key(resp, 'max_overdue_sec', 'check_status_data'),
+            'check_status_data.max_overdue_sec',
+            min_value=0.0,
+        )
+        max_overdue_check = _adapter_require_key(resp, 'max_overdue_check', 'check_status_data')
         if max_overdue_check is not None:
             _adapter_require_str(max_overdue_check, 'check_status_data.max_overdue_check')
         return {
-            'last_ok_tick_at': resp['last_ok_tick_at'],
+            'last_ok_tick_at': last_ok_tick_at,
             'recent_ticks': recent_ticks,
             'running_leftover_count': running_leftover,
             'running_in_progress_count': running_in_prog,

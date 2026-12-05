@@ -386,16 +386,27 @@ runpy.run_path(updater, run_name='__main__')
         self.assertTrue(os.access(adapter_path, os.X_OK))
         self.assertEqual(stat.S_IMODE(adapter_path.stat().st_mode), 0o755)
 
-        # Missing cue-core-adapter in archive must fail unpack
-        bad_archive = self.temp / 'missing-adapter.tar.gz'
+        # Legacy pre-adapter archive (without cue-core-adapter) must be accepted by unpack & full update
+        legacy_archive = self.temp / 'legacy-no-adapter.tar.gz'
+        legacy_files = [name for name in FILES if name != 'cue-core-adapter']
+        with tarfile.open(legacy_archive, 'w:gz') as archive:
+            for name in legacy_files:
+                archive.add(self.payload / name, arcname=name)
+        legacy_dest = self.temp / 'unpacked_legacy'
+        mod.unpack(legacy_archive, legacy_dest)
+        self.assertTrue(os.access(legacy_dest / 'app.py', os.X_OK))
+        self.assertFalse((legacy_dest / 'cue-core-adapter').exists())
+
+        # Missing a base required file (e.g. cue_tui.py) must still fail unpack
+        bad_archive = self.temp / 'missing-tui.tar.gz'
         with tarfile.open(bad_archive, 'w:gz') as archive:
             for name in FILES:
-                if name != 'cue-core-adapter':
+                if name != 'cue_tui.py':
                     archive.add(self.payload / name, arcname=name)
         with self.assertRaises(mod.UpdateError):
             mod.unpack(bad_archive, self.temp / 'unpacked_missing')
 
-        # Existing candidate directory with non-executable cue-core-adapter must be rejected
+        # Existing candidate directory with non-executable cue-core-adapter must be rejected for new-format archive
         existing_candidate = self.root / 'releases' / ('a' * 40)
         shutil.copytree(dest, existing_candidate)
         (existing_candidate / 'cue-core-adapter').chmod(0o644)
@@ -404,6 +415,20 @@ runpy.run_path(updater, run_name='__main__')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('differs from the verified archive', result.stderr)
         self.assert_preserved()
+
+    def test_pre_adapter_release_archive_full_update_succeeds(self):
+        legacy_files = [name for name in FILES if name != 'cue-core-adapter']
+        with tarfile.open(self.archive, 'w:gz') as archive:
+            for name in legacy_files:
+                archive.add(self.payload / name, arcname=name)
+        self.checksum.write_text(
+            hashlib.sha256(self.archive.read_bytes()).hexdigest()
+            + '  decision-inbox.tar.gz\n', encoding='ascii')
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current.resolve().name, 'a' * 40)
+        self.assertFalse((self.current.resolve() / 'cue-core-adapter').exists())
 
 
 if __name__ == '__main__':
