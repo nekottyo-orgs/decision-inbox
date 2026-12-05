@@ -22,7 +22,7 @@ REPO = 'nekottyo/decision-inbox'
 ARCHIVE = 'decision-inbox.tar.gz'
 PLUGIN = 'nekottyo.cue'
 REQUIRED = {
-    'app.py', 'cue_tui.py', 'assets/demo-flow.svg',
+    'app.py', 'cue_tui.py', 'cue-core-adapter', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
     'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
 }
@@ -90,6 +90,7 @@ def unpack(archive, destination):
     if not REQUIRED.issubset({str(path) for path in paths}):
         raise UpdateError('Release archive is missing required files')
     (destination / 'app.py').chmod(0o755)
+    (destination / 'cue-core-adapter').chmod(0o755)
     return paths
 
 
@@ -343,6 +344,7 @@ def update(args):
             if candidate.exists() or candidate.is_symlink():
                 if (candidate.is_symlink() or not candidate.is_dir()
                         or not os.access(candidate / 'app.py', os.X_OK)
+                        or not os.access(candidate / 'cue-core-adapter', os.X_OK)
                         or any((candidate / path).resolve() != candidate / path
                                or not (candidate / path).is_file()
                                or sha256(candidate / path) != sha256(staged / path) for path in files)):

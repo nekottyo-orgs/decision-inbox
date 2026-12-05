@@ -1178,6 +1178,7 @@ def _eval_finalize_tick(inp, env):
 
         stderr_buf = io.StringIO()
         with mock.patch.object(app, '_otel_metrics_from_env', return_value=otel_batch), \
+                mock.patch.object(app, 'load_core_engine_config', return_value=app.default_core_engine_config()), \
                 mock.patch.object(app, 'run_wake_pass', side_effect=fake_wake_pass), \
                 mock.patch.object(app, 'load_and_validate_checks_config', side_effect=fake_load_config), \
                 mock.patch.object(app, 'sync_checks_mirror', side_effect=fake_sync_mirror), \
