@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import (
     CHECK_FAULT_SKILL,
+    CheckConfigError,
     Store,
     _deliver_wake_run_inbox,
     _run_subprocess_bounded,
@@ -29,6 +30,7 @@ from app import (
     check_status_data,
     commit_check_run,
     ensure_check_schema,
+    load_and_validate_checks_config,
     parse_check_jsonl,
     prune_check_history,
     run_check_command,
@@ -667,6 +669,83 @@ sys.exit(2)
             r = self.cli('check', 'tick', '--config', str(self.config), env_extra={'CUE_CHECK_NOW': str(1700001200 + idx * 10)})
             self.assertEqual(r.returncode, 1, f'case {idx} should fail')
             self.assertEqual(json.loads(r.stdout)['status'], 'config_error', f'case {idx}')
+
+    def test_checkout_allows_draft_markdown_ledgers(self):
+        note = self.repo / 'handovers' / 'old \nnote.md'
+        archive = note.parent / 'archive'
+        archive.mkdir(parents=True)
+        note.write_text('old note', encoding='utf-8')
+        card = self.repo / 'kanban' / 'card.md'
+        card.parent.mkdir()
+        card.write_text('old card', encoding='utf-8')
+        config = '[[checks]]\nname = "c1"\ninterval = 300\ncommand = "scripts/ok.sh"\ntimeout = 30\nskill = "s1"\n'
+        self.commit_config(config, {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'})
+        self.config.write_text(config + '# stash fixture', encoding='utf-8')
+        _git(self.repo, 'stash', 'push', '--', 'checks.toml')
+        _git(self.repo, 'config', 'status.showStash', 'true')
+        note.rename(archive / note.name)
+        card.write_text('draft', encoding='utf-8')
+        _git(self.repo, 'add', '--', 'kanban/card.md')
+
+        tick = self.cli('check', 'tick', '--config', str(self.config), env_extra={'CUE_CHECK_NOW': '1700000000'})
+        self.assertEqual(tick.returncode, 0, tick.stderr)
+        self.assertEqual(json.loads(tick.stdout)['status'], 'ok')
+
+        _git(self.repo, 'add', '--update', '--', str(note))
+        load_and_validate_checks_config(self.config)
+        note.symlink_to(note.parent / 'missing')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        note.unlink()
+
+        _git(self.repo, 'config', 'core.filemode', 'false')
+        load_and_validate_checks_config(self.config)
+        card.chmod(0o755)
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        card.chmod(0o644)
+
+        self.config.write_text(config + '# draft', encoding='utf-8')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+
+    def test_checkout_rejects_trusted_ledger_changes(self):
+        ledger = self.repo / 'handovers'
+        ledger.mkdir()
+        command = ledger / 'command.md'
+        command.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        alias = self.repo / 'alias.md'
+        alias.symlink_to(command)
+        ledger_link = ledger / 'link.md'
+        ledger_link.symlink_to(command)
+        settings = ledger / 'settings.md'
+        self.config.symlink_to(settings)
+        config = '[[checks]]\nname = "c1"\ninterval = 300\ncommand = "alias.md"\ntimeout = 30\nskill = "s1"\n'
+        self.commit_config(config)
+
+        settings.write_text(config + '# draft', encoding='utf-8')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        settings.write_text(config, encoding='utf-8')
+
+        command.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        command.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+
+        ledger_link.unlink()
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        ledger_link.symlink_to(command)
+
+        command.chmod(0o755)
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
+        command.chmod(0o644)
+
+        _git(self.repo, 'mv', '--', 'handovers/command.md', 'moved.md')
+        with self.assertRaisesRegex(CheckConfigError, 'tracked ファイルに未コミット'):
+            load_and_validate_checks_config(self.config)
 
     def test_popen_value_error_is_recorded_as_check_failure_not_running_crash(self):
         self.commit_config(

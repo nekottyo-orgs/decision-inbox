@@ -468,10 +468,10 @@ def _eval_validate_config(inp, _env):
     def fake_git(args, cwd, deadline, mono_fn):
         sub = args[0] if args else ''
         if sub == 'rev-parse':
-            return checkout_norm + '\n'
+            return os.fsencode(checkout_norm) + b'\n'
         if sub == 'symbolic-ref':
-            return 'main\n'
-        return ''
+            return b'main\n'
+        return b''
 
     def fake_path_is_file(self):
         return os.fspath(self) == config_str
