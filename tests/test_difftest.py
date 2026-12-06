@@ -223,21 +223,26 @@ class RichLedgerReplayTests(DiffTestFixture):
         self.assertIsNone(findings[0][0]['golden'])
         self.assertEqual(findings[0][0]['replay'], task)
 
-    def test_unexpected_stagnation_task_report_normalizes_oldest_uuid(self):
-        report = difftest_mod._new_report()
-        oldest_id = 'c' * 32
-        task = {
-            'task_id': 'd' * 32, 'kind': app.CHECK_STAGNATION_KIND,
-            'dedup_key': 'example', 'title': '滞留',
-            'request': f'oldest_task_id={oldest_id}\nage_seconds=120',
-        }
-        difftest_mod._compare_run(mock.Mock(), {}, {'tasks_created': [task]}, {}, report)
-
-        self.assertEqual(len(report['mismatches']), 1)
-        finding = report['mismatches'][0]
-        self.assertIsNone(finding['golden'])
-        self.assertEqual(finding['replay']['request'], 'oldest_task_id=<oldest_task_id>\nage_seconds=120')
-        self.assertEqual(task['request'], f'oldest_task_id={oldest_id}\nage_seconds=120')
+    def test_unexpected_stagnation_task_report_normalizes_only_scratch_uuid(self):
+        scratch = mock.Mock()
+        scratch.golden_to_scratch = {'golden-origin': 'c' * 32}
+        scratch.task_dedup_key.side_effect = lambda value: None if value == 'unknown' else 'old'
+        golden_info = {'stable-id': {}}
+        for oldest_id, expected in (
+            ('c' * 32, 'golden-origin'), ('e' * 32, '<oldest_task_id>'),
+            ('stable-id', 'stable-id'), ('unknown', 'unknown'),
+        ):
+            with self.subTest(oldest_id=oldest_id):
+                report = difftest_mod._new_report()
+                request = f'oldest_task_id={oldest_id}\r\nage_seconds=120\r\n'
+                task = {'task_id': 'd' * 32, 'kind': app.CHECK_STAGNATION_KIND, 'request': request}
+                difftest_mod._compare_run(scratch, {}, {'tasks_created': [task]}, golden_info, report)
+                self.assertEqual(len(report['mismatches']), 1)
+                finding = report['mismatches'][0]
+                self.assertIsNone(finding['golden'])
+                self.assertEqual(finding['replay']['request'],
+                                 f'oldest_task_id={expected}\r\nage_seconds=120\r\n')
+                self.assertEqual(task['request'], request)
 
     def test_changed_golden_decision_is_the_only_mismatch(self):
         self.build_rich_ledger()

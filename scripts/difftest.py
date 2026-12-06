@@ -1468,10 +1468,14 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
             if replay_item.get('kind') == app.CHECK_STAGNATION_KIND:
                 request = replay_item.get('request')
                 oldest_id = _extract_stagnation_field(request, 'oldest_task_id')
-                if oldest_id:
-                    replay_item['request'] = _normalize_stagnation_request(
-                        request, keep_age=True, tie_id=oldest_id,
+                if (oldest_id and oldest_id not in (golden_info or {})
+                        and scratch.task_dedup_key(oldest_id) is not None):
+                    report_id = next(
+                        (source_id for source_id, scratch_id in scratch.golden_to_scratch.items()
+                         if source_id and scratch_id == oldest_id),
+                        '<oldest_task_id>',
                     )
+                    replay_item['request'] = request.replace(oldest_id, report_id)
             add(label, None, replay_item, is_fault_gap=is_fault_presence_gap)
             continue
         if replay_task is None:
