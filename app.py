@@ -1487,8 +1487,17 @@ class Handler(BaseHTTPRequestHandler):
         local = host in hosts
         if not local and not host_matches_allowed(host, self.server.allowed_hosts):
             raise AppError(403, '許可されていない Host です')
-        if self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none'):
+        fetch_sites = self.headers.get_all('Sec-Fetch-Site', [])
+        if len(fetch_sites) > 1:
             raise AppError(403, '同一 origin から操作してください')
+        fetch_site = fetch_sites[0] if fetch_sites else None
+        if fetch_site not in (None, 'same-origin', 'none'):
+            # 他サイトからのリンク遷移 (GET + Sec-Fetch-Mode: navigate) は操作ではなく単なるページ表示なので通す。
+            # ページ表示後の API 呼び出しは同一 origin の fetch として別途この検査を受ける。
+            # POST 等の操作や Sec-Fetch-Mode 欠落・navigate 以外・複数指定時は fail-closed で 403 にする。
+            fetch_modes = self.headers.get_all('Sec-Fetch-Mode', [])
+            if not (self.command == 'GET' and len(fetch_modes) == 1 and fetch_modes[0] == 'navigate'):
+                raise AppError(403, '同一 origin から操作してください')
         expected_origins = {'http://' + host}
         if not local:
             # TLS は前段で終端するので、公開 Host のブラウザ Origin は https になる

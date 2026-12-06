@@ -227,9 +227,22 @@ class HTTPTests(unittest.TestCase):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         try:
             body = json.dumps(payload).encode() if raw is None and payload is not None else raw
-            actual_headers = {'Content-Type': 'application/json'} if body is not None else {}
-            actual_headers.update(headers or {})
-            connection.request(method, path, body=body, headers=actual_headers)
+            if isinstance(headers, (list, tuple)):
+                header_pairs = list(headers)
+                names = {name.lower() for name, _ in header_pairs}
+                if body is not None:
+                    if 'content-type' not in names:
+                        header_pairs.insert(0, ('Content-Type', 'application/json'))
+                    if 'content-length' not in names:
+                        header_pairs.append(('Content-Length', str(len(body))))
+                connection.putrequest(method, path, skip_host='host' in names)
+                for name, value in header_pairs:
+                    connection.putheader(name, value)
+                connection.endheaders(body)
+            else:
+                actual_headers = {'Content-Type': 'application/json'} if body is not None else {}
+                actual_headers.update(headers or {})
+                connection.request(method, path, body=body, headers=actual_headers)
             response = connection.getresponse()
             content = response.read()
             data = json.loads(content) if 'application/json' in response.getheader('Content-Type', '') else content
@@ -405,6 +418,77 @@ class HTTPTests(unittest.TestCase):
         self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:db8::1]:8443')
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
+
+    def test_cross_site_navigation_allows_only_get_navigate(self):
+        public = 'cue.example.ts.net'
+        public_host = f'{public}:8443'
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS=public)
+        web_root = Path(self.temp.name) / 'nav-ui'
+        web_root.mkdir()
+        (web_root / 'index.html').write_text('<title>Cue</title>')
+        with patch('app.WEB_ROOT', web_root):
+            get_cases = [
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-origin'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'none'}, 200),
+                ({'Host': public_host}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+                ({'Host': 'evil.example', 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+                # Origin 検査が迂回されないこと
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Origin': 'https://evil.example'}, 403),
+            ]
+            for headers, expected in get_cases:
+                with self.subTest(method='GET', headers=headers, expected=expected):
+                    self.assertEqual(self.request('GET', '/', headers=headers)[0], expected)
+
+            # 重複ヘッダ・境界値は fail-closed で 403 にする
+            raw_get_403_cases = [
+                [('Host', public_host), ('Sec-Fetch-Site', 'same-origin'), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate'), ('Sec-Fetch-Mode', 'cors')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate'), ('Sec-Fetch-Mode', 'navigate')],
+                [('Host', public_host), ('Sec-Fetch-Site', ''), ],
+                [('Host', public_host), ('Sec-Fetch-Site', ''), ('Sec-Fetch-Mode', 'cors')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'Same-Origin')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'Same-Origin'), ('Sec-Fetch-Mode', 'cors')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'same-origin, cross-site')],
+                [('Host', public_host), ('Sec-Fetch-Site', 'same-origin, cross-site'), ('Sec-Fetch-Mode', 'cors')],
+            ]
+            for header_pairs in raw_get_403_cases:
+                with self.subTest(method='GET', path='/', headers=header_pairs):
+                    status, data, _ = self.request('GET', '/', headers=header_pairs)
+                    self.assertEqual(status, 403)
+                    self.assertEqual(data['error'], '同一 origin から操作してください')
+
+        # GET API も Sec-Fetch-Mode: cors 等の cross-site fetch は 403 になる
+        status, data, _ = self.request(
+            'GET', '/api/decisions',
+            headers={'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(data['error'], '同一 origin から操作してください')
+
+        post_cases = [
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site'}, 403),
+            ([('Host', public_host), ('Sec-Fetch-Site', 'same-origin'), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate')], 403),
+            ([('Host', public_host), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Site', 'cross-site'), ('Sec-Fetch-Mode', 'navigate')], 403),
+            ([('Host', public_host), ('Sec-Fetch-Site', ''), ('Sec-Fetch-Mode', 'navigate')], 403),
+            ([('Host', public_host), ('Sec-Fetch-Site', 'Same-Origin'), ('Sec-Fetch-Mode', 'navigate')], 403),
+            ([('Host', public_host), ('Sec-Fetch-Site', 'same-origin, cross-site'), ('Sec-Fetch-Mode', 'navigate')], 403),
+        ]
+        for headers, expected in post_cases:
+            with self.subTest(method='POST', headers=headers, expected=expected):
+                status, data, _ = self.request('POST', '/api/decisions', request_payload(), headers)
+                self.assertEqual(status, expected)
+                self.assertEqual(data['error'], '同一 origin から操作してください')
+                self.assertEqual(Store(self.db).list(), [])
 
     def test_static_allowlist_and_no_cors(self):
         for path in ['/.git/config', '/app.py', '/README.md', '/queue.sqlite3', '/../../app.py', '/%2e%2e/app.py', '/assets/%2e%2e/app.py']:
