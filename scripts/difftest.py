@@ -1475,7 +1475,12 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
                          if source_id and scratch_id == oldest_id),
                         '<oldest_task_id>',
                     )
-                    replay_item['request'] = request.replace(oldest_id, report_id)
+                    field = f'oldest_task_id={oldest_id}'
+                    replay_item['request'] = ''.join(
+                        f'oldest_task_id={report_id}{line[len(field):]}'
+                        if line.splitlines() == [field] else line
+                        for line in request.splitlines(keepends=True)
+                    )
             add(label, None, replay_item, is_fault_gap=is_fault_presence_gap)
             continue
         if replay_task is None:

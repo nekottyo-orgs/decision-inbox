@@ -234,14 +234,15 @@ class RichLedgerReplayTests(DiffTestFixture):
         ):
             with self.subTest(oldest_id=oldest_id):
                 report = difftest_mod._new_report()
-                request = f'oldest_task_id={oldest_id}\r\nage_seconds=120\r\n'
+                body = f'age_seconds=120\r\nbody_literal={oldest_id}\r\n'
+                request = f'oldest_task_id={oldest_id}\r\n{body}'
                 task = {'task_id': 'd' * 32, 'kind': app.CHECK_STAGNATION_KIND, 'request': request}
                 difftest_mod._compare_run(scratch, {}, {'tasks_created': [task]}, golden_info, report)
                 self.assertEqual(len(report['mismatches']), 1)
                 finding = report['mismatches'][0]
                 self.assertIsNone(finding['golden'])
                 self.assertEqual(finding['replay']['request'],
-                                 f'oldest_task_id={expected}\r\nage_seconds=120\r\n')
+                                 f'oldest_task_id={expected}\r\n{body}')
                 self.assertEqual(task['request'], request)
 
     def test_changed_golden_decision_is_the_only_mismatch(self):
