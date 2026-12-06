@@ -178,7 +178,7 @@ class TaskStagnationTests(unittest.TestCase):
 
         # 人間のトリアージで通知を done にする。done への遷移時刻が再通知の起点になる
         done_at = 1_700_000_010.0
-        with mock.patch('app.utc_now', return_value=_ts(done_at)):
+        with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
             Store(self.db).reconcile_lane(notice['id'], 'done')
         done_row = self.notices(include_done=True)[0]
         self.assertEqual(done_row['lane'], 'done')
@@ -199,7 +199,7 @@ class TaskStagnationTests(unittest.TestCase):
         self.assertIn('oldest_task_id=old-event', live[0]['request'])
 
         # 新しい通知も done にすれば、そこからまた間隔が始まる
-        with mock.patch('app.utc_now', return_value=_ts(done_at + 7201)):
+        with mock.patch('cue_model.utc_now', return_value=_ts(done_at + 7201)):
             Store(self.db).reconcile_lane(live[0]['id'], 'done')
         self.tick(done_at + 7202)
         self.assertEqual(self.notices(), [], 'each dismissal restarts the interval')
@@ -210,7 +210,7 @@ class TaskStagnationTests(unittest.TestCase):
         self.tick(1_700_000_000.0)
         first = self.notices()[0]
         done_at = 1_700_000_010.0
-        with mock.patch('app.utc_now', return_value=_ts(done_at)):
+        with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
             Store(self.db).reconcile_lane(first['id'], 'done')
 
         self.tick(done_at + 7200)
