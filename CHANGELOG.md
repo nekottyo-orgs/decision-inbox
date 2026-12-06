@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.14](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.13...v0.0.14) - 2026-12-06
+
+- fix: 他サイトからの GET navigate 遷移を Board の同一 origin 検査で許可する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/108
+
 ## [v0.0.13](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.12...v0.0.13) - 2026-12-06
 
 - fix(difftest): 起票の再生差分から一時 UUID を除く by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/105
