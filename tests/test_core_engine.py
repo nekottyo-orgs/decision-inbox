@@ -3626,7 +3626,7 @@ fault_threshold = 2
         pkg_root = self.root / 'pkg-repo'
         pkg_root.mkdir()
         for rel in (
-            'app.py', 'cue_tui.py', 'assets/demo-flow.svg',
+            'app.py', 'cue_model.py', 'cue_tui.py', 'assets/demo-flow.svg',
             'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
             'scripts/package-release.sh',
         ):

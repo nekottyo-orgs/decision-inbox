@@ -230,7 +230,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(self.answer_history(), history)
 
     def test_frozen_clock_cannot_reuse_answer_or_report_expectations(self):
-        with patch('app.utc_now', return_value='2026-11-10T00:00:00.000000+00:00'):
+        with patch('cue_model.utc_now', return_value='2026-11-10T00:00:00.000000+00:00'):
             first = self.answered()
             self.store.undo(first['id'], {'decided_at': first['answer']['decided_at']})
             second = self.store.answer(first['id'], {'choice': 'minimal'})

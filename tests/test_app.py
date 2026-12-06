@@ -301,7 +301,7 @@ class HTTPTests(unittest.TestCase):
         decisions = []
         for number, created_at in ((1, late), (3, early), (2, early)):
             identifier = UUID(int=number).hex
-            with patch('app.uuid.uuid4', return_value=UUID(int=number)), patch('app.utc_now', return_value=created_at):
+            with patch('app.uuid.uuid4', return_value=UUID(int=number)), patch('cue_model.utc_now', return_value=created_at):
                 self.assertEqual(self.request('POST', '/api/decisions', payload)[0], 201)
             decisions.append({
                 **payload, 'files': [], 'deadline': None, 'image': None, 'id': identifier, 'created_at': created_at,
