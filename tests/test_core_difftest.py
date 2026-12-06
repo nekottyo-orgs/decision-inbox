@@ -515,6 +515,18 @@ class CoreDifftestUnitTests(unittest.TestCase):
             len(r['input']['candidates']) > 1 and r['expected'].get('reason') == 'invalid_created_at'
             for r in stags
         ))
+        import base64
+        parse_cases = [r for r in cases if r['op'] == 'parse_events']
+        self.assertTrue(any(
+            b'"$serde_json::private::Number":true' in base64.b64decode(r['input']['stdout_b64'])
+            and r['expected'].get('valid') is True
+            for r in parse_cases
+        ))
+        self.assertTrue(any(
+            b'"title":{"$serde_json::private::Number":"123"}' in base64.b64decode(r['input']['stdout_b64'])
+            and r['expected'].get('valid') is False
+            for r in parse_cases
+        ))
         statuses = [r for r in cases if r['op'] == 'check_status_data']
         self.assertTrue(any(r['expected'].get('max_overdue_check') == 'ok_tie' for r in statuses))
         self.assertTrue(any(r['expected'].get('max_overdue_check') == 'fail_base' for r in statuses))
@@ -717,6 +729,52 @@ class CoreDifftestRustAdapterTests(unittest.TestCase):
             self.assertEqual(mut_valid_rep['summary']['mismatched_cases'], 1)
             self.assertEqual(mut_valid_rep['mismatches'][0]['case_index'], mutated_valid_idx)
             self.assertEqual(mut_valid_rep['mismatches'][0]['op'], 'parse_events')
+
+    def test_check_status_data_tick_summary_parity_and_old_adapter_rejection(self):
+        cases = core_difftest.generate_cases(seed=848, ops=('check_status_data',))
+        with_summary = [c for c in cases if 'tick_summary' in c['input']]
+        without_summary = [c for c in cases if 'tick_summary' not in c['input']]
+        self.assertGreater(len(with_summary), 0, 'expected check_status_data cases with tick_summary')
+        self.assertGreater(len(without_summary), 0, 'expected check_status_data cases without tick_summary')
+
+        for c in with_summary:
+            self.assertIs(c['expected'].get('tick_summary_applied'), True)
+        for c in without_summary:
+            self.assertNotIn('tick_summary_applied', c['expected'])
+
+        # At least one tick_summary case must have older ticks outside recent check_ticks affecting summary values
+        self.assertTrue(any(
+            c['expected']['last_ok_tick_at'] is not None
+            and all(t['status'] != 'ok' for t in c['input']['check_ticks'])
+            for c in with_summary
+        ))
+
+        # An old-style adapter that ignores tick_summary (no tick_summary_applied, recomputes from truncated check_ticks) must fail
+        old_adapter_code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from scripts import core_difftest
+inp = json.loads(sys.stdin.read())
+env = core_difftest._ScratchEnv()
+try:
+    no_summary_inp = {k: v for k, v in inp.items() if k != 'tick_summary'}
+    resp = core_difftest._eval_check_status_data(no_summary_inp, env)
+    print(json.dumps(resp))
+finally:
+    env.close()
+"""
+        old_rep = core_difftest.run_cases(
+            with_summary,
+            adapter_cmd=[sys.executable, '-c', old_adapter_code, str(ROOT)],
+        )
+        self.assertEqual(old_rep['summary']['matched_cases'], 0)
+        self.assertEqual(old_rep['summary']['mismatched_cases'], len(with_summary))
+
+        # Real Rust adapter matches both with_summary and without_summary cases
+        rep = core_difftest.run_cases(cases, adapter_cmd=[self.adapter_bin])
+        self.assertEqual(rep['summary']['mismatched_cases'], 0, rep['mismatches'])
+        self.assertEqual(rep['summary']['error_cases'], 0, rep['mismatches'])
+        self.assertEqual(rep['summary']['matched_cases'], len(cases))
 
 
 if __name__ == '__main__':

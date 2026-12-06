@@ -3,3 +3,4 @@ __pycache__/
 *.sqlite3*
 frontend/node_modules/
 frontend/dist/
+/cue-core-adapter

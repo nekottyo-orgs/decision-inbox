@@ -13,6 +13,7 @@ npm --prefix frontend run build
 files=(
   app.py
   cue_tui.py
+  cue-core-adapter
   assets/demo-flow.svg
   frontend/dist/index.html
   frontend/dist/assets/app.js
@@ -21,6 +22,7 @@ files=(
   herdr-plugin/herdr-plugin.toml
 )
 test -x app.py
+test -x cue-core-adapter
 asset=decision-inbox.tar.gz
 # Fixed metadata lets a retry compare the published asset against the same source.
 python3 - "$output_dir/$asset" "${files[@]}" <<'PYTHON'
@@ -37,7 +39,7 @@ with open(sys.argv[1], "wb") as output, gzip.GzipFile(fileobj=output, mode="wb",
                 raise SystemExit(f"Not a regular release file: {name}")
             info = tarfile.TarInfo(name)
             info.size = source.stat().st_size
-            info.mode = 0o755 if name == "app.py" else 0o644
+            info.mode = 0o755 if name in ("app.py", "cue-core-adapter") else 0o644
             with source.open("rb") as file:
                 archive.addfile(info, file)
 PYTHON

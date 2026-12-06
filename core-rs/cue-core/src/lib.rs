@@ -22,12 +22,13 @@ pub use commit::{
     TASK_LIMIT_REQUEST, TASK_LIMIT_TITLE,
 };
 pub use config::{
-    is_clean_absolute_path, is_strictly_inside_checkout, parse_task_stagnation_config,
-    validate_checks_config, CommandResolutionContext, ConfigError, ConfigValue,
-    ResolvedCommandTarget, TaskStagnationConfig, ValidatedCheck, ValidatedChecksConfig,
-    CHECK_ALLOWED_KEYS, CHECK_DEFAULT_FAULT_THRESHOLD, CHECK_MAX_FAULT_THRESHOLD,
-    CHECK_MAX_TIMEOUT_SEC, CHECK_STAGNATION_ALLOWED_KEYS, CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
-    CHECK_STAGNATION_MAX_THRESHOLD_SEC, TOP_LEVEL_ALLOWED_KEYS,
+    is_clean_absolute_path, is_strictly_inside_checkout, parse_core_engine_config,
+    parse_task_stagnation_config, validate_checks_config, CommandResolutionContext, ConfigError,
+    ConfigValue, CoreEngineConfig, ResolvedCommandTarget, TaskStagnationConfig, ValidatedCheck,
+    ValidatedChecksConfig, CHECK_ALLOWED_KEYS, CHECK_DEFAULT_FAULT_THRESHOLD,
+    CHECK_MAX_FAULT_THRESHOLD, CHECK_MAX_TIMEOUT_SEC, CHECK_STAGNATION_ALLOWED_KEYS,
+    CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC, CHECK_STAGNATION_MAX_THRESHOLD_SEC,
+    CORE_ENGINE_ALLOWED_KEYS, CORE_ENGINE_ALLOWED_VALUES, TOP_LEVEL_ALLOWED_KEYS,
 };
 pub use due::{
     check_due_info, check_grace_seconds, select_due_checks, CheckRow, DueCheck, DueError,
@@ -38,14 +39,15 @@ pub use events::{
     CHECK_TITLE_MAX_CHARS,
 };
 pub use finalize::{
-    aggregate_check_list, aggregate_check_status, aggregate_event_keys,
-    otel_duration_bucket_index, plan_finalize_tick, select_prune_targets, CheckListData,
-    CheckListItem, CheckListRow, CheckRunSummaryRow, CheckStatusData, CheckStatusInput,
-    ChecksDeferredSummary, EventKeyTaskRow, EventKeysResult, FinalizeError, FinalizeResultBody,
-    FinalizeTickDecision, FinalizeTickInput, FinalizeTickStatus, LatestCheckRun,
-    PruneBatchSelection, PruneRunRow, PruneTickRow, StatusCheckRow, StatusRecentTick,
-    StatusRunRow, StatusTickRow, TickFinalizeUpdate, TickOtelPoint, CHECK_LIST_FIELDS,
-    CHECK_PRUNE_BATCH, CHECK_RETENTION_DAYS, OTEL_DURATION_BUCKETS, STATUS_RECENT_WINDOW_SECONDS,
+    aggregate_check_list, aggregate_check_status, aggregate_check_status_with_summary,
+    aggregate_event_keys, otel_duration_bucket_index, plan_finalize_tick, select_prune_targets,
+    CheckListData, CheckListItem, CheckListRow, CheckRunSummaryRow, CheckStatusData,
+    CheckStatusInput, ChecksDeferredSummary, EventKeyTaskRow, EventKeysResult, FinalizeError,
+    FinalizeResultBody, FinalizeTickDecision, FinalizeTickInput, FinalizeTickStatus,
+    LatestCheckRun, PruneBatchSelection, PruneRunRow, PruneTickRow, StatusCheckRow,
+    StatusRecentTick, StatusRunRow, StatusTickRow, StatusTickSummary, TickFinalizeUpdate,
+    TickOtelPoint, CHECK_LIST_FIELDS, CHECK_PRUNE_BATCH, CHECK_RETENTION_DAYS,
+    OTEL_DURATION_BUCKETS, STATUS_RECENT_WINDOW_SECONDS,
 };
 pub use mirror::{
     plan_checks_mirror_sync, ExistingCheckRow, MirrorCheckValues, MirrorError, MirrorOp,

@@ -9,19 +9,20 @@ use std::io::Read;
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use cue_core::{
-    aggregate_check_list, aggregate_check_status, aggregate_event_keys, check_due_info,
-    commit_check_run, detect_task_stagnation, evaluate_wake_pass, format_wake_failure_reasons,
-    parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick, plan_wake_delivery,
-    prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks, select_prune_targets,
-    validate_checks_config, CheckListRow, CheckRow, CheckRunSummaryRow, CheckStatusInput,
-    CommandResolutionContext, CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput,
-    DueCheck, DueError, EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput,
-    FinalizeTickStatus, MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow,
-    PruneTickRow, ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
-    StatusCheckRow, StatusRunRow, StatusTickRow, TaskStagnationConfig, ValidatedCheck,
-    WakeCandidate, WakeCandidateSelection, WakeCandidateTransition, WakeCheckTaskRow,
-    WakeDeliveryOutcome, WakeError, WakeIssueResult, WakeTaskState, CHECK_STAGNATION_KIND,
-    CHECK_STDOUT_LIMIT, OTEL_DURATION_BUCKETS,
+    aggregate_check_list, aggregate_check_status_with_summary, aggregate_event_keys,
+    check_due_info, commit_check_run, detect_task_stagnation, evaluate_wake_pass,
+    format_wake_failure_reasons, parse_check_jsonl, plan_checks_mirror_sync, plan_finalize_tick,
+    plan_wake_delivery, prepare_wake_pass, sanitize_wake_failure_reason, select_due_checks,
+    select_prune_targets, validate_checks_config, CheckEvent, CheckListRow, CheckRow,
+    CheckRunSummaryRow, CheckStatusInput, ChecksDeferredSummary, CommandResolutionContext,
+    CommitCheckRunInput, CommitError, ConfigValue, DetectStagnationInput, DueCheck, DueError,
+    EventKeyTaskRow, ExistingCheckRow, FinalizeError, FinalizeTickInput, FinalizeTickStatus,
+    MirrorCheckValues, MirrorOp, OpenStagnationNotice, OpenTask, PruneRunRow, PruneTickRow,
+    ResolvedCommandTarget, StagnationCandidate, StagnationDecision, StagnationError,
+    StatusCheckRow, StatusRunRow, StatusTickRow, StatusTickSummary, TaskStagnationConfig,
+    ValidatedCheck, WakeCandidate, WakeCandidateSelection, WakeCandidateTransition,
+    WakeCheckTaskRow, WakeDeliveryOutcome, WakeError, WakeIssueResult, WakeTaskState,
+    CHECK_STAGNATION_KIND, CHECK_STDOUT_LIMIT, OTEL_DURATION_BUCKETS,
 };
 use serde::{
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -69,6 +70,11 @@ const MAX_PLAN_MIRROR_SYNC_STDIN_BYTES: usize = 8 * 1024 * 1024;
 /// - `check_event_keys` / `wake_prepare` / `wake_evaluate_pass` /
 ///   `detect_stagnation`: cumulative `check_tasks` snapshots (and
 ///   `wake_prepare` -> `wake_evaluate_pass` handoff), which are not pruned.
+/// - `difftest_run` (`op` omitted/null with `schema` or `run`): carries the
+///   `open_tasks` snapshot from `check_tasks`/`tasks` (plus `parsed_events`
+///   and `checks`), so large check names × many events or many duplicate open
+///   tasks for a key can exceed 1 MiB while `raw_stdout` stays bounded at
+///   `CHECK_STDOUT_LIMIT` (64 KiB).
 ///
 /// Capping snapshot ops at 64 MiB (67,108,864 bytes) gives ~1.5x+ headroom
 /// above the ~40–42 MB 30-day worst case while still bounding memory.
@@ -586,6 +592,7 @@ struct DifftestRunCaseRequest {
     run: DifftestRunInput,
     checks: Vec<DifftestCheckInput>,
     open_tasks: Vec<DifftestOpenTaskInput>,
+    parsed_events: Option<Vec<DifftestParsedEventInput>>,
 }
 
 impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
@@ -594,6 +601,20 @@ impl_map_deserialize!(DifftestRunCaseRequest, "a difftest run case object" {
     run: DifftestRunInput = required,
     checks: Vec<DifftestCheckInput> = required,
     open_tasks: Vec<DifftestOpenTaskInput> = required,
+    parsed_events: Option<Vec<DifftestParsedEventInput>> = optional,
+});
+
+#[derive(Debug)]
+struct DifftestParsedEventInput {
+    dedup_key: String,
+    title: String,
+    body: String,
+}
+
+impl_map_deserialize!(deny_unknown_fields DifftestParsedEventInput, "a parsed event object" {
+    dedup_key: String = required,
+    title: String = required,
+    body: String = required,
 });
 
 #[derive(Debug, Default)]
@@ -1348,10 +1369,39 @@ impl_map_deserialize!(deny_unknown_fields StatusCheckRowInput, "a status check r
 });
 
 #[derive(Debug)]
+struct StatusChecksDeferredInput {
+    total: u64,
+    ticks: usize,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusChecksDeferredInput, "a checks_deferred_24h object" {
+    total: u64 = required,
+    ticks: usize = required,
+});
+
+#[derive(Debug)]
+struct StatusTickSummaryInput {
+    last_ok_tick_at: Option<String>,
+    running_leftover_count: usize,
+    running_in_progress_count: usize,
+    last_completed_wake_failed: Option<u64>,
+    checks_deferred_24h: StatusChecksDeferredInput,
+}
+
+impl_map_deserialize!(deny_unknown_fields StatusTickSummaryInput, "a tick_summary object" {
+    last_ok_tick_at: Option<String> = required,
+    running_leftover_count: usize = required,
+    running_in_progress_count: usize = required,
+    last_completed_wake_failed: Option<u64> = required,
+    checks_deferred_24h: StatusChecksDeferredInput = required,
+});
+
+#[derive(Debug)]
 struct CheckStatusDataRequest {
     now_ts: f64,
     limit: i64,
     check_ticks: Option<Vec<StatusTickRowInput>>,
+    tick_summary: Option<StatusTickSummaryInput>,
     unnotified_tasks: Option<u64>,
     check_runs: Option<Vec<StatusRunRowInput>>,
     checks: Option<Vec<StatusCheckRowInput>>,
@@ -1361,6 +1411,7 @@ impl_map_deserialize!(CheckStatusDataRequest, "a check_status_data request objec
     now_ts: f64 => FiniteF64 = required,
     limit: i64 = required,
     check_ticks: Option<Vec<StatusTickRowInput>> = required,
+    tick_summary: Option<StatusTickSummaryInput> = optional,
     unnotified_tasks: Option<u64> = required,
     check_runs: Option<Vec<StatusRunRowInput>> = required,
     checks: Option<Vec<StatusCheckRowInput>> = required,
@@ -1615,6 +1666,15 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
             "task_stagnation": {
                 "enabled": validated.task_stagnation.enabled,
                 "threshold_seconds": validated.task_stagnation.threshold_seconds,
+            },
+            "core_engine": {
+                "c1": validated.core_engine.c1,
+                "c2": validated.core_engine.c2,
+                "c3": validated.core_engine.c3,
+                "c4_c8": validated.core_engine.c4_c8,
+                "c10": validated.core_engine.c10,
+                "c11": validated.core_engine.c11,
+                "c12": validated.core_engine.c12,
             },
         })),
         Err(error) => Ok(json!({
@@ -2333,14 +2393,29 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
             .collect()
     });
 
-    let status = aggregate_check_status(&CheckStatusInput {
-        now_ts: request.now_ts,
-        limit: request.limit,
-        check_ticks: tick_rows.as_deref(),
-        unnotified_tasks: request.unnotified_tasks,
-        check_runs: run_rows.as_deref(),
-        checks: check_rows.as_deref(),
-    })
+    let summary_applied = request.tick_summary.is_some();
+    let tick_summary = request.tick_summary.map(|s| StatusTickSummary {
+        last_ok_tick_at: s.last_ok_tick_at,
+        running_leftover_count: s.running_leftover_count,
+        running_in_progress_count: s.running_in_progress_count,
+        last_completed_wake_failed: s.last_completed_wake_failed,
+        checks_deferred_24h: ChecksDeferredSummary {
+            total: s.checks_deferred_24h.total,
+            ticks: s.checks_deferred_24h.ticks,
+        },
+    });
+
+    let status = aggregate_check_status_with_summary(
+        &CheckStatusInput {
+            now_ts: request.now_ts,
+            limit: request.limit,
+            check_ticks: tick_rows.as_deref(),
+            unnotified_tasks: request.unnotified_tasks,
+            check_runs: run_rows.as_deref(),
+            checks: check_rows.as_deref(),
+        },
+        tick_summary.as_ref(),
+    )
     .map_err(map_finalize_error)?;
 
     let recent_ticks_json: Vec<Value> = status
@@ -2360,7 +2435,7 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
         })
         .collect();
 
-    Ok(json!({
+    let mut resp = json!({
         "ok": true,
         "op": "check_status_data",
         "last_ok_tick_at": status.last_ok_tick_at,
@@ -2376,7 +2451,13 @@ fn handle_check_status_data(input: &str) -> Result<Value, AdapterError> {
         "events_deferred_24h": status.events_deferred_24h,
         "max_overdue_sec": status.max_overdue_sec,
         "max_overdue_check": status.max_overdue_check,
-    }))
+    });
+    if summary_applied {
+        resp.as_object_mut()
+            .expect("check_status_data response must be an object")
+            .insert("tick_summary_applied".to_string(), json!(true));
+    }
+    Ok(resp)
 }
 
 fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
@@ -2447,6 +2528,17 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         .and_then(|tick| tick.started_at.as_deref())
         .unwrap_or(actual_started);
 
+    let parsed_events: Option<Vec<CheckEvent>> = request.parsed_events.map(|items| {
+        items
+            .into_iter()
+            .map(|ev| CheckEvent {
+                dedup_key: ev.dedup_key,
+                title: ev.title,
+                body: ev.body,
+            })
+            .collect()
+    });
+
     let decision = commit_check_run(&CommitCheckRunInput {
         check_name: &request.run.check_name,
         skill: &check.skill,
@@ -2462,6 +2554,7 @@ fn handle_difftest_run(input: &str) -> Result<Value, AdapterError> {
         timed_out: request.run.fidelity.timed_out,
         aborted: request.run.aborted,
         open_tasks: &open_tasks,
+        parsed_events: parsed_events.as_deref(),
     })
     .map_err(map_commit_error)?;
 
@@ -2529,6 +2622,16 @@ fn max_stdin_bytes_for_op(op: Option<&str>) -> usize {
     }
 }
 
+fn max_stdin_bytes_for_header(header: Option<&RequestHeader>) -> usize {
+    match header {
+        Some(h) if h.op.is_none() && (h.schema.is_some() || h.run.is_some()) => {
+            MAX_SNAPSHOT_STDIN_BYTES
+        }
+        Some(h) => max_stdin_bytes_for_op(h.op.as_deref()),
+        None => MAX_STDIN_BYTES,
+    }
+}
+
 fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     let input = match read_bounded(reader, MAX_SNAPSHOT_STDIN_BYTES) {
         Ok(text) => text,
@@ -2542,11 +2645,12 @@ fn execute_reader<R: Read>(reader: R) -> CliOutcome {
     }
 
     // Parse `RequestHeader` once to enforce the op-specific cap (1 MiB general,
-    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops) regardless of JSON key
-    // order, then pass the parsed header straight to dispatch. Duplicate/invalid
-    // `op` or non-object JSON falls back to `MAX_STDIN_BYTES` (1 MiB).
+    // 8 MiB `plan_mirror_sync`, 64 MiB snapshot ops and `difftest_run`
+    // requests carrying `open_tasks`) regardless of JSON key order, then pass
+    // the parsed header straight to dispatch. Duplicate/invalid `op` or
+    // non-object JSON without `schema`/`run` falls back to `MAX_STDIN_BYTES` (1 MiB).
     let header_res = serde_json::from_str::<RequestHeader>(&input);
-    let limit = max_stdin_bytes_for_op(header_res.as_ref().ok().and_then(|h| h.op.as_deref()));
+    let limit = max_stdin_bytes_for_header(header_res.as_ref().ok());
     if input.len() > limit {
         return CliOutcome::StdinErr(format!("stdin exceeds {limit} byte limit"));
     }
@@ -2951,6 +3055,32 @@ mod tests {
         }]);
         assert_eq!(run_str(&empty_strings.to_string()).unwrap()["outcome"], "ok_silent");
 
+        // Pre-parsed events from C3 bypass JSON re-parse (e.g. 150-level nested ignored arrays)
+        // and reject contradictory or malformed parsed_events fail-closed.
+        let mut pre_parsed_case = base.clone();
+        pre_parsed_case["run"]["stdout_excerpt"] = json!(format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}{}}}",
+            "[".repeat(150),
+            "]".repeat(150)
+        ));
+        pre_parsed_case["parsed_events"] = json!([
+            {"dedup_key": "k-deep", "title": "t", "body": "b"}
+        ]);
+        let pre_resp = run_str(&pre_parsed_case.to_string()).unwrap();
+        assert_eq!(pre_resp["outcome"], "fired");
+        assert_eq!(pre_resp["tasks_created"][0]["dedup_key"], "k-deep");
+
+        let mut bad_pre_dup = pre_parsed_case.clone();
+        bad_pre_dup["parsed_events"] = json!([
+            {"dedup_key": "k1", "title": "t1", "body": "b1"},
+            {"dedup_key": "k1", "title": "t2", "body": "b2"}
+        ]);
+        assert_eq!(run_str(&bad_pre_dup.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut bad_pre_exit = pre_parsed_case.clone();
+        bad_pre_exit["run"]["exit_code"] = json!(1);
+        assert_eq!(run_str(&bad_pre_exit.to_string()).unwrap_err().code, "invalid_request");
+
         // M2: positional arrays (struct-from-sequence) must be rejected at every level.
         let mut checks_array_item = base.clone();
         checks_array_item["checks"] = json!([["c1", "ev-skill", 3, 0]]);
@@ -3083,6 +3213,38 @@ mod tests {
         assert_eq!(bad_stag_resp["ok"], true);
         assert_eq!(bad_stag_resp["valid"], false);
         assert_eq!(bad_stag_resp["error"]["code"], "invalid_task_stagnation_threshold");
+
+        // core_engine acceptance (absent, empty, partial with c1=rust) and rejection.
+        assert_eq!(
+            resp["core_engine"],
+            json!({"c1": "python", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "python", "c12": "python"})
+        );
+        let ce_req = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c1":"rust","c11":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_resp = run_str(ce_req).unwrap();
+        assert_eq!(ce_resp["ok"], true);
+        assert_eq!(ce_resp["valid"], true);
+        assert_eq!(
+            ce_resp["core_engine"],
+            json!({"c1": "rust", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "rust", "c12": "python"})
+        );
+
+        let ce_bad_key = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c9":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_bad_key_resp = run_str(ce_bad_key).unwrap();
+        assert_eq!(ce_bad_key_resp["ok"], true);
+        assert_eq!(ce_bad_key_resp["valid"], false);
+        assert_eq!(ce_bad_key_resp["error"]["code"], "unknown_core_engine_key");
+
+        let ce_shadow = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":"shadow"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_shadow_resp = run_str(ce_shadow).unwrap();
+        assert_eq!(ce_shadow_resp["ok"], true);
+        assert_eq!(ce_shadow_resp["valid"], false);
+        assert_eq!(ce_shadow_resp["error"]["code"], "invalid_core_engine_value");
+
+        let ce_non_str = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":true}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let ce_non_str_resp = run_str(ce_non_str).unwrap();
+        assert_eq!(ce_non_str_resp["ok"], true);
+        assert_eq!(ce_non_str_resp["valid"], false);
+        assert_eq!(ce_non_str_resp["error"]["code"], "invalid_core_engine_value");
     }
 
     #[test]
@@ -4479,14 +4641,31 @@ mod tests {
             other => panic!("expected StdinErr above 64 MiB, got {other:?}"),
         }
 
-        // 3. Non-snapshot ops and difftest run cases stay capped at 1 MiB.
+        // 3. `difftest_run` (`op=None`) carries `open_tasks` snapshot so it gets
+        //    the 64 MiB snapshot limit (above 1 MiB succeeds, 64 MiB + 1 rejected),
+        //    while non-snapshot ops and malformed/duplicate-op inputs stay capped at 1 MiB.
+        let difftest_base = r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#;
+        let mut difftest_over_1mib = difftest_base.as_bytes().to_vec();
+        difftest_over_1mib.resize(MAX_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_1mib.as_slice()) {
+            CliOutcome::Ok(resp) => assert_eq!(resp["outcome"], "ok_silent"),
+            other => panic!("expected Ok above 1 MiB for difftest_run, got {other:?}"),
+        }
+
+        let mut difftest_over_64mib = difftest_base.as_bytes().to_vec();
+        difftest_over_64mib.resize(MAX_SNAPSHOT_STDIN_BYTES + 1, b' ');
+        match execute_reader(difftest_over_64mib.as_slice()) {
+            CliOutcome::StdinErr(msg) => assert!(msg.contains("exceeds"), "got {msg}"),
+            other => panic!("expected StdinErr above 64 MiB for difftest_run, got {other:?}"),
+        }
+
         for base in [
             r#"{"op":"parse_events","stdout_b64":""}"#,
             r#"{"op":"select_due","tick_started_ts":1000.0,"checks":[]}"#,
             r#"{"op":"wake_plan_delivery","candidate":{"task_id":"t1","check_name":"c1","kind":"event","skill":"s1"},"issue_result":null}"#,
             r#"{"op":"wake_format_reasons","reasons":[],"limit":200}"#,
             r#"{"op":"finalize_tick","tick_id":1,"proposed_status":"ok","proposed_exit_code":0,"started_at":"2023-11-14T22:13:20Z","finished_at":"2023-11-14T22:13:21Z","checks_deferred":0,"wake_failed":0,"unnotified_tasks":0,"elapsed_sec":1.0,"error_msg":null,"db_error":null,"end_wake_skipped":false}"#,
-            r#"{"schema":1,"run":{"check_name":"c1","started_at":"2023-11-14T22:13:21Z","finished_at":"2023-11-14T22:13:22Z","exit_code":0,"aborted":false,"stdout_excerpt":"","stderr_excerpt":""},"checks":[{"name":"c1","skill":"s1","fault_threshold":3,"fault_count":0}],"open_tasks":[]}"#,
+            r#"{}"#,
             r#"{"op":"check_status_data","op":"due_info","now_ts":1700000500.0,"limit":20,"check_ticks":null,"unnotified_tasks":null,"check_runs":null,"checks":null}"#,
         ] {
             let mut over_1mib = base.as_bytes().to_vec();
@@ -4499,5 +4678,191 @@ mod tests {
                 other => panic!("expected StdinErr >1 MiB for {base}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn adapter_check_status_data_tick_summary_contract_and_boundaries() {
+        // 1. Valid tick_summary with truncated check_ticks -> ok: true, tick_summary_applied: true,
+        //    and summary values come from tick_summary rather than truncated check_ticks.
+        let ok_req = json!({
+            "op": "check_status_data",
+            "now_ts": 1700000500.0,
+            "limit": 1,
+            "check_ticks": [{
+                "id": 50,
+                "started_at": "2023-11-14T22:21:30+00:00",
+                "finished_at": null,
+                "status": "running",
+                "wake_failed": 0,
+                "unnotified_tasks": 1,
+                "checks_deferred": 2,
+                "wake_disabled": 0
+            }],
+            "tick_summary": {
+                "last_ok_tick_at": "2023-11-14T22:15:00+00:00",
+                "running_leftover_count": 2,
+                "running_in_progress_count": 1,
+                "last_completed_wake_failed": 4,
+                "checks_deferred_24h": {"total": 9, "ticks": 3}
+            },
+            "unnotified_tasks": 1,
+            "check_runs": [],
+            "checks": []
+        });
+        let ok_resp = run_str(&ok_req.to_string()).unwrap();
+        assert_eq!(ok_resp["ok"], true);
+        assert_eq!(ok_resp["tick_summary_applied"], true);
+        assert_eq!(ok_resp["last_ok_tick_at"], "2023-11-14T22:15:00+00:00");
+        assert_eq!(ok_resp["running_leftover_count"], 2);
+        assert_eq!(ok_resp["running_in_progress_count"], 1);
+        assert_eq!(ok_resp["last_completed_wake_failed"], 4);
+        assert_eq!(ok_resp["checks_deferred_24h"], json!({"total": 9, "ticks": 3}));
+
+        // 2. Without tick_summary -> backward compatible, tick_summary_applied omitted.
+        let mut no_sum = ok_req.clone();
+        no_sum.as_object_mut().unwrap().remove("tick_summary");
+        let no_sum_resp = run_str(&no_sum.to_string()).unwrap();
+        assert_eq!(no_sum_resp["ok"], true);
+        assert!(no_sum_resp.get("tick_summary_applied").is_none());
+
+        // 3. Unknown fields in tick_summary and checks_deferred_24h rejected fail-closed.
+        let mut unknown_ts = ok_req.clone();
+        unknown_ts["tick_summary"]["extra"] = json!(1);
+        assert_eq!(run_str(&unknown_ts.to_string()).unwrap_err().code, "invalid_request");
+
+        let mut unknown_def = ok_req.clone();
+        unknown_def["tick_summary"]["checks_deferred_24h"]["extra"] = json!(1);
+        assert_eq!(run_str(&unknown_def.to_string()).unwrap_err().code, "invalid_request");
+
+        // 4. Negative numbers in tick_summary fields rejected fail-closed.
+        for field in [
+            "running_leftover_count",
+            "running_in_progress_count",
+            "last_completed_wake_failed",
+        ] {
+            let mut neg = ok_req.clone();
+            neg["tick_summary"][field] = json!(-1);
+            assert_eq!(
+                run_str(&neg.to_string()).unwrap_err().code,
+                "invalid_request",
+                "negative {field} must fail"
+            );
+        }
+        for def_field in ["total", "ticks"] {
+            let mut neg = ok_req.clone();
+            neg["tick_summary"]["checks_deferred_24h"][def_field] = json!(-1);
+            assert_eq!(
+                run_str(&neg.to_string()).unwrap_err().code,
+                "invalid_request",
+                "negative checks_deferred_24h.{def_field} must fail"
+            );
+        }
+
+        // 5. Missing required fields, invalid timestamp, and running_in_progress_count > 1 rejected.
+        for req_field in [
+            "last_ok_tick_at",
+            "running_leftover_count",
+            "running_in_progress_count",
+            "last_completed_wake_failed",
+            "checks_deferred_24h",
+        ] {
+            let mut missing = ok_req.clone();
+            missing["tick_summary"].as_object_mut().unwrap().remove(req_field);
+            assert_eq!(run_str(&missing.to_string()).unwrap_err().code, "invalid_request");
+        }
+        let mut bad_ts = ok_req.clone();
+        bad_ts["tick_summary"]["last_ok_tick_at"] = json!("not-a-timestamp");
+        assert_eq!(run_str(&bad_ts.to_string()).unwrap_err().code, "invalid_timestamp");
+
+        let mut bad_in_prog = ok_req.clone();
+        bad_in_prog["tick_summary"]["running_in_progress_count"] = json!(2);
+        let err = run_str(&bad_in_prog.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6. Contradictions with check_ticks rejected fail-closed.
+        // 6a. check_ticks: null with tick_summary
+        let mut null_ticks = ok_req.clone();
+        null_ticks["check_ticks"] = Value::Null;
+        let err = run_str(&null_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("check_ticks is None"), "got {}", err.message);
+
+        // 6b. Empty check_ticks: [] with non-empty tick_summary
+        let mut empty_ticks = ok_req.clone();
+        empty_ticks["check_ticks"] = json!([]);
+        let err = run_str(&empty_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("empty"), "got {}", err.message);
+
+        // 6c. Latest non-skipped tick in check_ticks is 'running', but running_in_progress_count is 0
+        let mut mismatch_in_prog_0 = ok_req.clone();
+        mismatch_in_prog_0["tick_summary"]["running_in_progress_count"] = json!(0);
+        let err = run_str(&mismatch_in_prog_0.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6d. Latest non-skipped tick in check_ticks is 'ok', but running_in_progress_count is 1
+        let mut mismatch_in_prog_1 = ok_req.clone();
+        mismatch_in_prog_1["check_ticks"][0]["status"] = json!("ok");
+        mismatch_in_prog_1["check_ticks"][0]["finished_at"] = json!("2023-11-14T22:21:35+00:00");
+        let err = run_str(&mismatch_in_prog_1.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_in_progress_count"), "got {}", err.message);
+
+        // 6e. check_ticks contains a leftover running row (id=49 running before id=50 ok) while running_leftover_count is 0
+        let leftover_contradict = json!({
+            "op": "check_status_data",
+            "now_ts": 1700000500.0,
+            "limit": 2,
+            "check_ticks": [
+                {
+                    "id": 49,
+                    "started_at": "2023-11-14T22:20:30+00:00",
+                    "finished_at": null,
+                    "status": "running",
+                    "wake_failed": 0,
+                    "unnotified_tasks": 0,
+                    "checks_deferred": 0,
+                    "wake_disabled": 0
+                },
+                {
+                    "id": 50,
+                    "started_at": "2023-11-14T22:21:30+00:00",
+                    "finished_at": "2023-11-14T22:21:35+00:00",
+                    "status": "ok",
+                    "wake_failed": 0,
+                    "unnotified_tasks": 0,
+                    "checks_deferred": 0,
+                    "wake_disabled": 0
+                }
+            ],
+            "tick_summary": {
+                "last_ok_tick_at": "2023-11-14T22:21:35+00:00",
+                "running_leftover_count": 0,
+                "running_in_progress_count": 0,
+                "last_completed_wake_failed": 0,
+                "checks_deferred_24h": {"total": 0, "ticks": 0}
+            },
+            "unnotified_tasks": 0,
+            "check_runs": [],
+            "checks": []
+        });
+        let err = run_str(&leftover_contradict.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("running_leftover_count"), "got {}", err.message);
+
+        // 6f. checks_deferred_24h total/ticks mismatch (ticks > total or ticks == 0 && total > 0)
+        let mut def_inconsistent = ok_req.clone();
+        def_inconsistent["tick_summary"]["checks_deferred_24h"] = json!({"total": 1, "ticks": 2});
+        let err = run_str(&def_inconsistent.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("checks_deferred_24h"), "got {}", err.message);
+
+        let mut def_zero_ticks = ok_req.clone();
+        def_zero_ticks["tick_summary"]["checks_deferred_24h"] = json!({"total": 2, "ticks": 0});
+        let err = run_str(&def_zero_ticks.to_string()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("checks_deferred_24h"), "got {}", err.message);
     }
 }

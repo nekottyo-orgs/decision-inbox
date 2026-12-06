@@ -75,6 +75,9 @@ VALIDATE_CONFIG_ERROR_CODES = frozenset({
     'unknown_task_stagnation_key',
     'invalid_task_stagnation_enabled',
     'invalid_task_stagnation_threshold',
+    'invalid_core_engine',
+    'unknown_core_engine_key',
+    'invalid_core_engine_value',
     'check_not_a_table',
     'unknown_check_key',
     'invalid_check_name',
@@ -506,11 +509,14 @@ def _eval_validate_config(inp, _env):
         with mock.patch.object(app, '_run_git_checked', side_effect=fake_git), \
                 mock.patch.object(Path, 'is_file', fake_path_is_file), \
                 mock.patch.object(Path, 'read_text', fake_path_read_text), \
+                mock.patch.object(app, '_read_regular_text_nonblocking', fake_path_read_text), \
                 mock.patch.object(Path, 'resolve', fake_path_resolve), \
                 mock.patch.object(app.tomllib, 'loads', return_value=parsed_copy), \
                 mock.patch('os.path.realpath', side_effect=fake_realpath), \
                 mock.patch('os.path.isfile', side_effect=fake_os_isfile):
-            _root, _cfg_dir, validated, stagnation = app.load_and_validate_checks_config(config_path)
+            _root, _cfg_dir, validated, stagnation, core_engine = app.load_and_validate_checks_config(
+                config_path, engine='python',
+            )
     except app.CheckConfigError:
         return {'ok': True, 'op': 'validate_config', 'valid': False}
 
@@ -520,6 +526,7 @@ def _eval_validate_config(inp, _env):
         'valid': True,
         'checks': validated,
         'task_stagnation': stagnation,
+        'core_engine': core_engine,
     }
 
 
@@ -1117,7 +1124,13 @@ def _eval_finalize_tick(inp, env):
                 raise app.CheckConfigError(error_msg or 'config error')
             if proposed == 'aborted' and deferred is None:
                 phase[0] = 'mirror_abort'
-            return '/repo', Path('/repo'), [{'name': 'c0'}], {'enabled': False, 'threshold_seconds': 7200}
+            return (
+                '/repo',
+                Path('/repo'),
+                [{'name': 'c0'}],
+                {'enabled': False, 'threshold_seconds': 7200},
+                {k: 'python' for k in app.CORE_ENGINE_KEYS},
+            )
 
         def fake_sync_mirror(*_a, **_kw):
             if proposed == 'failed' and deferred is None:
@@ -1166,6 +1179,7 @@ def _eval_finalize_tick(inp, env):
 
         stderr_buf = io.StringIO()
         with mock.patch.object(app, '_otel_metrics_from_env', return_value=otel_batch), \
+                mock.patch.object(app, 'load_core_engine_config', return_value=app.default_core_engine_config()), \
                 mock.patch.object(app, 'run_wake_pass', side_effect=fake_wake_pass), \
                 mock.patch.object(app, 'load_and_validate_checks_config', side_effect=fake_load_config), \
                 mock.patch.object(app, 'sync_checks_mirror', side_effect=fake_sync_mirror), \
@@ -1437,6 +1451,36 @@ def _eval_check_list_data(inp, env):
         _remove_db_files(db_path)
 
 
+def _seed_check_ticks_table(conn, ticks):
+    has_wake_disabled = any('wake_disabled' in t for t in ticks) or not ticks
+    _create_check_ticks_table(conn, with_wake_disabled=has_wake_disabled)
+    for t in ticks:
+        if has_wake_disabled:
+            conn.execute(
+                '''INSERT INTO check_ticks(
+                       id, started_at, finished_at, status, wake_failed,
+                       unnotified_tasks, checks_deferred, wake_disabled)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    int(t['id']), t['started_at'], t['finished_at'], t['status'],
+                    int(t['wake_failed']), int(t['unnotified_tasks']),
+                    t['checks_deferred'], int(t.get('wake_disabled', 0)),
+                ),
+            )
+        else:
+            conn.execute(
+                '''INSERT INTO check_ticks(
+                       id, started_at, finished_at, status, wake_failed,
+                       unnotified_tasks, checks_deferred)
+                   VALUES(?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    int(t['id']), t['started_at'], t['finished_at'], t['status'],
+                    int(t['wake_failed']), int(t['unnotified_tasks']),
+                    t['checks_deferred'],
+                ),
+            )
+
+
 def _eval_check_status_data(inp, env):
     db_path = env.next_db(schema='store')
     try:
@@ -1446,33 +1490,7 @@ def _eval_check_status_data(inp, env):
         checks = inp['checks']
         with _connect_rw(db_path) as conn, conn:
             if ticks is not None:
-                has_wake_disabled = any('wake_disabled' in t for t in ticks) or not ticks
-                _create_check_ticks_table(conn, with_wake_disabled=has_wake_disabled)
-                for t in ticks:
-                    if has_wake_disabled:
-                        conn.execute(
-                            '''INSERT INTO check_ticks(
-                                   id, started_at, finished_at, status, wake_failed,
-                                   unnotified_tasks, checks_deferred, wake_disabled)
-                               VALUES(?, ?, ?, ?, ?, ?, ?, ?)''',
-                            (
-                                int(t['id']), t['started_at'], t['finished_at'], t['status'],
-                                int(t['wake_failed']), int(t['unnotified_tasks']),
-                                t['checks_deferred'], int(t.get('wake_disabled', 0)),
-                            ),
-                        )
-                    else:
-                        conn.execute(
-                            '''INSERT INTO check_ticks(
-                                   id, started_at, finished_at, status, wake_failed,
-                                   unnotified_tasks, checks_deferred)
-                               VALUES(?, ?, ?, ?, ?, ?, ?)''',
-                            (
-                                int(t['id']), t['started_at'], t['finished_at'], t['status'],
-                                int(t['wake_failed']), int(t['unnotified_tasks']),
-                                t['checks_deferred'],
-                            ),
-                        )
+                _seed_check_ticks_table(conn, ticks)
             if unnotified is not None:
                 _create_check_tasks_table(conn)
                 for i in range(int(unnotified)):
@@ -1510,6 +1528,17 @@ def _eval_check_status_data(inp, env):
         status = app.check_status_data(
             db_path, limit=int(inp['limit']), now_fn=lambda: float(inp['now_ts']),
         )
+        tick_summary = inp.get('tick_summary')
+        if tick_summary is not None:
+            status['last_ok_tick_at'] = tick_summary['last_ok_tick_at']
+            status['running_leftover_count'] = int(tick_summary['running_leftover_count'])
+            status['running_in_progress_count'] = int(tick_summary['running_in_progress_count'])
+            status['last_completed_wake_failed'] = tick_summary['last_completed_wake_failed']
+            status['checks_deferred_24h'] = {
+                'total': int(tick_summary['checks_deferred_24h']['total']),
+                'ticks': int(tick_summary['checks_deferred_24h']['ticks']),
+            }
+            status['tick_summary_applied'] = True
         return {'ok': True, 'op': 'check_status_data', **status}
     finally:
         _remove_db_files(db_path)
@@ -1566,6 +1595,7 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"a\\u0000b","body":"b"}\n')
     add_text('{"title":"\\ud800","body":"b"}\n')
     add_text('{"title":"t","body":"\\udfff"}\n')
+    add_text('{"title":"t","body":"b","extra":"\\ud800"}\n')
     add_text('{"title":123,"body":"b"}\n')
     add_text('{"title":"t","body":null}\n')
     add_text('{"body":"b"}\n')
@@ -1579,6 +1609,18 @@ def _gen_parse_events(rng, rand_count):
     add_text('{"title":"t","body":"b"}\nnot-json\n')
     add_text('{"title":"t","body":"b","n":NaN}\n')
     add_text('{"title":"t","title":"second","body":"b"}\n')
+    add_text('{"title":"t","body":"b","x":"\\ud800","x":"ok"}\n')
+    add_text('{"title":"\\ud800","title":"t","body":"b"}\n')
+    add_text('{"title":"t","body":"b","meta":{"a":"\\udc00","a":"clean"}}\n')
+    # M4: $serde_json::private::Number key in ignored field vs used fields
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":true}}\n')
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":"notnum"}}\n')
+    add_text('{"title":"t","body":"b","extra":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"title":{"$serde_json::private::Number":"123"},"body":"b"}\n')
+    add_text('{"title":{"$serde_json::private::Number":true},"body":"b"}\n')
+    add_text('{"title":"t","body":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"title":"t","body":"b","key":{"$serde_json::private::Number":"123"}}\n')
+    add_text('{"$serde_json::private::Number":"123"}\n')
     add_raw(b'{"title":"t","body":"b"}\n\xff\xfe\n')
 
     # Exact 64 KiB boundary (65536 valid vs 65537 invalid)
@@ -1850,6 +1892,12 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(command=['scripts/ok.sh', '--flag', 'x'], env={'FOO': 'bar', '日本語': '値'}, fault_threshold=1, enabled=False)]})
     add({'checks': [base_chk(command='/repo/scripts/abs.sh', timeout=180, interval=0.5, fault_threshold=(1 << 63) - 1)], 'task_stagnation': {'enabled': True, 'threshold_seconds': 600}})
     add({'checks': [base_chk()], 'task_stagnation': {'enabled': False}})
+    add({'checks': [base_chk()], 'core_engine': {}})
+    add({'checks': [base_chk()], 'core_engine': {'c1': 'rust', 'c4_c8': 'rust', 'c12': 'python'}})
+    add({'checks': [base_chk()], 'core_engine': {k: 'rust' for k in ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')}})
+    add({'checks': [base_chk(name='daily\u00a0probe')]})
+    add({'checks': [base_chk(name='監視\u3000チェック')]})
+    add({'checks': [base_chk(skill='skill\u00a0one')]})
 
     # Policy rejections matching test_checks.py & test_stagnation.py
     add(None)
@@ -1861,6 +1909,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(name='')]})
     add({'checks': [base_chk(name='   ')]})
     add({'checks': [base_chk(name='a\x00b')]})
+    add({'checks': [base_chk(name='a\nb')]})
+    add({'checks': [base_chk(name='a\rb')]})
+    add({'checks': [base_chk(name='a\tb')]})
+    add({'checks': [base_chk(name='a\x1bb')]})
+    add({'checks': [base_chk(name='a\u202eb')]})
     add({'checks': [base_chk(name='dup'), base_chk(name='dup')]})
     add({'checks': [base_chk(timeout=0)]})
     add({'checks': [base_chk(timeout=181)]})
@@ -1873,6 +1926,11 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [base_chk(fault_threshold=True)]})
     add({'checks': [base_chk(fault_threshold=1 << 63)]})
     add({'checks': [base_chk(skill='  ')]})
+    add({'checks': [base_chk(skill='s1\ninjected')]})
+    add({'checks': [base_chk(skill='s1\rs2')]})
+    add({'checks': [base_chk(skill='s1\ts2')]})
+    add({'checks': [base_chk(skill='s1\x1bs2')]})
+    add({'checks': [base_chk(skill='s1\u202es2')]})
     add({'checks': [base_chk(enabled='yes')]})
     add({'checks': [base_chk(env={'BAD=KEY': '1'})]})
     add({'checks': [base_chk(env={'': '1'})]})
@@ -1890,6 +1948,13 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 3.0}})
     add({'checks': [], 'task_stagnation': {'threshold_seconds': 1 << 63}})
+    add({'checks': [], 'core_engine': 'not-a-table'})
+    add({'checks': [], 'core_engine': {'unknown_core': 'rust'}})
+    add({'checks': [], 'core_engine': {'c2': 'shadow'}})
+    add({'checks': [], 'core_engine': {'c2': 'RUST'}})
+    add({'checks': [], 'core_engine': {'c2': True}})
+    add({'checks': [], 'core_engine': {'c2': 1}})
+    add({'checks': [], 'core_engine': {'c2': []}})
 
     # Seeded random mix of valid & invalid configs
     for i in range(rand_count):
@@ -1951,6 +2016,18 @@ def _gen_validate_config(rng, rand_count):
                     'enabled': rng.choice([True, False]),
                     'threshold_seconds': rng.choice([1, 60, 7200]),
                 }
+        if rng.random() < 0.5:
+            if rng.random() < 0.25:
+                cfg['core_engine'] = rng.choice([
+                    'bad',
+                    {'c9': 'rust'},
+                    {'c1': 'shadow'},
+                    {'c3': 123},
+                    {'c11': False},
+                ])
+            else:
+                ce_keys = rng.sample(('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12'), rng.randint(0, 7))
+                cfg['core_engine'] = {k: rng.choice(['python', 'rust']) for k in ce_keys}
         add(cfg)
 
     return cases
@@ -2388,10 +2465,12 @@ def _gen_wake_plan_delivery(rng, rand_count):
         cases.append({'op': 'wake_plan_delivery', 'candidate': cand, 'issue_result': issue_result})
 
     base_cand = {'task_id': 't1', 'check_name': 'chk', 'kind': 'event', 'skill': 'sk1'}
+    nbsp_cand = {'task_id': 't1b', 'check_name': 'daily\u00a0probe', 'kind': 'event', 'skill': 'sk\u30001'}
     stag_cand = {'task_id': 't2', 'check_name': 'task-stagnation', 'kind': 'stagnation', 'skill': ''}
     fault_cand = {'task_id': 't3', 'check_name': 'chk', 'kind': 'fault', 'skill': 'check-fault'}
 
     add(base_cand, None)
+    add(nbsp_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(stag_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 3.5})
     add(fault_cand, {'timed_out': False, 'exit_code': 0, 'stderr': '', 'remaining_after_issue': 0.0})
     add(base_cand, {'timed_out': True, 'exit_code': None, 'stderr': 'timeout', 'remaining_after_issue': 1.0})
@@ -2789,6 +2868,65 @@ def _gen_check_list_data(rng, rand_count):
     return cases
 
 
+def _build_tick_summary_case(now_ts, limit, all_ticks, unnotified, runs, checks):
+    """Build a truncated check_status_data request with tick_summary via app.py's Rust snapshot SQL,
+    and cross-check its summary fields against Python full-DB check_status_data."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / 'summary.sqlite3'
+        with _connect_rw(db_path) as conn, conn:
+            _seed_check_ticks_table(conn, all_ticks)
+        py_full = app.check_status_data(db_path, limit=limit, now_fn=lambda: now_ts, engine='python')
+        captured = []
+
+        def _capture_payload(payload, **kwargs):
+            captured.append(copy.deepcopy(payload))
+            return {
+                'ok': True,
+                'op': 'check_status_data',
+                'tick_summary_applied': True,
+                'last_ok_tick_at': py_full['last_ok_tick_at'],
+                'recent_ticks': py_full['recent_ticks'],
+                'running_leftover_count': py_full['running_leftover_count'],
+                'running_in_progress_count': py_full['running_in_progress_count'],
+                'unnotified_tasks': 0,
+                'last_completed_wake_failed': py_full['last_completed_wake_failed'],
+                'checks_deferred_24h': py_full['checks_deferred_24h'],
+                'events_deferred_24h': 0,
+                'max_overdue_sec': 0.0,
+                'max_overdue_check': None,
+            }
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=_capture_payload):
+            app.check_status_data(db_path, limit=limit, now_fn=lambda: now_ts, engine='rust')
+
+        if len(captured) != 1 or 'tick_summary' not in captured[0]:
+            raise RuntimeError('failed to capture tick_summary payload from app.check_status_data')
+        payload = captured[0]
+        summary = payload['tick_summary']
+        for field in (
+            'last_ok_tick_at',
+            'running_leftover_count',
+            'running_in_progress_count',
+            'last_completed_wake_failed',
+            'checks_deferred_24h',
+        ):
+            if summary[field] != py_full[field]:
+                raise RuntimeError(
+                    f'tick_summary mismatch against Python full-DB check_status_data on {field}: '
+                    f'{summary[field]!r} != {py_full[field]!r}'
+                )
+        return {
+            'op': 'check_status_data',
+            'now_ts': now_ts,
+            'limit': limit,
+            'check_ticks': payload['check_ticks'],
+            'tick_summary': summary,
+            'unnotified_tasks': unnotified,
+            'check_runs': runs,
+            'checks': checks,
+        }
+
+
 def _gen_check_status_data(rng, rand_count):
     cases = []
     now = 1_700_100_000.0
@@ -2803,6 +2941,9 @@ def _gen_check_status_data(rng, rand_count):
             'check_runs': runs,
             'checks': checks,
         })
+
+    def add_with_summary(now_ts, limit, all_ticks, unnotified, runs, checks):
+        cases.append(_build_tick_summary_case(now_ts, limit, all_ticks, unnotified, runs, checks))
 
     # Missing tables & empty snapshots
     add(now, 20, None, None, None, None)
@@ -2856,36 +2997,86 @@ def _gen_check_status_data(rng, rand_count):
         [],
     )
 
-    # Large snapshot (~1500 ticks, ~2000 runs, ~50 checks)
-    add(
+    # Large snapshot (~1500 ticks, ~2000 runs, ~50 checks) - both non-summary and production tick_summary paths
+    large_ticks = [
+        {
+            'id': i,
+            'started_at': _iso_utc(now - 1500 * 60 + i * 60),
+            'finished_at': _iso_utc(now - 1500 * 60 + i * 60 + 2),
+            'status': 'ok' if i % 10 != 0 else 'failed',
+            'wake_failed': 1 if i % 10 == 0 else 0,
+            'unnotified_tasks': 0,
+            'checks_deferred': i % 3,
+            'wake_disabled': i % 2,
+        }
+        for i in range(1, 1501)
+    ]
+    large_runs = [{'started_at': _iso_utc(now - j * 100), 'events_deferred': j % 4} for j in range(2000)]
+    large_checks = [
+        {
+            'name': f'c_{k:03d}',
+            'enabled': 1,
+            'interval': 60.0,
+            'last_started': _iso_utc(now - k * 2),
+            'last_actual_started_at': _iso_utc(now - k * 2),
+            'last_outcome': 'ok_silent',
+        }
+        for k in range(50)
+    ]
+    add(now, 20, large_ticks, 3, large_runs, large_checks)
+    add_with_summary(now, 20, large_ticks, 3, large_runs, large_checks)
+
+    # Curated tick_summary cases where truncated recent ticks omit older ok / running leftover / failed / 24h deferred ticks
+    add_with_summary(now, 20, [], 0, [], [])
+    add_with_summary(
         now,
-        20,
+        2,
         [
-            {
-                'id': i,
-                'started_at': _iso_utc(now - 1500 * 60 + i * 60),
-                'finished_at': _iso_utc(now - 1500 * 60 + i * 60 + 2),
-                'status': 'ok' if i % 10 != 0 else 'failed',
-                'wake_failed': 1 if i % 10 == 0 else 0,
-                'unnotified_tasks': 0,
-                'checks_deferred': i % 3,
-                'wake_disabled': i % 2,
-            }
-            for i in range(1, 1501)
+            {'id': 1, 'started_at': cutoff_before, 'finished_at': cutoff_before, 'status': 'ok', 'wake_failed': 2, 'unnotified_tasks': 1, 'checks_deferred': 5, 'wake_disabled': 0},
+            {'id': 2, 'started_at': cutoff_exact, 'finished_at': None, 'status': 'running', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 1},
+            {'id': 3, 'started_at': _iso_utc(now - 300), 'finished_at': _iso_utc(now - 299), 'status': 'failed', 'wake_failed': 4, 'unnotified_tasks': 0, 'checks_deferred': 3, 'wake_disabled': 0},
+            {'id': 4, 'started_at': _iso_utc(now - 100), 'finished_at': None, 'status': 'running', 'wake_failed': 0, 'unnotified_tasks': 1, 'checks_deferred': None, 'wake_disabled': 1},
+            {'id': 5, 'started_at': _iso_utc(now - 50), 'finished_at': _iso_utc(now - 49), 'status': 'skipped', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 0, 'wake_disabled': 0},
         ],
-        3,
-        [{'started_at': _iso_utc(now - j * 100), 'events_deferred': j % 4} for j in range(2000)],
+        2,
+        [{'started_at': cutoff_exact, 'events_deferred': 3}],
+        [{'name': 'chk', 'enabled': 1, 'interval': 60.0, 'last_started': _iso_utc(now - 90), 'last_actual_started_at': _iso_utc(now - 90), 'last_outcome': 'ok_silent'}],
+    )
+    add_with_summary(
+        now,
+        1,
         [
-            {
-                'name': f'c_{k:03d}',
-                'enabled': 1,
-                'interval': 60.0,
-                'last_started': _iso_utc(now - k * 2),
-                'last_actual_started_at': _iso_utc(now - k * 2),
-                'last_outcome': 'ok_silent',
-            }
-            for k in range(50)
+            {'id': 1, 'started_at': _iso_utc(now - 120), 'finished_at': _iso_utc(now - 119), 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2},
+            {'id': 2, 'started_at': _iso_utc(now - 60), 'finished_at': _iso_utc(now - 59), 'status': 'aborted', 'wake_failed': 1, 'unnotified_tasks': 2, 'checks_deferred': 1},
         ],
+        1,
+        [],
+        [],
+    )
+    # T1: SQLite text comparison vs epoch numeric comparison boundary formats in tick_summary mode
+    # (cutoff for now=1_700_100_000.0 is "2023-11-15T02:00:00.000000+00:00";
+    #  cutoff for now=1_700_100_000.5 is "2023-11-15T02:00:00.500000+00:00")
+    add_with_summary(
+        now,
+        5,
+        [
+            {'id': 1, 'started_at': '2023-11-15T02:00:00+00:00', 'finished_at': '2023-11-15T02:00:01+00:00', 'status': 'failed', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 4, 'wake_disabled': 0},
+            {'id': 2, 'started_at': '2023-11-15T01:00:00.000000-05:00', 'finished_at': '2023-11-15T01:00:01.000000-05:00', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 3, 'wake_disabled': 0},
+        ],
+        0,
+        [],
+        [],
+    )
+    add_with_summary(
+        now + 0.5,
+        5,
+        [
+            {'id': 1, 'started_at': '2023-11-15T02:00:00.5+00:00', 'finished_at': '2023-11-15T02:00:01.5+00:00', 'status': 'failed', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 5, 'wake_disabled': 0},
+            {'id': 2, 'started_at': _iso_utc(now - 60), 'finished_at': _iso_utc(now - 59), 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 0},
+        ],
+        0,
+        [],
+        [],
     )
 
     statuses = ['running', 'skipped', 'ok', 'aborted', 'config_error', 'failed']
@@ -2936,6 +3127,8 @@ def _gen_check_status_data(rng, rand_count):
                 for k in range(rng.randint(0, 6))
             ]
         add(now, limit, ticks, unnotified, runs, checks)
+        if ticks is not None and rng.random() < 0.5:
+            add_with_summary(now, limit, ticks, unnotified, runs, checks)
 
     return cases
 

@@ -9,9 +9,10 @@
 //!
 //! This module contains no I/O, no clock access, no database access, and no UUID generation.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use crate::events::{is_python_whitespace, parse_check_jsonl, CheckEvent};
+use crate::events::{is_python_whitespace, parse_check_jsonl, valid_key, valid_title, CheckEvent};
 
 /// Mirrors `CHECK_EXCERPT_LIMIT` in `app.py`: 4 KiB.
 pub const CHECK_EXCERPT_LIMIT: usize = 4096;
@@ -192,6 +193,10 @@ pub struct CommitCheckRunInput<'a> {
     pub timed_out: bool,
     pub aborted: bool,
     pub open_tasks: &'a [OpenTask],
+    /// Pre-validated events from C3 (`parse_events` / Python `parse_check_jsonl`).
+    /// When `Some`, commit uses these directly without re-parsing `raw_stdout`
+    /// or reapplying the raw 64 KiB stdout limit.
+    pub parsed_events: Option<&'a [CheckEvent]>,
 }
 
 /// Errors returned when commit judgement inputs violate invariants (fail-closed).
@@ -200,6 +205,7 @@ pub enum CommitError {
     EmptyCheckName,
     InvalidFaultThreshold { value: u64 },
     FaultCountOverflow { current: u64 },
+    InvalidParsedEvent { detail: &'static str },
 }
 
 impl CommitError {
@@ -208,6 +214,7 @@ impl CommitError {
             CommitError::EmptyCheckName => "invalid_check_name",
             CommitError::InvalidFaultThreshold { .. } => "invalid_fault_threshold",
             CommitError::FaultCountOverflow { .. } => "fault_count_overflow",
+            CommitError::InvalidParsedEvent { .. } => "invalid_request",
         }
     }
 }
@@ -221,6 +228,9 @@ impl fmt::Display for CommitError {
             }
             CommitError::FaultCountOverflow { current } => {
                 write!(f, "fault_count {current} + 1 overflows u64")
+            }
+            CommitError::InvalidParsedEvent { detail } => {
+                write!(f, "invalid parsed_events: {detail}")
             }
         }
     }
@@ -371,6 +381,13 @@ pub fn commit_check_run(input: &CommitCheckRunInput<'_>) -> Result<CommitDecisio
             value: input.fault_threshold,
         });
     }
+    if input.parsed_events.is_some()
+        && (input.timed_out || input.aborted || input.exit_code != Some(0))
+    {
+        return Err(CommitError::InvalidParsedEvent {
+            detail: "parsed_events is only valid when exit_code == 0 without timeout or abort",
+        });
+    }
 
     let stdout_excerpt = excerpt_4k(input.raw_stdout);
     let stderr_excerpt = excerpt_4k(input.raw_stderr);
@@ -391,16 +408,37 @@ pub fn commit_check_run(input: &CommitCheckRunInput<'_>) -> Result<CommitDecisio
         });
     }
 
-    let (pre_failure, parsed_events) = if input.timed_out {
-        (Some(Outcome::FailedTimeout), None)
-    } else if input.exit_code != Some(0) {
-        (Some(Outcome::FailedExit), None)
-    } else {
-        match parse_check_jsonl(input.raw_stdout) {
-            Ok(events) => (None, Some(events)),
-            Err(_) => (Some(Outcome::FailedOutput), None),
-        }
-    };
+    let (pre_failure, parsed_events): (Option<Outcome>, Option<std::borrow::Cow<'_, [CheckEvent]>>) =
+        if input.timed_out {
+            (Some(Outcome::FailedTimeout), None)
+        } else if input.exit_code != Some(0) {
+            (Some(Outcome::FailedExit), None)
+        } else if let Some(pre) = input.parsed_events {
+            let mut seen = HashSet::with_capacity(pre.len());
+            for ev in pre {
+                if !valid_title(&ev.title) {
+                    return Err(CommitError::InvalidParsedEvent {
+                        detail: "event title must be 1..=200 code points without NUL",
+                    });
+                }
+                if !ev.dedup_key.is_empty() && !valid_key(&ev.dedup_key) {
+                    return Err(CommitError::InvalidParsedEvent {
+                        detail: "event dedup_key is invalid",
+                    });
+                }
+                if !seen.insert(ev.dedup_key.as_str()) {
+                    return Err(CommitError::InvalidParsedEvent {
+                        detail: "duplicate event dedup_key",
+                    });
+                }
+            }
+            (None, Some(std::borrow::Cow::Borrowed(pre)))
+        } else {
+            match parse_check_jsonl(input.raw_stdout) {
+                Ok(events) => (None, Some(std::borrow::Cow::Owned(events))),
+                Err(_) => (Some(Outcome::FailedOutput), None),
+            }
+        };
 
     if let Some(parsed) = parsed_events {
         let batch = process_events(
@@ -408,7 +446,7 @@ pub fn commit_check_run(input: &CommitCheckRunInput<'_>) -> Result<CommitDecisio
             input.skill,
             CHECK_EVENT_CAP,
             input.open_tasks,
-            &parsed,
+            parsed.as_ref(),
         );
         let outcome = classify_outcome(
             false,
@@ -566,6 +604,7 @@ mod tests {
             timed_out: false,
             aborted: false,
             open_tasks,
+            parsed_events: None,
         }
     }
 
@@ -1008,6 +1047,54 @@ mod tests {
         assert_eq!(
             commit_check_run(&input).unwrap_err(),
             CommitError::FaultCountOverflow { current: u64::MAX }
+        );
+    }
+
+    #[test]
+    fn commit_check_run_uses_pre_parsed_events_without_reparsing_or_raw_limit() {
+        let big_body = "x".repeat(70_000);
+        let events = vec![CheckEvent {
+            dedup_key: "k-pre".to_string(),
+            title: "t".to_string(),
+            body: big_body.clone(),
+        }];
+        let mut input = base_input(&[]);
+        input.raw_stdout = b"{not-reparsed";
+        input.parsed_events = Some(&events);
+
+        let d = commit_check_run(&input).unwrap();
+        assert_eq!(d.outcome, Outcome::Fired);
+        assert_eq!(d.tasks_created.len(), 1);
+        assert_eq!(d.tasks_created[0].dedup_key, "k-pre");
+        assert_eq!(d.tasks_created[0].request.chars().count(), 1000);
+
+        let dup_events = vec![
+            CheckEvent {
+                dedup_key: "dup".to_string(),
+                title: "t1".to_string(),
+                body: "b1".to_string(),
+            },
+            CheckEvent {
+                dedup_key: "dup".to_string(),
+                title: "t2".to_string(),
+                body: "b2".to_string(),
+            },
+        ];
+        input.parsed_events = Some(&dup_events);
+        assert_eq!(
+            commit_check_run(&input).unwrap_err(),
+            CommitError::InvalidParsedEvent {
+                detail: "duplicate event dedup_key"
+            }
+        );
+
+        input.parsed_events = Some(&events);
+        input.exit_code = Some(1);
+        assert_eq!(
+            commit_check_run(&input).unwrap_err(),
+            CommitError::InvalidParsedEvent {
+                detail: "parsed_events is only valid when exit_code == 0 without timeout or abort"
+            }
         );
     }
 }

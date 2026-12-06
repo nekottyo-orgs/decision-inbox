@@ -139,7 +139,7 @@ herdr plugin link ~/.local/share/cue/current/herdr-plugin
 
 ### 公開アーカイブから更新する
 
-GitHub Release の `decision-inbox.tar.gz` には CLI、TUI、Herdr プラグイン、ビルド済み Web が入っています。既存の Mac 環境では、リポジトリのルートで公開タグと現在の起動設定を指定します。GitHub CLI、`lsof`、既存の CLI リンク、起動中の Herdr と launchd 管理の Web が必要です。複数の Herdr セッションがある場合は、Cue を使うセッションから実行します。
+GitHub Release の `decision-inbox.tar.gz` には CLI、TUI、Herdr プラグイン、ビルド済み Web、および Linux x86_64 向け `cue-core-adapter` バイナリが入っています。macOS を含む他プラットフォームでは `checks.toml` の `[core_engine]` を既定の `python` のままにしてください (`rust` を設定すると互換バイナリ不在または adapter エラー時に fail-closed で失敗します)。また `checks.toml` の `[[checks]]` に設定する `name` と `skill` には印字可能文字 (`printable`) または Unicode 空白 (`Zs`) 以外の文字 (制御文字、NUL、孤立サロゲート、私用領域 `U+E000` 等) を含めることはできず、該当する文字が含まれる場合は `python` / `rust` のどちらのエンジンでも `config_error` として拒否されます。既存の Mac 環境では、リポジトリのルートで公開タグと現在の起動設定を指定します。GitHub CLI、`lsof`、既存の CLI リンク、起動中の Herdr と launchd 管理の Web が必要です。複数の Herdr セッションがある場合は、Cue を使うセッションから実行します。
 
 ```sh
 python3 scripts/update-release.py v0.0.1 \
