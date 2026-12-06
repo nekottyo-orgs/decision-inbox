@@ -1025,6 +1025,15 @@ pub fn aggregate_check_status_with_summary(
                         detail: "tick_summary.checks_deferred_24h is less than deferred counts in check_ticks",
                     });
                 }
+                let total_rem = summary.checks_deferred_24h.total - deferred_total_in_ticks;
+                let ticks_rem = summary.checks_deferred_24h.ticks - deferred_ticks_in_ticks;
+                if (ticks_rem == 0 && total_rem > 0)
+                    || (ticks_rem > 0 && total_rem < ticks_rem as u64)
+                {
+                    return Err(FinalizeError::InconsistentFinalizeState {
+                        detail: "tick_summary.checks_deferred_24h remainder is inconsistent with omitted ticks",
+                    });
+                }
             }
             out.last_ok_tick_at = summary.last_ok_tick_at.clone();
             out.running_leftover_count = summary.running_leftover_count;
@@ -2707,5 +2716,84 @@ mod tests {
             ),
             Err(FinalizeError::InconsistentFinalizeState { .. })
         ));
+    }
+
+    #[test]
+    fn c12_d3_status_summary_rejects_impossible_checks_deferred_remainder() {
+        let now_ts = 1_700_100_000.0;
+        let running_row = [StatusTickRow {
+            id: 10,
+            started_at: iso(1_700_099_990),
+            finished_at: None,
+            status: "running".to_string(),
+            wake_failed: 0,
+            unnotified_tasks: 0,
+            checks_deferred: Some(5),
+            wake_disabled: Some(0),
+        }];
+        let base_summary = StatusTickSummary {
+            last_ok_tick_at: None,
+            running_leftover_count: 0,
+            running_in_progress_count: 1,
+            last_completed_wake_failed: None,
+            checks_deferred_24h: ChecksDeferredSummary { total: 5, ticks: 1 },
+        };
+
+        // Impossible remainders:
+        // - (total=5, ticks=2) => total_rem=0, ticks_rem=1 (omitted tick with >0 must add >=1 to total)
+        // - (total=6, ticks=1) => total_rem=1, ticks_rem=0 (0 omitted deferred ticks cannot add >0 to total)
+        // - (total=6, ticks=3) => total_rem=1, ticks_rem=2 (2 omitted ticks must add >=2 to total)
+        for bad_deferred in [
+            ChecksDeferredSummary { total: 5, ticks: 2 },
+            ChecksDeferredSummary { total: 6, ticks: 1 },
+            ChecksDeferredSummary { total: 6, ticks: 3 },
+        ] {
+            let bad_summary = StatusTickSummary {
+                checks_deferred_24h: bad_deferred,
+                ..base_summary.clone()
+            };
+            assert!(
+                matches!(
+                    aggregate_check_status_with_summary(
+                        &CheckStatusInput {
+                            now_ts,
+                            limit: 1,
+                            check_ticks: Some(&running_row),
+                            unnotified_tasks: Some(0),
+                            check_runs: None,
+                            checks: None,
+                        },
+                        Some(&bad_summary),
+                    ),
+                    Err(FinalizeError::InconsistentFinalizeState { .. })
+                ),
+                "expected impossible remainder to be rejected: {bad_deferred:?}"
+            );
+        }
+
+        // Valid remainders: (5,1)->(0,0), (6,2)->(1,1), (9,3)->(4,2)
+        for ok_deferred in [
+            ChecksDeferredSummary { total: 5, ticks: 1 },
+            ChecksDeferredSummary { total: 6, ticks: 2 },
+            ChecksDeferredSummary { total: 9, ticks: 3 },
+        ] {
+            let ok_summary = StatusTickSummary {
+                checks_deferred_24h: ok_deferred,
+                ..base_summary.clone()
+            };
+            let st = aggregate_check_status_with_summary(
+                &CheckStatusInput {
+                    now_ts,
+                    limit: 1,
+                    check_ticks: Some(&running_row),
+                    unnotified_tasks: Some(0),
+                    check_runs: None,
+                    checks: None,
+                },
+                Some(&ok_summary),
+            )
+            .unwrap();
+            assert_eq!(st.checks_deferred_24h, ok_deferred);
+        }
     }
 }

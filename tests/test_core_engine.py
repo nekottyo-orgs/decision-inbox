@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -46,26 +47,57 @@ def _find_cargo():
     return None
 
 
-def _ensure_release_adapter():
+def _extract_adapter_executable(cargo_json_stdout):
+    executable = None
+    for line in cargo_json_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            msg = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get('reason') != 'compiler-artifact':
+            continue
+        target = msg.get('target') or {}
+        if target.get('name') == 'cue-core-adapter' and 'bin' in (target.get('kind') or ()):
+            if msg.get('executable'):
+                executable = msg['executable']
+    return executable
+
+
+def _ensure_current_adapter(root=ROOT):
+    cargo = _find_cargo()
+    if cargo is not None:
+        manifest = root / 'core-rs' / 'Cargo.toml'
+        build = subprocess.run(
+            [
+                cargo, 'build', '--manifest-path', str(manifest),
+                '-p', 'cue-core-adapter', '--locked', '--message-format=json',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if build.returncode != 0:
+            raise AssertionError(f'cargo build failed:\n{build.stdout}\n{build.stderr}')
+        exe = _extract_adapter_executable(build.stdout)
+        if not exe:
+            raise AssertionError(
+                f'cue-core-adapter executable missing in cargo JSON output:\n{build.stdout}\n{build.stderr}'
+            )
+        bin_path = Path(exe)
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise AssertionError(f'built adapter binary missing or not executable: {bin_path}')
+        return bin_path
     for candidate in (
-        ROOT / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
-        ROOT / 'cue-core-adapter',
-        ROOT / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
+        root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
+        root / 'cue-core-adapter',
+        root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
-    cargo = _find_cargo()
-    if cargo is None:
-        return None
-    subprocess.run(
-        [cargo, 'build', '--release', '--locked', '--manifest-path', str(ROOT / 'core-rs' / 'Cargo.toml'), '-p', 'cue-core-adapter'],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    built = ROOT / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
-    return built if built.is_file() else None
+    return None
 
 
 class FakeClock:
@@ -401,33 +433,83 @@ sys.exit(0)
         self.assertTrue(_wait_pid_stopped(gc_pid3, timeout=2.0), f'grandchild {gc_pid3} holding stdin (small) survived')
 
     def test_m2_adapter_pipe_join_shares_single_deadline_within_real_deadline(self):
-        pid_file = self.root / 'gc_m2.pid'
+        # Controlled leader + real OS pipes: leader exits 0 immediately while pipes stay open,
+        # deterministically exercising the pipe-join path without child-process startup jitter.
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+
+        def _close_pipes():
+            for fd in (in_r, in_w, out_r, out_w, err_r, err_w):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+        self.addCleanup(_close_pipes)
+
+        class _ImmediateExitProcess:
+            pid = 999_999
+            stdin = os.fdopen(in_w, 'wb', buffering=0)
+            stdout = os.fdopen(out_r, 'rb', buffering=0)
+            stderr = os.fdopen(err_r, 'rb', buffering=0)
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        cleanup_calls = []
+        join_timeouts = []
+        orig_join = threading.Thread.join
+
+        def spy_join(thread_self, timeout=None):
+            if timeout is not None:
+                join_timeouts.append(float(timeout))
+            return orig_join(thread_self, timeout=timeout)
+
+        stub_bin = self.root / 'stub-controlled'
+        _write_exec(stub_bin, '#!/bin/sh\nexit 0\n')
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stub_bin)
+        large_payload = {'op': 'due_info', 'pad': 'x' * (512 * 1024)}
+        timeout_val = 0.25
+
+        with mock.patch.object(app.subprocess, 'Popen', return_value=_ImmediateExitProcess()), \
+                mock.patch.object(app, '_terminate_process_group', side_effect=lambda *a, **kw: cleanup_calls.append(a)), \
+                mock.patch.object(app, '_pgid_alive', return_value=False), \
+                mock.patch.object(threading.Thread, 'join', spy_join):
+            t0 = time.monotonic()
+            with self.assertRaises(app.CoreAdapterError) as ctx:
+                app._invoke_core_adapter(large_payload, op='due_info', timeout=timeout_val)
+            elapsed = time.monotonic() - t0
+
+        self.assertIs(type(ctx.exception), app.CoreAdapterError)
+        self.assertIn('kept stdin/stdout/stderr open after process exit', str(ctx.exception))
+        self.assertGreaterEqual(len(cleanup_calls), 1)
+        self.assertGreaterEqual(len(join_timeouts), 1)
+        self.assertLessEqual(sum(join_timeouts), timeout_val + 0.02, f'join timeouts {join_timeouts} were not bounded by shared deadline')
+        self.assertLessEqual(elapsed, timeout_val + 0.05, f'elapsed {elapsed:.3f}s exceeded real_deadline + 50ms')
+
+    def test_d5_adapter_exit_zero_with_open_pipes_cleans_up_process_group(self):
+        pid_file = self.root / 'gc_d5.pid'
         self.addCleanup(_cleanup_pid_file, pid_file)
-        stub = self.root / 'stub-gc-m2'
+        stub = self.root / 'stub-gc-d5'
         _write_exec(
             stub,
-            f"""#!/usr/bin/env python3
-import json, os, subprocess, sys
-proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-tmp_pid = {str(pid_file)!r} + '.tmp'
-with open(tmp_pid, 'w', encoding='utf-8') as fh:
-    fh.write(str(proc.pid))
-os.replace(tmp_pid, {str(pid_file)!r})
-sys.stdout.write(json.dumps({{'ok': True, 'op': 'due_info'}}))
-sys.stdout.flush()
-sys.exit(0)
+            f"""#!/bin/sh
+sleep 60 &
+gc_pid=$!
+printf '%s' "$gc_pid" > {str(pid_file)!r}.tmp
+mv {str(pid_file)!r}.tmp {str(pid_file)!r}
+printf '{{"ok":true,"op":"due_info"}}'
+exit 0
 """,
         )
         os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stub)
         large_payload = {'op': 'due_info', 'pad': 'x' * (512 * 1024)}
-        timeout_val = 0.6
-        t0 = time.monotonic()
         with self.assertRaises(app.CoreAdapterError) as ctx:
-            app._invoke_core_adapter(large_payload, op='due_info', timeout=timeout_val)
+            app._invoke_core_adapter(large_payload, op='due_info', timeout=2.0)
         self.assertIs(type(ctx.exception), app.CoreAdapterError)
         self.assertIn('kept stdin/stdout/stderr open after process exit', str(ctx.exception))
-        elapsed = time.monotonic() - t0
-        self.assertLessEqual(elapsed, timeout_val + 0.05, f'elapsed {elapsed:.3f}s exceeded real_deadline + 50ms')
         self.assertTrue(pid_file.exists())
         gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
         self.assertTrue(_wait_pid_stopped(gc_pid, timeout=2.0), f'grandchild {gc_pid} survived')
@@ -2457,7 +2539,7 @@ elif op == 'finalize_tick':
             if payload.get('op') == 'wake_prepare':
                 return {
                     'ok': True, 'op': 'wake_prepare', 'recovery': {'task_ids': []},
-                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00'}],
+                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00', 'last_wake_attempt_at': None}],
                 }
             clock_w.advance(1.0)
             raise app.CoreAdapterTimeoutError('stalled wake_evaluate_pass')
@@ -2484,7 +2566,7 @@ elif op == 'finalize_tick':
             if payload.get('op') == 'wake_prepare':
                 return {
                     'ok': True, 'op': 'wake_prepare', 'recovery': {'task_ids': []},
-                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00'}],
+                    'candidates': [{'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1', 'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00', 'last_wake_attempt_at': None}],
                 }
             clock_w2.advance(5.0)
             raise app.CoreAdapterTimeoutError('expired wake_evaluate_pass')
@@ -2976,22 +3058,256 @@ elif op == 'finalize_tick':
             return orig_dumps(*args, **kwargs)
 
         invoke_calls = []
-        with mock.patch.object(app.json, 'dumps', side_effect=expire_during_encode), \
+        with mock.patch.object(app.time, 'monotonic', side_effect=clock.monotonic), \
+                mock.patch.object(app.json, 'dumps', side_effect=expire_during_encode), \
                 mock.patch.object(app, '_invoke_core_adapter', side_effect=lambda *a, **kw: invoke_calls.append(a)):
             due = app.select_due_checks(
                 self.db, checks_cfg, 1_700_000_000.0,
                 deadline=100.5, mono_fn=clock.monotonic, engine='rust',
             )
+        self.assertEqual(dump_calls[0], 2, 'must reach oversized entry encoding before deadline fallback')
         self.assertEqual(invoke_calls, [])
         self.assertEqual([d['name'] for d in due], [oversized_name])
+
+    def test_d4_ensure_current_adapter_rebuilds_via_cargo_even_when_release_binary_exists(self):
+        fake_root = self.root / 'fake_repo'
+        stale_release = fake_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
+        _write_exec(stale_release, '#!/bin/sh\necho stale\n')
+        (fake_root / 'core-rs').mkdir(parents=True, exist_ok=True)
+        (fake_root / 'core-rs' / 'Cargo.toml').write_text('[workspace]\n', encoding='utf-8')
+        fresh_debug = fake_root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter'
+        _write_exec(fresh_debug, '#!/bin/sh\necho fresh\n')
+
+        cargo_json = '\n'.join([
+            json.dumps({
+                'reason': 'compiler-artifact',
+                'target': {'name': 'cue-core-adapter', 'kind': ['bin']},
+                'executable': str(fresh_debug),
+            }),
+            json.dumps({'reason': 'build-finished', 'success': True}),
+        ])
+        fake_proc = subprocess.CompletedProcess(args=['cargo'], returncode=0, stdout=cargo_json, stderr='')
+        with mock.patch('test_core_engine._find_cargo', return_value='/usr/bin/cargo'), \
+                mock.patch('test_core_engine.subprocess.run', return_value=fake_proc) as run_mock:
+            got = _ensure_current_adapter(root=fake_root)
+        self.assertEqual(got, fresh_debug)
+        self.assertTrue(run_mock.called)
+        cmd = run_mock.call_args.args[0]
+        self.assertIn('build', cmd)
+        self.assertIn('--message-format=json', cmd)
+
+    def test_d1_wake_prepare_preflight_rejects_invalid_last_wake_attempt_at_before_delivery(self):
+        app.ensure_check_schema(self.db)
+
+        def seed():
+            with sqlite3.connect(self.db) as conn, conn:
+                conn.execute('DELETE FROM check_tasks')
+                conn.execute('DELETE FROM tasks')
+                conn.execute(
+                    "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) "
+                    "VALUES('t1', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+                )
+                conn.execute(
+                    "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) "
+                    "VALUES('t-done', 't', 'r', '', '', '', '', 'done', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+                )
+                conn.execute(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) "
+                    "VALUES('t1', 'c1', 'event', 'k1', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+                )
+                conn.execute(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) "
+                    "VALUES('t-done', 'c1', 'event', 'k-done', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+                )
+
+        bad_candidates = [
+            (
+                'non_str_last_attempt',
+                {
+                    'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1',
+                    'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00',
+                    'last_wake_attempt_at': 123,
+                },
+            ),
+            (
+                'missing_last_attempt_key',
+                {
+                    'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1',
+                    'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00',
+                },
+            ),
+            (
+                'non_str_dedup_key',
+                {
+                    'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 123,
+                    'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00',
+                    'last_wake_attempt_at': None,
+                },
+            ),
+        ]
+        for label, bad_cand in bad_candidates:
+            with self.subTest(case=label):
+                seed()
+                delivered = []
+                reasons = []
+                prep_resp = {
+                    'ok': True,
+                    'op': 'wake_prepare',
+                    'recovery': {'task_ids': ['t-done']},
+                    'candidates': [bad_cand],
+                }
+                self._install_stub(custom_handlers={
+                    'wake_prepare': prep_resp,
+                    'wake_evaluate_pass': {'ok': False, 'op': 'wake_evaluate_pass', 'error': {'code': 'invalid_request', 'message': 'invalid candidate'}},
+                })
+                clock = FakeClock()
+                res = app.run_wake_pass(
+                    self.db,
+                    now_iso_fn=lambda: app._iso_utc(clock.now()),
+                    mono_fn=clock.monotonic,
+                    deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+                    failure_reasons_out=reasons,
+                    engine='rust',
+                )
+                self.assertEqual(delivered, [], msg=f'{label}: must not deliver invalid candidate')
+                self.assertEqual(res, (set(), True, 0))
+                self.assertTrue(any('wake_prepare:' in r for r in reasons))
+                with sqlite3.connect(self.db) as conn:
+                    rows = {r[0]: (r[1], r[2], r[3]) for r in conn.execute('SELECT task_id, needs_wake, notified_at, last_wake_attempt_at FROM check_tasks')}
+                self.assertEqual(rows['t-done'][0], 0, 'local recovery must clear ineligible task')
+                self.assertEqual(rows['t1'], (1, None, None), 'eligible task must stay pending without attempt write')
+
+        # Contrast: valid null and string last_wake_attempt_at both deliver cleanly
+        for valid_last_attempt in (None, '2023-11-14T21:59:00+00:00'):
+            seed()
+            delivered = []
+            reasons = []
+            self._install_stub(custom_handlers={
+                'wake_prepare': {
+                    'ok': True,
+                    'op': 'wake_prepare',
+                    'recovery': {'task_ids': ['t-done']},
+                    'candidates': [{
+                        'task_id': 't1', 'check_name': 'c1', 'kind': 'event', 'dedup_key': 'k1',
+                        'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00',
+                        'last_wake_attempt_at': valid_last_attempt,
+                    }],
+                },
+            })
+            clock = FakeClock()
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: app._iso_utc(clock.now()),
+                mono_fn=clock.monotonic,
+                deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+                failure_reasons_out=reasons,
+                engine='rust',
+            )
+            self.assertEqual(delivered, ['t1'])
+            self.assertEqual(res, (set(), False, 1))
+            self.assertEqual(reasons, [])
+
+    def test_d2_wake_prepare_preflight_rejects_duplicate_and_ineligible_candidates_before_delivery(self):
+        app.ensure_check_schema(self.db)
+
+        def seed():
+            with sqlite3.connect(self.db) as conn, conn:
+                conn.execute('DELETE FROM check_tasks')
+                conn.execute('DELETE FROM tasks')
+                for tid, lane in (('t1', 'todo'), ('t2', 'todo'), ('t-done', 'done')):
+                    conn.execute(
+                        "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) "
+                        "VALUES(?, 't', 'r', '', '', '', '', ?, NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')",
+                        (tid, lane),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) "
+                        "VALUES(?, 'c1', 'event', ?, 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')",
+                        (tid, f'k-{tid}'),
+                    )
+
+        def make_cand(tid):
+            return {
+                'task_id': tid, 'check_name': 'c1', 'kind': 'event', 'dedup_key': f'k-{tid}',
+                'skill': 's1', 'created_at': '2023-11-14T22:00:00+00:00', 'last_wake_attempt_at': None,
+            }
+
+        for label, bad_cands, skip_ids in (
+            ('duplicate_task_id', [make_cand('t1'), make_cand('t1')], ()),
+            ('ineligible_done_task', [make_cand('t-done')], ()),
+            ('unknown_task_id', [make_cand('t-missing')], ()),
+            ('skipped_task_id', [make_cand('t1')], ('t1',)),
+        ):
+            with self.subTest(case=label):
+                seed()
+                delivered = []
+                reasons = []
+                self._install_stub(custom_handlers={
+                    'wake_prepare': {
+                        'ok': True,
+                        'op': 'wake_prepare',
+                        'recovery': {'task_ids': ['t-done']},
+                        'candidates': bad_cands,
+                    },
+                    'wake_evaluate_pass': {'ok': False, 'op': 'wake_evaluate_pass', 'error': {'code': 'invalid_request', 'message': 'duplicate or bad candidate'}},
+                })
+                clock = FakeClock()
+                res = app.run_wake_pass(
+                    self.db,
+                    now_iso_fn=lambda: app._iso_utc(clock.now()),
+                    mono_fn=clock.monotonic,
+                    skip_task_ids=skip_ids,
+                    deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+                    failure_reasons_out=reasons,
+                    engine='rust',
+                )
+                self.assertEqual(delivered, [], msg=f'{label}: must not deliver invalid candidate list')
+                self.assertEqual(res, (set(), True, 0))
+                self.assertTrue(any('wake_prepare:' in r for r in reasons))
+                with sqlite3.connect(self.db) as conn:
+                    rows = {r[0]: (r[1], r[2]) for r in conn.execute('SELECT task_id, needs_wake, notified_at FROM check_tasks')}
+                self.assertEqual(rows['t-done'], (0, None))
+                self.assertEqual(rows['t1'], (1, None))
+                self.assertEqual(rows['t2'], (1, None))
+
+        # Contrast: distinct eligible ordered list delivers in order
+        seed()
+        delivered = []
+        reasons = []
+        self._install_stub(custom_handlers={
+            'wake_prepare': {
+                'ok': True,
+                'op': 'wake_prepare',
+                'recovery': {'task_ids': ['t-done']},
+                'candidates': [make_cand('t2'), make_cand('t1')],
+            },
+        })
+        clock = FakeClock()
+        res = app.run_wake_pass(
+            self.db,
+            now_iso_fn=lambda: app._iso_utc(clock.now()),
+            mono_fn=clock.monotonic,
+            deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+            failure_reasons_out=reasons,
+            engine='rust',
+        )
+        self.assertEqual(delivered, ['t2', 't1'])
+        self.assertEqual(res, (set(), False, 2))
+        self.assertEqual(reasons, [])
 
 
 
 class CoreEngineRealAdapterIntegrationTests(unittest.TestCase):
+    adapter = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = _ensure_current_adapter()
+        if cls.adapter is None:
+            raise unittest.SkipTest('cue-core-adapter binary and cargo are unavailable')
+
     def setUp(self):
-        self.adapter = _ensure_release_adapter()
-        if self.adapter is None:
-            self.skipTest('cue-core-adapter binary and cargo are unavailable')
+        self.adapter = self.__class__.adapter
         self._env_patch = mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(self.adapter)}, clear=False)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
@@ -4555,6 +4871,41 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             with self.assertRaises(app.CoreAdapterError):
                 app._invoke_core_adapter(bad_req, op='check_status_data')
 
+    def test_d3_check_status_data_rejects_impossible_checks_deferred_remainder(self):
+        now_ts = 1_700_100_000.0
+        in_window_ts = app._iso_utc(now_ts - 10.0)
+        for bad_deferred in (
+            {'total': 5, 'ticks': 2},
+            {'total': 6, 'ticks': 1},
+            {'total': 6, 'ticks': 3},
+        ):
+            bad_req = {
+                'op': 'check_status_data',
+                'now_ts': now_ts,
+                'limit': 1,
+                'check_ticks': [{
+                    'id': 10,
+                    'started_at': in_window_ts,
+                    'finished_at': None,
+                    'status': 'running',
+                    'wake_failed': 0,
+                    'unnotified_tasks': 0,
+                    'checks_deferred': 5,
+                    'wake_disabled': 0,
+                }],
+                'tick_summary': {
+                    'last_ok_tick_at': None,
+                    'running_leftover_count': 0,
+                    'running_in_progress_count': 1,
+                    'last_completed_wake_failed': None,
+                    'checks_deferred_24h': bad_deferred,
+                },
+                'unnotified_tasks': 0,
+                'check_runs': [],
+                'checks': [],
+            }
+            with self.assertRaises(app.CoreAdapterError, msg=f'expected rejection for {bad_deferred}'):
+                app._invoke_core_adapter(bad_req, op='check_status_data')
 
 
 if __name__ == '__main__':

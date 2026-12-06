@@ -5462,13 +5462,27 @@ def run_wake_pass(
                         for idx, tid in enumerate(recovery_ids):
                             _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
                         candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
+                        seen_candidate_ids = set()
                         for idx, cand in enumerate(candidates):
-                            _adapter_require_dict(cand, f'wake_prepare.candidates[{idx}]')
-                            _adapter_require_str(cand.get('task_id'), f'wake_prepare.candidates[{idx}].task_id')
-                            _adapter_require_str(cand.get('check_name'), f'wake_prepare.candidates[{idx}].check_name')
-                            _adapter_require_str(cand.get('kind'), f'wake_prepare.candidates[{idx}].kind')
-                            _adapter_require_str(cand.get('skill'), f'wake_prepare.candidates[{idx}].skill')
-                            _adapter_require_str(cand.get('created_at'), f'wake_prepare.candidates[{idx}].created_at')
+                            cand_ctx = f'wake_prepare.candidates[{idx}]'
+                            _adapter_require_dict(cand, cand_ctx)
+                            tid = _adapter_require_str(cand.get('task_id'), f'{cand_ctx}.task_id')
+                            if tid in seen_candidate_ids:
+                                raise CoreAdapterError(f'{cand_ctx}.task_id duplicate: {tid!r}')
+                            if tid not in eligible_ids:
+                                raise CoreAdapterError(f'{cand_ctx}.task_id is not eligible: {tid!r}')
+                            seen_candidate_ids.add(tid)
+                            _adapter_require_str(cand.get('check_name'), f'{cand_ctx}.check_name')
+                            _adapter_require_str(cand.get('kind'), f'{cand_ctx}.kind')
+                            _adapter_require_str(
+                                _adapter_require_key(cand, 'dedup_key', cand_ctx),
+                                f'{cand_ctx}.dedup_key',
+                            )
+                            _adapter_require_str(cand.get('skill'), f'{cand_ctx}.skill')
+                            _adapter_require_str(cand.get('created_at'), f'{cand_ctx}.created_at')
+                            last_attempt = _adapter_require_key(cand, 'last_wake_attempt_at', cand_ctx)
+                            if last_attempt is not None:
+                                _adapter_require_str(last_attempt, f'{cand_ctx}.last_wake_attempt_at')
                 except CoreAdapterError as adapter_error:
                     if not local_recovery_done:
                         _run_local_recovery(connection)
