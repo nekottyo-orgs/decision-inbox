@@ -223,6 +223,22 @@ class RichLedgerReplayTests(DiffTestFixture):
         self.assertIsNone(findings[0][0]['golden'])
         self.assertEqual(findings[0][0]['replay'], task)
 
+    def test_unexpected_stagnation_task_report_normalizes_oldest_uuid(self):
+        report = difftest_mod._new_report()
+        oldest_id = 'c' * 32
+        task = {
+            'task_id': 'd' * 32, 'kind': app.CHECK_STAGNATION_KIND,
+            'dedup_key': 'example', 'title': '滞留',
+            'request': f'oldest_task_id={oldest_id}\nage_seconds=120',
+        }
+        difftest_mod._compare_run(mock.Mock(), {}, {'tasks_created': [task]}, {}, report)
+
+        self.assertEqual(len(report['mismatches']), 1)
+        finding = report['mismatches'][0]
+        self.assertIsNone(finding['golden'])
+        self.assertEqual(finding['replay']['request'], 'oldest_task_id=<oldest_task_id>\nage_seconds=120')
+        self.assertEqual(task['request'], f'oldest_task_id={oldest_id}\nage_seconds=120')
+
     def test_changed_golden_decision_is_the_only_mismatch(self):
         self.build_rich_ledger()
         self.extract()

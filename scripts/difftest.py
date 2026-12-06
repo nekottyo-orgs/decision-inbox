@@ -1465,6 +1465,13 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
             # スクラッチ DB の UUID が再生ごとに変わっても、同じ差分は同じ明細にする。
             replay_item = dict(replay_task)
             replay_item.pop('task_id', None)
+            if replay_item.get('kind') == app.CHECK_STAGNATION_KIND:
+                request = replay_item.get('request')
+                oldest_id = _extract_stagnation_field(request, 'oldest_task_id')
+                if oldest_id:
+                    replay_item['request'] = _normalize_stagnation_request(
+                        request, keep_age=True, tie_id=oldest_id,
+                    )
             add(label, None, replay_item, is_fault_gap=is_fault_presence_gap)
             continue
         if replay_task is None:
