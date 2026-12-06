@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import (
+    LANES,
     OTEL_EXPORT_DEADLINE_SEC,
     OTEL_HTTP_TIMEOUT_SEC,
     OTEL_RESPONSE_MAX_BYTES,
@@ -1907,6 +1908,16 @@ class OTelMetricsTests(unittest.TestCase):
             out[attrs] = val
         return out
 
+    def _expected_cue_tasks(self, checks, counts=None):
+        expected = {
+            (('check', check), ('lane', lane)): 0
+            for check in checks
+            for lane in LANES
+        }
+        for (check, lane), value in (counts or {}).items():
+            expected[(('check', check), ('lane', lane))] = value
+        return expected
+
     def _iso_utc_sec(self, epoch):
         return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace('+00:00', 'Z')
 
@@ -1989,15 +2000,18 @@ class OTelMetricsTests(unittest.TestCase):
 
         self.assertEqual(
             self._gauge_series(metrics, 'cue_tasks'),
-            {
-                (('check', 'alpha'), ('lane', 'todo')): 3,
-                (('check', 'alpha'), ('lane', 'doing')): 3,
-                (('check', 'beta'), ('lane', 'done')): 1,
-                (('check', 'beta'), ('lane', 'doing')): 1,
-                (('check', 'delta'), ('lane', 'todo')): 1,
-                (('check', 'none'), ('lane', 'todo')): 1,
-                (('check', 'none'), ('lane', 'doing')): 1,
-            },
+            self._expected_cue_tasks(
+                ('alpha', 'beta', 'delta', 'gamma', 'none'),
+                {
+                    ('alpha', 'todo'): 3,
+                    ('alpha', 'doing'): 3,
+                    ('beta', 'done'): 1,
+                    ('beta', 'doing'): 1,
+                    ('delta', 'todo'): 1,
+                    ('none', 'todo'): 1,
+                    ('none', 'doing'): 1,
+                },
+            ),
         )
         self.assertEqual(
             self._gauge_series(metrics, 'cue_tasks_claimed'),
@@ -2248,7 +2262,245 @@ class OTelMetricsTests(unittest.TestCase):
         for cand in (ROOT / 'core-rs' / 'target' / 'release' / 'cue-core-adapter', ROOT / 'cue-core-adapter', ROOT / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter'):
             if cand.is_file() and os.access(cand, os.X_OK):
                 return cand
+        if not os.environ.get('CI'):
+            self.skipTest('cue-core-adapter binary and cargo are unavailable')
         self.fail('cue-core-adapter binary and cargo are unavailable')
+
+    def test_task_gauges_coalesce_none_check_and_untagged_tasks(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        self._commit_config('checks = []\n')
+        now_epoch = 2_000_000_000
+        clock = _FakeClock(wall=float(now_epoch), mono=100.0)
+
+        def _collect_case(name, task_rows, check_task_rows):
+            db = self.root / f'{name}.sqlite3'
+            Store(db)
+            ensure_check_schema(db)
+            with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                conn.executemany(
+                    "INSERT INTO tasks (id, title, lane, result, created_at, updated_at, claimed_by, claimed_at) "
+                    "VALUES (?, 't', ?, ?, ?, ?, ?, ?)",
+                    task_rows,
+                )
+                conn.executemany(
+                    "INSERT INTO check_tasks (task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                    "VALUES (?, ?, 'event', '', 's1', 0, ?)",
+                    check_task_rows,
+                )
+            with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}):
+                body, rc = run_check_tick(
+                    db, self.config,
+                    now_fn=clock.now, mono_fn=clock.monotonic,
+                    wake_enabled=False,
+                )
+            self.assertEqual((rc, body['status']), (0, 'ok'))
+            return _metrics_by_name(server.requests[-1]['body'])
+
+        # 1) Boundary: only check_name='none' tasks (no untagged tasks)
+        m_none_only = _collect_case(
+            'none-only',
+            [
+                ('n-todo-1', 'todo', '', self._iso_utc_sec(now_epoch - 300), self._iso_utc_sec(now_epoch - 300), '', ''),
+                ('n-todo-done', 'todo', 'ok', self._iso_utc_sec(now_epoch - 100), self._iso_utc_sec(now_epoch - 100), '', ''),
+                ('n-claim-1', 'doing', '', self._iso_utc_sec(now_epoch - 200), self._iso_utc_sec(now_epoch - 200), 'w1', self._iso_utc_sec(now_epoch - 200)),
+            ],
+            [
+                ('n-todo-1', 'none', self._iso_utc_sec(now_epoch - 300)),
+                ('n-todo-done', 'none', self._iso_utc_sec(now_epoch - 100)),
+                ('n-claim-1', 'none', self._iso_utc_sec(now_epoch - 200)),
+            ],
+        )
+        self.assertEqual(
+            self._gauge_series(m_none_only, 'cue_tasks'),
+            self._expected_cue_tasks(('none',), {('none', 'todo'): 2, ('none', 'doing'): 1}),
+        )
+        self.assertEqual(self._gauge_series(m_none_only, 'cue_tasks_claimed'), {(('check', 'none'),): 1})
+        self.assertEqual(self._gauge_series(m_none_only, 'cue_tasks_unprocessed'), {(('check', 'none'),): 1})
+        self.assertEqual(self._gauge_series(m_none_only, 'cue_tasks_todo'), {(('check', 'none'),): 2})
+
+        # 2) Boundary: only untagged tasks (no check_tasks rows)
+        m_untagged_only = _collect_case(
+            'untagged-only',
+            [
+                ('u-todo-1', 'todo', '', self._iso_utc_sec(now_epoch - 250), self._iso_utc_sec(now_epoch - 250), '', ''),
+                ('u-claim-1', 'doing', '', self._iso_utc_sec(now_epoch - 150), self._iso_utc_sec(now_epoch - 150), 'w1', self._iso_utc_sec(now_epoch - 150)),
+            ],
+            [],
+        )
+        self.assertEqual(
+            self._gauge_series(m_untagged_only, 'cue_tasks'),
+            self._expected_cue_tasks(('none',), {('none', 'todo'): 1, ('none', 'doing'): 1}),
+        )
+        self.assertEqual(self._gauge_series(m_untagged_only, 'cue_tasks_claimed'), {(('check', 'none'),): 1})
+        self.assertEqual(self._gauge_series(m_untagged_only, 'cue_tasks_unprocessed'), {(('check', 'none'),): 1})
+        self.assertEqual(self._gauge_series(m_untagged_only, 'cue_tasks_todo'), {(('check', 'none'),): 1})
+
+        # 3) Coexistence: check_name='none' and untagged tasks in the same lanes must merge into single 'none' series
+        m_both = _collect_case(
+            'coexist',
+            [
+                ('u-todo-1', 'todo', '', self._iso_utc_sec(now_epoch - 500), self._iso_utc_sec(now_epoch - 500), '', ''),
+                ('n-todo-1', 'todo', '', self._iso_utc_sec(now_epoch - 200), self._iso_utc_sec(now_epoch - 200), '', ''),
+                ('n-todo-done', 'todo', 'ok', self._iso_utc_sec(now_epoch - 100), self._iso_utc_sec(now_epoch - 100), '', ''),
+                ('u-claim-1', 'doing', '', self._iso_utc_sec(now_epoch - 400), self._iso_utc_sec(now_epoch - 400), 'w1', self._iso_utc_sec(now_epoch - 400)),
+                ('n-claim-1', 'doing', '', self._iso_utc_sec(now_epoch - 150), self._iso_utc_sec(now_epoch - 150), 'w2', self._iso_utc_sec(now_epoch - 150)),
+            ],
+            [
+                ('n-todo-1', 'none', self._iso_utc_sec(now_epoch - 200)),
+                ('n-todo-done', 'none', self._iso_utc_sec(now_epoch - 100)),
+                ('n-claim-1', 'none', self._iso_utc_sec(now_epoch - 150)),
+            ],
+        )
+        self.assertEqual(
+            self._gauge_series(m_both, 'cue_tasks'),
+            self._expected_cue_tasks(('none',), {('none', 'todo'): 3, ('none', 'doing'): 2}),
+        )
+        self.assertEqual(self._gauge_series(m_both, 'cue_tasks_claimed'), {(('check', 'none'),): 2})
+        self.assertEqual(self._gauge_series(m_both, 'cue_tasks_unprocessed'), {(('check', 'none'),): 2})
+        self.assertEqual(self._gauge_series(m_both, 'cue_tasks_todo'), {(('check', 'none'),): 3})
+        self.assertEqual(self._gauge_series(m_both, 'cue_task_oldest_claim_age_seconds'), {(('check', 'none'),): 400})
+        self.assertEqual(self._gauge_series(m_both, 'cue_task_oldest_unprocessed_age_seconds'), {(('check', 'none'),): 500})
+        self.assertEqual(self._gauge_series(m_both, 'cue_task_oldest_todo_age_seconds'), {(): 500})
+
+    def test_task_gauges_zero_fill_cue_tasks_and_claimed_by(self):
+        server = _RecordingOTLPServer()
+        self.addCleanup(server.close)
+        Store(self.db)
+        ensure_check_schema(self.db)
+        self._commit_config('checks = []\n')
+
+        now_epoch = 2_000_000_000
+        clock = _FakeClock(wall=float(now_epoch), mono=100.0)
+
+        def _tick():
+            with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}):
+                body, rc = run_check_tick(
+                    self.db, self.config,
+                    now_fn=clock.now, mono_fn=clock.monotonic,
+                    wake_enabled=False,
+                )
+            self.assertEqual((rc, body['status']), (0, 'ok'))
+            return _metrics_by_name(server.requests[-1]['body'])
+
+        # 1) Boundary: 0 tasks with a known check in check_runs emits check_names x LANES zeros only (no 'none')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO check_runs (tick_id, check_name, started_at, finished_at, exit_code, outcome) "
+                "VALUES (1, 'alpha', ?, ?, 0, 'ok_silent')",
+                (self._iso_utc_sec(now_epoch - 60), self._iso_utc_sec(now_epoch - 60)),
+            )
+        m_zero_tasks = _tick()
+        self.assertEqual(self._gauge_series(m_zero_tasks, 'cue_tasks'), self._expected_cue_tasks(('alpha',)))
+        self.assertNotIn('cue_tasks_claimed_by', m_zero_tasks)
+
+        # 2) Snapshot with todo-only check ('alpha') and claimed doing task ('beta' by 'worker-1')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, lane, result, created_at, updated_at, claimed_by, claimed_at) "
+                "VALUES (?, 't', ?, '', ?, ?, ?, ?)",
+                [
+                    ('t-alpha-todo', 'todo', self._iso_utc_sec(now_epoch - 300), self._iso_utc_sec(now_epoch - 300), '', ''),
+                    ('t-beta-claim', 'doing', self._iso_utc_sec(now_epoch - 200), self._iso_utc_sec(now_epoch - 200), 'worker-1', self._iso_utc_sec(now_epoch - 200)),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO check_tasks (task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES (?, ?, 'event', '', 's1', 0, ?)",
+                [
+                    ('t-alpha-todo', 'alpha', self._iso_utc_sec(now_epoch - 300)),
+                    ('t-beta-claim', 'beta', self._iso_utc_sec(now_epoch - 200)),
+                ],
+            )
+        m_active = _tick()
+        self.assertEqual(
+            self._gauge_series(m_active, 'cue_tasks'),
+            self._expected_cue_tasks(('alpha', 'beta'), {('alpha', 'todo'): 1, ('beta', 'doing'): 1}),
+        )
+        self.assertEqual(self._gauge_series(m_active, 'cue_tasks_claimed_by'), {(('claimed_by', 'worker-1'),): 1})
+
+        # 3) worker-1 stops claiming (lane leaves 'doing'), another done row retains claimed_by='worker-done',
+        #    and worker-2 actively claims a task -> worker-1 and worker-done emit 0 while worker-2 emits 1
+        store = Store(self.db)
+        store.reconcile_lane('t-beta-claim', 'human_action', machine='stopped')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO tasks (id, title, lane, result, created_at, updated_at, claimed_by, claimed_at) "
+                "VALUES (?, 't', ?, ?, ?, ?, ?, ?)",
+                [
+                    ('t-beta-done', 'done', 'ok', self._iso_utc_sec(now_epoch - 150), self._iso_utc_sec(now_epoch - 150), 'worker-done', ''),
+                    ('t-beta-claim-2', 'doing', '', self._iso_utc_sec(now_epoch - 100), self._iso_utc_sec(now_epoch - 100), 'worker-2', self._iso_utc_sec(now_epoch - 100)),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO check_tasks (task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES (?, 'beta', 'event', '', 's1', 0, ?)",
+                [
+                    ('t-beta-done', self._iso_utc_sec(now_epoch - 150)),
+                    ('t-beta-claim-2', self._iso_utc_sec(now_epoch - 100)),
+                ],
+            )
+        m_released = _tick()
+        self.assertEqual(
+            self._gauge_series(m_released, 'cue_tasks'),
+            self._expected_cue_tasks(
+                ('alpha', 'beta'),
+                {('alpha', 'todo'): 1, ('beta', 'human_action'): 1, ('beta', 'done'): 1, ('beta', 'doing'): 1},
+            ),
+        )
+        self.assertEqual(
+            self._gauge_series(m_released, 'cue_tasks_claimed_by'),
+            {
+                (('claimed_by', 'worker-1'),): 0,
+                (('claimed_by', 'worker-done'),): 0,
+                (('claimed_by', 'worker-2'),): 1,
+            },
+        )
+
+        # 4) All claimants stop claiming -> every known claimant still emits 0
+        store.reconcile_lane('t-beta-claim-2', 'worker', machine='handoff')
+        m_all_idle = _tick()
+        self.assertEqual(
+            self._gauge_series(m_all_idle, 'cue_tasks_claimed_by'),
+            {
+                (('claimed_by', 'worker-1'),): 0,
+                (('claimed_by', 'worker-done'),): 0,
+                (('claimed_by', 'worker-2'),): 0,
+            },
+        )
+
+    def test_find_or_build_adapter_skips_only_outside_ci_and_fails_on_ci_or_build_error(self):
+        mod = sys.modules[self.__class__.__module__]
+        missing_root = self.root / 'no-root'
+        missing_home = self.root / 'no-home'
+
+        with mock.patch.object(mod, 'ROOT', missing_root), \
+                mock.patch.object(Path, 'home', return_value=missing_home), \
+                mock.patch('shutil.which', return_value=None):
+            # Unset CI -> SkipTest
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('CI', None)
+                with self.assertRaises(unittest.SkipTest):
+                    self._find_or_build_adapter()
+
+            # Empty CI -> SkipTest
+            with mock.patch.dict(os.environ, {'CI': ''}):
+                with self.assertRaises(unittest.SkipTest):
+                    self._find_or_build_adapter()
+
+            # Non-empty CI -> fail-closed AssertionError
+            with mock.patch.dict(os.environ, {'CI': 'true'}):
+                with self.assertRaises(AssertionError):
+                    self._find_or_build_adapter()
+
+        # Cargo exists but build fails -> assertEqual fails even when CI is unset
+        fake_cargo = self.root / 'bin' / 'cargo'
+        _write_exec(fake_cargo, '#!/bin/sh\necho "build error" >&2\nexit 1\n')
+        with mock.patch('shutil.which', return_value=str(fake_cargo)), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CI', None)
+            with self.assertRaises(AssertionError):
+                self._find_or_build_adapter()
 
     def test_task_gauges_python_and_rust_core_engines_emit_identical_values(self):
         adapter_bin = self._find_or_build_adapter()

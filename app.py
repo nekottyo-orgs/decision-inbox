@@ -6605,7 +6605,7 @@ def _collect_cue_task_gauges(connection, now_epoch):
             SELECT COALESCE(ct.check_name, 'none') AS check_name, t.lane, COUNT(*)
             FROM tasks AS t
             LEFT JOIN check_tasks AS ct ON ct.task_id = t.id
-            GROUP BY check_name, t.lane
+            GROUP BY COALESCE(ct.check_name, 'none'), t.lane
             """
         )
     }
@@ -6619,6 +6619,10 @@ def _collect_cue_task_gauges(connection, now_epoch):
         row[0] for row in connection.execute('SELECT DISTINCT check_name FROM check_runs')
     )
     check_names.update(check_name for check_name, _ in tasks)
+    # Zero-fill missing (check, lane) pairs so Prometheus doesn't see stale lookback values via OTLP push.
+    for check_name in check_names:
+        for lane in LANES:
+            tasks.setdefault((check_name, lane), 0)
 
     claimed, oldest_claim_epochs = _collect_cue_check_bucket(
         connection,
@@ -6630,7 +6634,7 @@ def _collect_cue_task_gauges(connection, now_epoch):
         FROM tasks AS t
         LEFT JOIN check_tasks AS ct ON ct.task_id = t.id
         WHERE t.lane = 'doing' AND t.claimed_by <> ''
-        GROUP BY check_name
+        GROUP BY COALESCE(ct.check_name, 'none')
         """,
         check_names,
     )
@@ -6639,13 +6643,15 @@ def _collect_cue_task_gauges(connection, now_epoch):
         for check_name in check_names
     }
 
+    # Include every claimant ever seen in tasks (claimed_by <> '') so released/non-doing
+    # claimants emit 0 instead of vanishing into Prometheus lookback staleness.
     claimed_by = {
         claimant: int(count)
         for claimant, count in connection.execute(
             """
-            SELECT claimed_by, COUNT(*)
+            SELECT claimed_by, SUM(CASE WHEN lane = 'doing' THEN 1 ELSE 0 END)
             FROM tasks
-            WHERE lane = 'doing' AND claimed_by <> ''
+            WHERE claimed_by <> ''
             GROUP BY claimed_by
             """
         )
@@ -6660,7 +6666,7 @@ def _collect_cue_task_gauges(connection, now_epoch):
         FROM tasks AS t
         LEFT JOIN check_tasks AS ct ON ct.task_id = t.id
         WHERE t.lane = 'todo' AND (t.result IS NULL OR t.result = '')
-        GROUP BY check_name
+        GROUP BY COALESCE(ct.check_name, 'none')
         """,
         check_names,
     )
@@ -6678,7 +6684,7 @@ def _collect_cue_task_gauges(connection, now_epoch):
         FROM tasks AS t
         LEFT JOIN check_tasks AS ct ON ct.task_id = t.id
         WHERE t.lane = 'todo'
-        GROUP BY check_name
+        GROUP BY COALESCE(ct.check_name, 'none')
         """,
         check_names,
     )
