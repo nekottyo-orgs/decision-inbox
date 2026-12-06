@@ -3053,6 +3053,31 @@ def _gen_check_status_data(rng, rand_count):
         [],
         [],
     )
+    # T1: SQLite text comparison vs epoch numeric comparison boundary formats in tick_summary mode
+    # (cutoff for now=1_700_100_000.0 is "2023-11-15T02:00:00.000000+00:00";
+    #  cutoff for now=1_700_100_000.5 is "2023-11-15T02:00:00.500000+00:00")
+    add_with_summary(
+        now,
+        5,
+        [
+            {'id': 1, 'started_at': '2023-11-15T02:00:00+00:00', 'finished_at': '2023-11-15T02:00:01+00:00', 'status': 'failed', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 4, 'wake_disabled': 0},
+            {'id': 2, 'started_at': '2023-11-15T01:00:00.000000-05:00', 'finished_at': '2023-11-15T01:00:01.000000-05:00', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 3, 'wake_disabled': 0},
+        ],
+        0,
+        [],
+        [],
+    )
+    add_with_summary(
+        now + 0.5,
+        5,
+        [
+            {'id': 1, 'started_at': '2023-11-15T02:00:00.5+00:00', 'finished_at': '2023-11-15T02:00:01.5+00:00', 'status': 'failed', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 5, 'wake_disabled': 0},
+            {'id': 2, 'started_at': _iso_utc(now - 60), 'finished_at': _iso_utc(now - 59), 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 0},
+        ],
+        0,
+        [],
+        [],
+    )
 
     statuses = ['running', 'skipped', 'ok', 'aborted', 'config_error', 'failed']
     outcomes = ['ok_silent', 'fired', 'suppressed', 'mixed', 'failed_exit', 'failed_timeout', 'failed_output']

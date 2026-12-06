@@ -2912,6 +2912,47 @@ elif op == 'finalize_tick':
             with self.assertRaises(app.CoreAdapterError):
                 app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
 
+    def test_t2_check_status_data_without_tick_summary_rejects_unexpected_or_non_bool_applied(self):
+        now_ts = 1_700_000_000.0
+        base_resp = {
+            'ok': True,
+            'op': 'check_status_data',
+            'last_ok_tick_at': None,
+            'recent_ticks': [],
+            'running_leftover_count': 0,
+            'running_in_progress_count': 0,
+            'unnotified_tasks': 0,
+            'last_completed_wake_failed': None,
+            'checks_deferred_24h': {'total': 0, 'ticks': 0},
+            'events_deferred_24h': 0,
+            'max_overdue_sec': 0.0,
+            'max_overdue_check': None,
+        }
+
+        # Case 1: missing DB -> tick_summary is None; Case 2: DB exists without check_ticks -> tick_summary is None
+        no_ticks_db = self.root / 'no_ticks.sqlite3'
+        with sqlite3.connect(no_ticks_db) as conn, conn:
+            conn.execute('CREATE TABLE dummy(x INTEGER)')
+
+        for target_db in (self.db, no_ticks_db):
+            for ok_resp in (base_resp, dict(base_resp, tick_summary_applied=False)):
+                self.stub_log.unlink(missing_ok=True)
+                self._install_stub(custom_handlers={'check_status_data': ok_resp})
+                got = app.check_status_data(target_db, limit=5, now_fn=lambda: now_ts, engine='rust')
+                self.assertEqual(got['recent_ticks'], [])
+                logged = [json.loads(line) for line in self.stub_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+                self.assertEqual(len(logged), 1)
+                self.assertNotIn('tick_summary', logged[0]['req'])
+
+            for bad_applied in (True, 1, 0, 'true', None):
+                self.stub_log.unlink(missing_ok=True)
+                self._install_stub(custom_handlers={'check_status_data': dict(base_resp, tick_summary_applied=bad_applied)})
+                with self.assertRaises(app.CoreAdapterError):
+                    app.check_status_data(target_db, limit=5, now_fn=lambda: now_ts, engine='rust')
+                logged = [json.loads(line) for line in self.stub_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+                self.assertEqual(len(logged), 1)
+                self.assertNotIn('tick_summary', logged[0]['req'])
+
     def test_c1_select_due_checks_deadline_expired_during_batch_build_falls_back_before_entry_size_error(self):
         app.ensure_check_schema(self.db)
         oversized_name = 'x' * 1_100_000
@@ -4461,6 +4502,58 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         no_summary_resp = orig_invoke(no_summary_req, op='check_status_data')
         self.assertTrue(no_summary_resp['ok'])
         self.assertNotIn('tick_summary_applied', no_summary_resp)
+
+    def test_t1_check_status_data_text_cutoff_matches_python_and_rejects_contradiction(self):
+        app.ensure_check_schema(self.db)
+        patterns = [
+            ('no_micros', 1_700_100_000.0, '2023-11-15T02:00:00+00:00'),
+            ('single_frac', 1_700_100_000.5, '2023-11-15T02:00:00.5+00:00'),
+            ('neg_offset', 1_700_100_000.0, '2023-11-15T01:00:00.000000-05:00'),
+        ]
+        for label, now_ts, started_at in patterns:
+            with self.subTest(pattern=label):
+                with sqlite3.connect(self.db) as conn, conn:
+                    conn.execute('DELETE FROM check_ticks')
+                    conn.execute(
+                        "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, ?, ?, 'failed', 0, 0, 4, 0)",
+                        (started_at, started_at),
+                    )
+                py_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='python')
+                rs_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
+                self.assertEqual(rs_status, py_status, msg=f'pattern={label}')
+                self.assertEqual(rs_status['checks_deferred_24h'], {'total': 0, 'ticks': 0}, msg=f'pattern={label}')
+
+        # Genuine contradiction (in-window tick present, yet tick_summary reports smaller deferred count) must fail closed
+        now_ts = 1_700_100_000.0
+        in_window_ts = app._iso_utc(now_ts - 86400.0)
+        for bad_deferred in ({'total': 3, 'ticks': 1}, {'total': 4, 'ticks': 0}):
+            bad_req = {
+                'op': 'check_status_data',
+                'now_ts': now_ts,
+                'limit': 5,
+                'check_ticks': [{
+                    'id': 1,
+                    'started_at': in_window_ts,
+                    'finished_at': in_window_ts,
+                    'status': 'failed',
+                    'wake_failed': 0,
+                    'unnotified_tasks': 0,
+                    'checks_deferred': 4,
+                    'wake_disabled': 0,
+                }],
+                'tick_summary': {
+                    'last_ok_tick_at': None,
+                    'running_leftover_count': 0,
+                    'running_in_progress_count': 0,
+                    'last_completed_wake_failed': 0,
+                    'checks_deferred_24h': bad_deferred,
+                },
+                'unnotified_tasks': 0,
+                'check_runs': [],
+                'checks': [],
+            }
+            with self.assertRaises(app.CoreAdapterError):
+                app._invoke_core_adapter(bad_req, op='check_status_data')
 
 
 

@@ -781,14 +781,51 @@ fn round_3_ties_even(value: f64) -> f64 {
         + 0.0
 }
 
-/// Round an epoch-second timestamp to microsecond precision using ties-to-even,
+/// Round an epoch-second timestamp to total UTC microseconds using ties-to-even,
 /// matching CPython's `datetime.fromtimestamp(ts, timezone.utc)` in `_iso_utc`.
-fn round_ts_micros_ties_even(ts: f64) -> f64 {
+fn round_ts_total_micros_ties_even(ts: f64) -> i64 {
     let int_part = ts.trunc();
     let frac_part = ts - int_part;
     let micros = (frac_part * 1_000_000.0).round_ties_even();
-    let total_micros = (int_part as i64) * 1_000_000 + (micros as i64);
-    total_micros as f64 / 1_000_000.0
+    (int_part as i64) * 1_000_000 + (micros as i64)
+}
+
+/// Round an epoch-second timestamp to microsecond precision using ties-to-even,
+/// matching CPython's `datetime.fromtimestamp(ts, timezone.utc)` in `_iso_utc`.
+fn round_ts_micros_ties_even(ts: f64) -> f64 {
+    round_ts_total_micros_ties_even(ts) as f64 / 1_000_000.0
+}
+
+/// Format an epoch-second timestamp (rounded to microseconds via ties-to-even)
+/// as `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, matching `app.py::_iso_utc`.
+/// Returns `None` if the rounded instant precedes `0001-01-01T00:00:00Z`.
+fn format_iso_utc_rounded(ts: f64) -> Option<String> {
+    // UTC microseconds for `0001-01-01T00:00:00Z` (`datetime.min` in UTC).
+    const MIN_UTC_MICROS: i64 = -62_135_596_800_000_000;
+    let total_micros = round_ts_total_micros_ties_even(ts);
+    if total_micros < MIN_UTC_MICROS {
+        return None;
+    }
+    let seconds = total_micros.div_euclid(1_000_000);
+    let micros = total_micros.rem_euclid(1_000_000);
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some(format!(
+        "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00"
+    ))
 }
 
 /// Aggregate check tick/run/task/check snapshots into `CheckStatusData`,
@@ -960,10 +997,18 @@ pub fn aggregate_check_status_with_summary(
                         detail: "tick_summary.last_completed_wake_failed cannot be null when check_ticks contains a completed tick",
                     });
                 }
+                // Match SQLite's `WHERE started_at >= cutoff_24h` text comparison
+                // used when computing `tick_summary.checks_deferred_24h`.
+                let cutoff_iso =
+                    format_iso_utc_rounded(input.now_ts - STATUS_RECENT_WINDOW_SECONDS);
                 let mut deferred_total_in_ticks = 0u64;
                 let mut deferred_ticks_in_ticks = 0usize;
-                for (tick, started_ts) in &parsed_ticks {
-                    if *started_ts >= cutoff_ts {
+                for (tick, _) in &parsed_ticks {
+                    let in_text_window = match cutoff_iso {
+                        Some(ref cutoff) => tick.started_at.as_str() >= cutoff.as_str(),
+                        None => true,
+                    };
+                    if in_text_window {
                         if let Some(deferred) = tick.checks_deferred {
                             deferred_total_in_ticks =
                                 deferred_total_in_ticks.saturating_add(deferred);
@@ -2544,6 +2589,121 @@ mod tests {
                     checks: None,
                 },
                 Some(&bad_summary),
+            ),
+            Err(FinalizeError::InconsistentFinalizeState { .. })
+        ));
+    }
+
+    #[test]
+    fn c12_t1_status_summary_checks_deferred_uses_text_cutoff_order() {
+        // Cutoff for now_ts=1_700_100_000.0 is 1_700_013_600.0 -> "2023-11-15T02:00:00.000000+00:00".
+        // Each of the 3 formats below parses to >= cutoff_ts numerically, yet is < cutoff_iso
+        // in SQLite lexicographical comparison (so SQL summary computes 0).
+        let zero_summary = StatusTickSummary {
+            last_ok_tick_at: None,
+            running_leftover_count: 0,
+            running_in_progress_count: 0,
+            last_completed_wake_failed: Some(0),
+            checks_deferred_24h: ChecksDeferredSummary { total: 0, ticks: 0 },
+        };
+        let make_row = |started_at: &str, deferred: u64| StatusTickRow {
+            id: 1,
+            started_at: started_at.to_string(),
+            finished_at: Some(started_at.to_string()),
+            status: "failed".to_string(),
+            wake_failed: 0,
+            unnotified_tasks: 0,
+            checks_deferred: Some(deferred),
+            wake_disabled: Some(0),
+        };
+
+        // 1. Cutoff second without microseconds: '+' (0x2B) < '.' (0x2E)
+        // 3. Negative TZ offset: "01:00:00.000000-05:00" (UTC 06:00) < "02:00:00.000000+00:00"
+        for (now_ts, started_at) in [
+            (1_700_100_000.0, "2023-11-15T02:00:00+00:00"),
+            (1_700_100_000.5, "2023-11-15T02:00:00.5+00:00"),
+            (1_700_100_000.0, "2023-11-15T01:00:00.000000-05:00"),
+        ] {
+            let row = [make_row(started_at, 4)];
+            let st = aggregate_check_status_with_summary(
+                &CheckStatusInput {
+                    now_ts,
+                    limit: 20,
+                    check_ticks: Some(&row),
+                    unnotified_tasks: Some(0),
+                    check_runs: None,
+                    checks: None,
+                },
+                Some(&zero_summary),
+            )
+            .unwrap_or_else(|e| {
+                panic!("expected text-cutoff window exclusion for now={now_ts}, started_at={started_at}: {e}")
+            });
+            assert_eq!(st.checks_deferred_24h, ChecksDeferredSummary { total: 0, ticks: 0 });
+        }
+
+        // Contradiction: row IS >= cutoff_iso lexicographically, yet summary is smaller -> must reject.
+        for in_window_ts in [
+            "2023-11-15T02:00:00.000000+00:00",
+            "2023-11-15T03:00:00.000000+05:00",
+        ] {
+            let row = [make_row(in_window_ts, 4)];
+            for bad_deferred in [
+                ChecksDeferredSummary { total: 0, ticks: 0 },
+                ChecksDeferredSummary { total: 3, ticks: 1 },
+                ChecksDeferredSummary { total: 4, ticks: 0 },
+            ] {
+                let bad_summary = StatusTickSummary {
+                    checks_deferred_24h: bad_deferred,
+                    ..zero_summary.clone()
+                };
+                assert!(matches!(
+                    aggregate_check_status_with_summary(
+                        &CheckStatusInput {
+                            now_ts: 1_700_100_000.0,
+                            limit: 20,
+                            check_ticks: Some(&row),
+                            unnotified_tasks: Some(0),
+                            check_runs: None,
+                            checks: None,
+                        },
+                        Some(&bad_summary),
+                    ),
+                    Err(FinalizeError::InconsistentFinalizeState { .. })
+                ));
+            }
+        }
+
+        // Edge: when `now_ts - 86400` precedes 0001-01-01T00:00:00Z, every valid row is in-window.
+        let min_row = [make_row("0001-01-01T00:00:00.000000+00:00", 2)];
+        let min_ok_summary = StatusTickSummary {
+            checks_deferred_24h: ChecksDeferredSummary { total: 2, ticks: 1 },
+            ..zero_summary.clone()
+        };
+        let min_st = aggregate_check_status_with_summary(
+            &CheckStatusInput {
+                now_ts: MIN_UTC_TIMESTAMP_SECONDS,
+                limit: 20,
+                check_ticks: Some(&min_row),
+                unnotified_tasks: Some(0),
+                check_runs: None,
+                checks: None,
+            },
+            Some(&min_ok_summary),
+        )
+        .unwrap();
+        assert_eq!(min_st.checks_deferred_24h, ChecksDeferredSummary { total: 2, ticks: 1 });
+        assert!(matches!(
+            aggregate_check_status_with_summary(
+                &CheckStatusInput {
+                    now_ts: MIN_UTC_TIMESTAMP_SECONDS,
+                    limit: 20,
+                    check_ticks: Some(&min_row),
+                    unnotified_tasks: Some(0),
+                    check_runs: None,
+                    checks: None,
+                },
+                Some(&zero_summary),
             ),
             Err(FinalizeError::InconsistentFinalizeState { .. })
         ));
