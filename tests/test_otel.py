@@ -1161,10 +1161,10 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertIn("'Server\\x1b[31mError'", http_warn)
 
         err_http_nl = io.StringIO()
-        nl_error = urllib.error.HTTPError(
+        with contextlib.closing(urllib.error.HTTPError(
             'http://127.0.0.1:4318/v1/metrics', 500, 'Server\nwarning: forged', {}, None,
-        )
-        with mock.patch('app._post_otlp_json', side_effect=nl_error), \
+        )) as nl_error, \
+                mock.patch('app._post_otlp_json', side_effect=nl_error), \
                 mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}), \
                 _capture_stderr(err_http_nl):
             Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-reason-nl', 'title': 'Reason NL'})
@@ -1349,39 +1349,45 @@ class OTelMetricsTests(unittest.TestCase):
         metrics_url = f'{base_endpoint}/v1/metrics'
 
         # _format_otel_export_error 単体: URLError / RuntimeError / HTTPError / InvalidURL / UnicodeEncodeError のいずれでも URL と token を残さない
-        for err in (
-            urllib.error.URLError(f'connect error to {metrics_url}'),
-            RuntimeError(f'request failed for {base_endpoint}'),
-            urllib.error.HTTPError(metrics_url, 502, f'bad gateway at {metrics_url}', {}, None),
-            urllib.error.HTTPError(metrics_url, 403, f'forbidden path /ingest/{token}/v1/metrics', {}, None),
-            urllib.error.HTTPError(metrics_url, 403, f'forbidden base /ingest/{token}', {}, None),
-            http.client.InvalidURL(f"URL can't contain control characters. {metrics_url!r} (found at least ' ')"),
-            UnicodeEncodeError('ascii', metrics_url, 0, 1, 'ordinal not in range(128)'),
-        ):
-            formatted = _format_otel_export_error(err, endpoint=metrics_url)
-            self.assertNotIn(token, formatted)
-            self.assertNotIn(base_endpoint, formatted)
-            self.assertNotIn(metrics_url, formatted)
-            self.assertIn('<endpoint>', formatted)
+        with contextlib.ExitStack() as stack:
+            scrub_errors = (
+                urllib.error.URLError(f'connect error to {metrics_url}'),
+                RuntimeError(f'request failed for {base_endpoint}'),
+                stack.enter_context(contextlib.closing(urllib.error.HTTPError(metrics_url, 502, f'bad gateway at {metrics_url}', {}, None))),
+                stack.enter_context(contextlib.closing(urllib.error.HTTPError(metrics_url, 403, f'forbidden path /ingest/{token}/v1/metrics', {}, None))),
+                stack.enter_context(contextlib.closing(urllib.error.HTTPError(metrics_url, 403, f'forbidden base /ingest/{token}', {}, None))),
+                http.client.InvalidURL(f"URL can't contain control characters. {metrics_url!r} (found at least ' ')"),
+                UnicodeEncodeError('ascii', metrics_url, 0, 1, 'ordinal not in range(128)'),
+            )
+            for err in scrub_errors:
+                formatted = _format_otel_export_error(err, endpoint=metrics_url)
+                self.assertNotIn(token, formatted)
+                self.assertNotIn(base_endpoint, formatted)
+                self.assertNotIn(metrics_url, formatted)
+                self.assertIn('<endpoint>', formatted)
 
         # path が自明な /v1/metrics のみのとき、独立した /v1/metrics 文言まで過剰置換しない
-        plain_err = urllib.error.HTTPError('http://127.0.0.1:4318/v1/metrics', 404, 'missing /v1/metrics route', {}, None)
-        self.assertIn('missing /v1/metrics route', _format_otel_export_error(plain_err, endpoint='http://127.0.0.1:4318/v1/metrics'))
+        with contextlib.closing(
+            urllib.error.HTTPError('http://127.0.0.1:4318/v1/metrics', 404, 'missing /v1/metrics route', {}, None)
+        ) as plain_err:
+            self.assertIn('missing /v1/metrics route', _format_otel_export_error(plain_err, endpoint='http://127.0.0.1:4318/v1/metrics'))
 
         # repr エスケープ (バックスラッシュ・クォート) とスキーム/ホストの大文字小文字差でも伏字化されること
         special_token = "tok'quote\\slash"
         upper_endpoint = f'HTTP://Collector.Example.COM:4318/ingest/{special_token}/v1/metrics'
         lower_url = f'http://collector.example.com:4318/ingest/{special_token}/v1/metrics'
-        for err in (
-            RuntimeError(f'failed "with quote" at {lower_url}'),
-            RuntimeError(f'bad "path" /ingest/{special_token}/v1/metrics'),
-            urllib.error.HTTPError(upper_endpoint, 403, f'denied /ingest/{special_token}', {}, None),
-        ):
-            formatted = _format_otel_export_error(err, endpoint=upper_endpoint)
-            self.assertNotIn(special_token, formatted)
-            self.assertNotIn("tok'quote", formatted)
-            self.assertNotIn("tok\\'quote", formatted)
-            self.assertIn('<endpoint>', formatted)
+        with contextlib.ExitStack() as stack:
+            escaped_errors = (
+                RuntimeError(f'failed "with quote" at {lower_url}'),
+                RuntimeError(f'bad "path" /ingest/{special_token}/v1/metrics'),
+                stack.enter_context(contextlib.closing(urllib.error.HTTPError(upper_endpoint, 403, f'denied /ingest/{special_token}', {}, None))),
+            )
+            for err in escaped_errors:
+                formatted = _format_otel_export_error(err, endpoint=upper_endpoint)
+                self.assertNotIn(special_token, formatted)
+                self.assertNotIn("tok'quote", formatted)
+                self.assertNotIn("tok\\'quote", formatted)
+                self.assertIn('<endpoint>', formatted)
 
         # flush / add_task 経路でもトークン入り URL が警告に出ないこと
         err_buf = io.StringIO()
