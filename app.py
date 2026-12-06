@@ -86,18 +86,10 @@ from cue_otel import (
     OTEL_HTTP_TIMEOUT_SEC,
     OTEL_RESPONSE_MAX_BYTES,
     OTEL_SCOPE_NAME,
-    _OTEL_EXPORT_DEADLINE,
-    _OTEL_EXPORT_GENERATION,
-    _OTEL_EXPORT_IN_FLIGHT,
-    _OTEL_EXPORT_LIVE_THREADS,
     _OTEL_EXPORT_LOCK,
-    _OTEL_EXPORT_SKIPPED,
-    _OTEL_EXPORT_STARTED_AT,
     _OTEL_WARN_COND,
     _OTEL_WARN_MAX_QUEUE,
-    _OTEL_WARN_PENDING,
     _OTEL_WARN_QUEUE,
-    _OTEL_WARN_THREAD,
     _OTelMetricsBatch,
     _OTelNoRedirectHandler,
     _emit_task_created,
@@ -116,6 +108,25 @@ from cue_otel import (
     _scrub_otel_endpoint,
     _write_otel_warn,
 )
+
+# cue_otel 側で global 再代入されるモジュール状態は import 時に固定せず、都度現在値を参照する。
+_CUE_OTEL_STATE_ATTRS = frozenset({
+    '_OTEL_EXPORT_DEADLINE',
+    '_OTEL_EXPORT_GENERATION',
+    '_OTEL_EXPORT_IN_FLIGHT',
+    '_OTEL_EXPORT_LIVE_THREADS',
+    '_OTEL_EXPORT_SKIPPED',
+    '_OTEL_EXPORT_STARTED_AT',
+    '_OTEL_WARN_PENDING',
+    '_OTEL_WARN_THREAD',
+})
+
+
+def __getattr__(name):
+    """cue_otel 側の再代入されるモジュール状態 8 名のみ現在値へ転送する (PEP 562)。"""
+    if name in _CUE_OTEL_STATE_ATTRS:
+        return getattr(cue_otel, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 FILE_LIMIT = 262144
