@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from collections import OrderedDict
+import contextlib
 from datetime import datetime, timezone
 import errno
 import json
@@ -904,11 +905,15 @@ class ScratchLedger:
             _cleanup_scratch_files(target, created_id)
             raise
 
+    @contextlib.contextmanager
     def connect(self):
         connection = sqlite3.connect(self.path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute('PRAGMA busy_timeout=5000')
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA busy_timeout=5000')
+            yield connection
+        finally:
+            connection.close()
 
     def _insert_checks(self):
         with self.connect() as connection, connection:
