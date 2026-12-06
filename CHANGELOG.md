@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.13](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.12...v0.0.13) - 2026-12-06
+
+- fix(difftest): 起票の再生差分から一時 UUID を除く by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/105
+
 ## [v0.0.12](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.11...v0.0.12) - 2026-12-06
 
 - feat(core-rs): C2 due 判定と C3 stdout 検証の Rust 実装 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/94
