@@ -201,7 +201,7 @@ class SessionTests(unittest.TestCase):
             '2026-11-24T01:00:00.000000+00:00',  # s5 close (after window)
             '2026-11-24T02:00:00.000000+00:00',  # s6 open (after window)
         ])
-        with patch('app.utc_now', side_effect=lambda: next(stamps)):
+        with patch('cue_model.utc_now', side_effect=lambda: next(stamps)):
             s1 = self.store.open_session(self.open_payload(run_id='r1', cli='claude', pane='p1', native_session_id='s1'))
             self.store.close_session(cli='claude', native_session_id='s1', reason='normal')
             s2 = self.store.open_session(self.open_payload(run_id='r1', cli='codex', pane='p2', native_session_id='s2'))
@@ -357,7 +357,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn('{"sessions":', self.cli('session', 'list', '--help').stdout)
 
     def test_sample_CLI_は再送や逆順で累積値を戻さず欠測を残す(self):
-        with patch('app.utc_now', return_value='2000-01-01T10:00:00.000000+00:00'):
+        with patch('cue_model.utc_now', return_value='2000-01-01T10:00:00.000000+00:00'):
             row = self.store.open_session(self.open_payload())
         self.assertEqual((row['turn_count'], row['input_tokens'], row['elapsed_seconds']), (None, None, None))
         base = ('session', 'sample', '--id', str(row['id']))
@@ -374,12 +374,12 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(json.loads(self.cli('session', 'list').stdout), {'sessions': [dict(saved, input_tokens=0)]})
 
     def test_sample_は終了時刻で制限し開き直した同じ_native_session_を変更しない(self):
-        with patch('app.utc_now', side_effect=['2026-11-28T10:00:00Z', '2026-11-28T10:05:00Z', '2026-11-28T10:06:00Z']):
+        with patch('cue_model.utc_now', side_effect=['2026-11-28T10:00:00Z', '2026-11-28T10:05:00Z', '2026-11-28T10:06:00Z']):
             opened = self.store.open_session(self.open_payload())
             closed = self.store.close_session(cli='claude', native_session_id=opened['native_session_id'], reason='replaced')
             reopened = self.store.open_session(self.open_payload())
 
-        with patch('app.utc_now', return_value='2026-11-28T10:07:00Z'):
+        with patch('cue_model.utc_now', return_value='2026-11-28T10:07:00Z'):
             saved = self.store.sample_session(closed['id'], closed['closed_at'], input_tokens=250)
             self.assertEqual(saved, dict(closed, input_tokens=250, elapsed_seconds=300))
             self.assertEqual(self.status(self.store.sample_session, opened['id'], '2026-11-28T10:05:00.000001Z', turn_count=1), 409)
@@ -390,15 +390,15 @@ class SessionTests(unittest.TestCase):
         earlier_at = '2026-11-28T10:01:00Z'
         closed_at = '2026-11-28T10:02:00Z'
         later_at = '2026-11-28T10:02:01Z'
-        with patch('app.utc_now', return_value=opened_at):
+        with patch('cue_model.utc_now', return_value=opened_at):
             row = self.store.open_session(self.open_payload())
             self.assertEqual(self.status(self.store.sample_session, row['id'], later_at, turn_count=100), 400)
             self.assertEqual(self.store.sessions()['sessions'], [row])
-        with patch('app.utc_now', return_value=closed_at):
+        with patch('cue_model.utc_now', return_value=closed_at):
             before_close = self.store.sample_session(row['id'], earlier_at, turn_count=1)
             self.assertEqual(before_close['elapsed_seconds'], 60)
             closed = self.store.close_session(cli='claude', native_session_id=row['native_session_id'], reason='normal')
-        with patch('app.utc_now', return_value=later_at):
+        with patch('cue_model.utc_now', return_value=later_at):
             self.assertEqual(self.status(self.store.sample_session, row['id'], later_at, turn_count=100), 409)
             saved = self.store.sample_session(row['id'], closed_at, turn_count=2)
             self.assertEqual(saved, dict(closed, turn_count=2, elapsed_seconds=120))
