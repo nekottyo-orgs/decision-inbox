@@ -406,6 +406,41 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
 
+    def test_cross_site_navigation_allows_only_get_navigate(self):
+        public = 'cue.example.ts.net'
+        public_host = f'{public}:8443'
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS=public)
+        web_root = Path(self.temp.name) / 'nav-ui'
+        web_root.mkdir()
+        (web_root / 'index.html').write_text('<title>Cue</title>')
+        with patch('app.WEB_ROOT', web_root):
+            get_cases = [
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-origin'}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'none'}, 200),
+                ({'Host': public_host}, 200),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+                ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+                ({'Host': 'evil.example', 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+            ]
+            for headers, expected in get_cases:
+                with self.subTest(method='GET', headers=headers, expected=expected):
+                    self.assertEqual(self.request('GET', '/', headers=headers)[0], expected)
+
+        post_cases = [
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, 403),
+            ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site'}, 403),
+        ]
+        for headers, expected in post_cases:
+            with self.subTest(method='POST', headers=headers, expected=expected):
+                self.assertEqual(self.request('POST', '/api/decisions', request_payload(), headers)[0], expected)
+                self.assertEqual(Store(self.db).list(), [])
+
     def test_static_allowlist_and_no_cors(self):
         for path in ['/.git/config', '/app.py', '/README.md', '/queue.sqlite3', '/../../app.py', '/%2e%2e/app.py', '/assets/%2e%2e/app.py']:
             with self.subTest(path=path):
