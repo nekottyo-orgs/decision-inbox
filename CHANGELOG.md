@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.16](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.15...v0.0.16) - 2026-12-06
+
+- fix(test): close synthetic HTTPError instances in test_otel by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/112
+- refactor: app.py から cue_model.py を切り出す (agents #1142 PR1) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/111
+
 ## [v0.0.15](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.14...v0.0.15) - 2026-12-06
 
 - feat(otel): Cue 本体からタスク滞留 gauge 群を OTLP 送信する (agents #1140) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/107
