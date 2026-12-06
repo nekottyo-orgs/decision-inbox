@@ -3666,6 +3666,7 @@ if 'build' in sys.argv:
             modes = {m.name: (m.mode & 0o777) for m in tf.getmembers()}
         self.assertEqual(modes['app.py'], 0o755)
         self.assertEqual(modes['cue-core-adapter'], 0o755)
+        self.assertEqual(modes['cue_model.py'], 0o644)
         self.assertEqual(modes['cue_tui.py'], 0o644)
 
         extracted = self.root / 'extracted'
@@ -3692,6 +3693,11 @@ if 'build' in sys.argv:
         self.assertTrue(parsed['ok'])
         self.assertEqual(parsed['op'], 'due_info')
         self.assertTrue(parsed['is_due'])
+        app_smoke_res = subprocess.run(
+            [sys.executable, str(extracted / 'app.py'), '--help'],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(app_smoke_res.returncode, 0, app_smoke_res.stderr)
 
     def test_g1_prune_budget_timeout_defers_to_next_tick_matching_python(self):
         cutoff_ts = 1_700_000_000.0
