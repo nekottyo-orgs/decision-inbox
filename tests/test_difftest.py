@@ -207,6 +207,22 @@ class RichLedgerReplayTests(DiffTestFixture):
         self.assertGreater(report['summary']['compared_cases'], 0)
         self.assertEqual(report['summary']['excluded_cases'], 0)
 
+    def test_unexpected_task_report_omits_scratch_uuid(self):
+        run = {'tasks_created': []}
+        task = {'kind': 'event', 'dedup_key': 'example', 'title': '確認'}
+        findings = []
+        for task_id in ('a' * 32, 'b' * 32):
+            report = difftest_mod._new_report()
+            decision = {'tasks_created': [dict(task, task_id=task_id)]}
+            difftest_mod._compare_run(mock.Mock(), run, decision, {}, report)
+            self.assertEqual(decision['tasks_created'][0]['task_id'], task_id)
+            findings.append(report['mismatches'])
+
+        self.assertEqual(findings[0], findings[1])
+        self.assertEqual(len(findings[0]), 1)
+        self.assertIsNone(findings[0][0]['golden'])
+        self.assertEqual(findings[0][0]['replay'], task)
+
     def test_changed_golden_decision_is_the_only_mismatch(self):
         self.build_rich_ledger()
         self.extract()

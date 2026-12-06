@@ -1462,7 +1462,10 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
         label = f"tasks_created[{key[0]}:{key[1]}]"
         is_fault_presence_gap = bool(fault_gap and key[0] == 'fault')
         if golden_task is None:
-            add(label, None, replay_task, is_fault_gap=is_fault_presence_gap)
+            # スクラッチ DB の UUID が再生ごとに変わっても、同じ差分は同じ明細にする。
+            replay_item = dict(replay_task)
+            replay_item.pop('task_id', None)
+            add(label, None, replay_item, is_fault_gap=is_fault_presence_gap)
             continue
         if replay_task is None:
             add(label, golden_task, None, golden_task=golden_task, is_fault_gap=is_fault_presence_gap)
