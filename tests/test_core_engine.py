@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app  # noqa: E402
+import cue_otel  # noqa: E402
 from test_app import isolated_env  # noqa: E402
 from test_checks import _cleanup_pid_file, _wait_pid_stopped  # noqa: E402
 
@@ -1592,7 +1593,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
                 flushed.append(list(self.records))
 
         clock = FakeClock()
-        with mock.patch.object(app, '_otel_metrics_from_env', return_value=SpyOTel()), \
+        with mock.patch.object(cue_otel, '_otel_metrics_from_env', return_value=SpyOTel()), \
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(app.CoreAdapterError):
                 app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
@@ -2216,7 +2217,7 @@ elif op == 'finalize_tick':
 
         # Pre-seed check_ticks / checks via normal tick first? No, only wrap during finalize_tick (which passes finalize_busy_ms <= 1000 for tick_budget=10, finalize_reserve=1.0)
         with mock.patch.object(app, '_check_db', side_effect=fail_finalize_commit), \
-                mock.patch.object(app, '_otel_metrics_from_env', return_value=SpyOTel()), \
+                mock.patch.object(cue_otel, '_otel_metrics_from_env', return_value=SpyOTel()), \
                 contextlib.redirect_stderr(io.StringIO()):
             body, rc = app.run_check_tick(
                 self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic,
@@ -2252,7 +2253,7 @@ elif op == 'finalize_tick':
 
         recorded.clear()
         with mock.patch.object(app, '_check_db', side_effect=fail_commit_with_budget), \
-                mock.patch.object(app, '_otel_metrics_from_env', return_value=SpyOTel()), \
+                mock.patch.object(cue_otel, '_otel_metrics_from_env', return_value=SpyOTel()), \
                 contextlib.redirect_stderr(io.StringIO()):
             body2, rc2 = app.run_check_tick(
                 self.db, self.config, now_fn=clock2.now, mono_fn=clock2.monotonic,
@@ -3626,7 +3627,7 @@ fault_threshold = 2
         pkg_root = self.root / 'pkg-repo'
         pkg_root.mkdir()
         for rel in (
-            'app.py', 'cue_model.py', 'cue_tui.py', 'assets/demo-flow.svg',
+            'app.py', 'cue_model.py', 'cue_otel.py', 'cue_tui.py', 'assets/demo-flow.svg',
             'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
             'scripts/package-release.sh',
         ):
@@ -3667,6 +3668,7 @@ if 'build' in sys.argv:
         self.assertEqual(modes['app.py'], 0o755)
         self.assertEqual(modes['cue-core-adapter'], 0o755)
         self.assertEqual(modes['cue_model.py'], 0o644)
+        self.assertEqual(modes['cue_otel.py'], 0o644)
         self.assertEqual(modes['cue_tui.py'], 0o644)
 
         extracted = self.root / 'extracted'

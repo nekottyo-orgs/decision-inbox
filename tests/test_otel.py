@@ -953,7 +953,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(server.requests, [])
 
     def test_export_in_flight_guard_skips_while_previous_export_is_running(self):
-        import app as app_module
+        import cue_otel as app_module
 
         # 前のテストが残した export thread があれば終わるまで待つ (状態を clean にしてから始める)
         wait_until = time.monotonic() + 5.0
@@ -1003,7 +1003,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertEqual(post_mock.call_count, 2)
 
     def test_export_skip_warning_throttle_and_episode_reset(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1061,7 +1061,7 @@ class OTelMetricsTests(unittest.TestCase):
             holder['release'].set()
 
     def test_export_thread_start_failure_resets_in_flight_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1081,7 +1081,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
 
     def test_export_thread_constructor_failure_resets_in_flight_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1164,7 +1164,7 @@ class OTelMetricsTests(unittest.TestCase):
         with contextlib.closing(urllib.error.HTTPError(
             'http://127.0.0.1:4318/v1/metrics', 500, 'Server\nwarning: forged', {}, None,
         )) as nl_error, \
-                mock.patch('app._post_otlp_json', side_effect=nl_error), \
+                mock.patch('cue_otel._post_otlp_json', side_effect=nl_error), \
                 mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}), \
                 _capture_stderr(err_http_nl):
             Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-reason-nl', 'title': 'Reason NL'})
@@ -1256,7 +1256,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertFalse(store.suppress_task_created_otel)
 
     def test_stale_in_flight_export_is_force_released_with_generation_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1391,7 +1391,7 @@ class OTelMetricsTests(unittest.TestCase):
 
         # flush / add_task 経路でもトークン入り URL が警告に出ないこと
         err_buf = io.StringIO()
-        with mock.patch('app._post_otlp_json', side_effect=urllib.error.URLError(f'unreachable {metrics_url}')), \
+        with mock.patch('cue_otel._post_otlp_json', side_effect=urllib.error.URLError(f'unreachable {metrics_url}')), \
                 mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': base_endpoint}), \
                 _capture_stderr(err_buf):
             task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-scrub', 'title': 'Scrub'})
@@ -1490,7 +1490,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertNotIn('tok_secret', warn_text)
 
     def test_otel_warn_does_not_block_caller_on_stderr_backpressure(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1631,7 +1631,7 @@ class OTelMetricsTests(unittest.TestCase):
             os.close(r_fd)
 
     def test_otel_warn_fd_partial_write_and_blocking_io_are_fail_open(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1651,7 +1651,7 @@ class OTelMetricsTests(unittest.TestCase):
                 return 3
             raise BlockingIOError(11, 'Resource temporarily unavailable')
 
-        with mock.patch('app.os.write', side_effect=partial_then_block), \
+        with mock.patch('cue_otel.os.write', side_effect=partial_then_block), \
                 mock.patch('sys.stderr', _FdStderr()):
             _otel_warn('partial-then-eagain')
             _otel_warn_drain(timeout=2.0)
@@ -1661,7 +1661,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(app_module._OTEL_WARN_PENDING, 0)
 
     def test_otel_warn_survives_runtime_error_restarts_when_full_and_rolls_back_base_exception(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1732,7 +1732,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertIn('after-base-exc', recover_buf.getvalue())
 
     def test_export_stale_release_caps_live_threads_at_max(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1794,7 +1794,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
 
     def test_export_stale_uses_only_prior_deadline_and_handles_non_positive_deadline(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1845,7 +1845,7 @@ class OTelMetricsTests(unittest.TestCase):
                     time.sleep(0.01)
 
     def test_export_stale_release_warn_base_exception_rolls_back_state(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
