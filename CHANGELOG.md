@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.15](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.14...v0.0.15) - 2026-12-06
+
+- feat(otel): Cue 本体からタスク滞留 gauge 群を OTLP 送信する (agents #1140) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/107
+
 ## [v0.0.14](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.13...v0.0.14) - 2026-12-06
 
 - fix: 他サイトからの GET navigate 遷移を Board の同一 origin 検査で許可する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/108
