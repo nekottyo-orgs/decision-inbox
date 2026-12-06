@@ -1462,7 +1462,26 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
         label = f"tasks_created[{key[0]}:{key[1]}]"
         is_fault_presence_gap = bool(fault_gap and key[0] == 'fault')
         if golden_task is None:
-            add(label, None, replay_task, is_fault_gap=is_fault_presence_gap)
+            # スクラッチ DB の UUID が再生ごとに変わっても、同じ差分は同じ明細にする。
+            replay_item = dict(replay_task)
+            replay_item.pop('task_id', None)
+            if replay_item.get('kind') == app.CHECK_STAGNATION_KIND:
+                request = replay_item.get('request')
+                oldest_id = _extract_stagnation_field(request, 'oldest_task_id')
+                if (oldest_id and oldest_id not in (golden_info or {})
+                        and scratch.task_dedup_key(oldest_id) is not None):
+                    report_id = next(
+                        (source_id for source_id, scratch_id in scratch.golden_to_scratch.items()
+                         if source_id and scratch_id == oldest_id),
+                        '<oldest_task_id>',
+                    )
+                    field = f'oldest_task_id={oldest_id}'
+                    replay_item['request'] = ''.join(
+                        f'oldest_task_id={report_id}{line[len(field):]}'
+                        if line.splitlines() == [field] else line
+                        for line in request.splitlines(keepends=True)
+                    )
+            add(label, None, replay_item, is_fault_gap=is_fault_presence_gap)
             continue
         if replay_task is None:
             add(label, golden_task, None, golden_task=golden_task, is_fault_gap=is_fault_presence_gap)
