@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.20](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.19...v0.0.20) - 2026-12-07
+
+- refactor: app.py から cue_gauges.py を切り出す (agents #1142 PR3) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/121
+
 ## [v0.0.19](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.18...v0.0.19) - 2026-12-07
 
 - fix: test_m2 の fd 二重 close を直す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/119
