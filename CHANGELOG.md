@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.17](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.16...v0.0.17) - 2026-12-07
+
+- fix(check): run_check_tick の reserve を作業予算で cap する (agents #774) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/116
+
 ## [v0.0.16](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.15...v0.0.16) - 2026-12-06
 
 - fix(test): close synthetic HTTPError instances in test_otel by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/112
