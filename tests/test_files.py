@@ -9,10 +9,10 @@ import unittest.mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import FILE_LIMIT, AppError, Store, files_root, make_server, read_text_file
 from cue_tui import Desk, detail_lines, handle_key
-from test_app import HTTPTests, request_payload
+from test_app import HTTPTests, StoreTestCase, request_payload
 
 
-class FileTests(unittest.TestCase):
+class FileTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -124,7 +124,7 @@ class FileTests(unittest.TestCase):
         self.error(400, lambda: read_text_file(str(fifo), self.root))
 
 
-class FileHttpTests(unittest.TestCase):
+class FileHttpTests(StoreTestCase):
     request = HTTPTests.request
 
     def setUp(self):
@@ -164,7 +164,7 @@ class FileHttpTests(unittest.TestCase):
         self.assertEqual(self.request('POST', f"/api/decisions/{item['id']}/files/0", {})[0], 404)
 
 
-class FileTuiTests(unittest.TestCase):
+class FileTuiTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

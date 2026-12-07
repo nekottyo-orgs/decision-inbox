@@ -42,8 +42,9 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `classify` | `Store.create_post` が投稿時点の task の lane (人待ちの lane か) から分類を導く |
 | `post` と `target` | `Store.create_post` が所属記録 (`sessions` 表) の現在の担当 worker を宛先に写し、担当不在なら宛先なしで挿入 |
 | `receive` | `Store.receive_post` が `BEGIN IMMEDIATE` 内で未受領の行だけを受領済みに更新し、受領済みなら 409 で拒否 |
+| `deleteTask` / `ReferentialIntegrity` | `Store.delete_task` が 1 つの `BEGIN IMMEDIATE` トランザクション内で `tasks` と同じ `task_id` の `posts` / `check_tasks` を同時に削除し、対象 task が無ければ 404 で拒否 |
 
-前提は、SQLite の `BEGIN IMMEDIATE` が書き込みを直列化すること。投稿の本文の検査、宛先の解決、HTTP の入力検査は `tests/test_board.py` で検査する。worker inbox ファイルへの実体化は Cue の外 (Pull 配送側) の接続点で、このモデルの対象外。
+前提は、SQLite の `BEGIN IMMEDIATE` が書き込みを直列化すること。投稿の本文の検査、宛先の解決、HTTP の入力検査は `tests/test_board.py` で検査する。worker inbox ファイルへの実体化は Cue の外 (Pull 配送側) の接続点で、このモデルの対象外。また `deleteTask` は `tasks`・`posts`・`check_tasks` の参照整合性のみを対象とし、`check_tasks` テーブル未作成の旧 DB に対する存在確認や SQLite の削除件数判定は実装テストで検査する。`deleteTask` により `check_tasks` も削除されるため、削除されたタスクは `check event-keys` の照合対象からも外れる (完了済み check タスクを削除すると次回 tick で再起票されうるため、重複抑制を保つ場合は `done` のまま保持する)。さらに `Store.receive_post` に任意の `task_id` が渡された場合の照合 (不一致は 409、`id` 再利用による stale ack 防止) も `tests/test_board.py` で検査する。
 
 実装テストでは、SQLite の独立した接続から競合して claim したときの勝者、読み取りロックによる commit 待ちでの失効、commit 失敗時の元の行、再取得後の旧 token、古い停止報告、短い renew を照合する。モデルの時刻は commit 直後の照合時点で、応答の転送時間は含まない。関連ファイルの変更では、CI が上記と同じ証明と実装テストを実行する。
 
@@ -52,7 +53,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 [TaskAssignment.lean](TaskAssignment.lean) は、旧 lane・pane・machine と、指定があれば旧 run・request・kind が一致したときだけ担当を更新できることを検査する。一致後に同じ担当を指定すると、モデル上の revision も含めて行はそのままになる。担当が変わる場合も、所属と remaining は保持する。
 
-`Store.reconcile_lane` は `BEGIN IMMEDIATE` で SQLite の書き込みを直列化し、比較条件を `UPDATE` の `WHERE` に入れる。同値の確認も同じ transaction 内で行い、実装では `updated_at` を進めず既存の行を返す。実装テストでは 6 項目それぞれの不一致、空文字の比較、同じ行を観測した 2 つの CLI の競合を検査する。モデルの範囲は Cue 内の 1 行。Herdr の pane 起動・終了と一体の操作にはならない。
+`Store.reconcile_lane` は `BEGIN IMMEDIATE` で SQLite の書き込みを直列化し、比較条件を `UPDATE` の `WHERE` に入れる。同値の確認も同じ transaction 内で行い、実装では `updated_at` を進めず既存の行を返す。遷移先の `lane` が `doing` でない場合は同じ `UPDATE` で `claimedBy` / `claimedAt` (`claimed_by` / `claimed_at`) を空にし (`nonDoingReconcileClearsClaim`)、`doing` のまま更新する場合は既存の claim 情報を保持して不変条件 `WellFormed` (`lane ≠ "doing" → claimedBy = none ∧ claimedAt = none`) を保つ (`doingReconcilePreservesClaim` / `reconcilePreservesWellFormed`)。実装テストでは 6 項目それぞれの不一致、空文字の比較、同じ行を観測した 2 つの CLI の競合、`doing` から `todo` 等への遷移による claim 解除を検査する。モデルの範囲は Cue 内の 1 行。Herdr の pane 起動・終了と一体の操作にはならない。
 
 完了を照合した caller は remaining・decision_id・updated_at を同時に指定できる。Lean の revision は task の更新時刻に対応し、`decisionSettled` は紐付いた判断が完了済みか取り下げ済みであることを表す。変更前の照合値や未処理の判断で done に移せないことを検査する。実装は task を更新するたびに同じ行の更新時刻を進め、lane を書く `UPDATE` で判断の現在の状態も検査する。PR と pane の状態の確認は caller が行う。task を削除して同じ ID で再登録する操作はモデルの範囲外である。
 
@@ -60,7 +61,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 [TaskClaim.lean](TaskClaim.lean) は、依頼の claim について、todo のときだけ doing に移せること、doing の行は同じ worker でも別の worker でも二重 claim できないこと、doing の claim だけを release で todo に戻せること、完了は claim の有無によらず done へ移り claim の欄を必ず空にすることを検査する。done は終端で、claim・release・完了のどれも通らない。claim した worker と時刻は doing の間だけ保持し、release と完了で空になる。
 
-`Store.claim_task` は `BEGIN IMMEDIATE` の中で `UPDATE ... WHERE id=? AND lane='todo'` を 1 文だけ実行し、rowcount が 0 なら現在の lane を読んで競合として 409 を返す。実装テストでは、独立した 2 つの Store から同時に claim して片方だけが成功すること、失敗した claim が行を変えないこと、claim していない行の release が失敗することを検査する。`Store.release_task` は `lane='doing'` の行だけを todo に戻し、`--worker` を渡したときは `claimed_by` と照合する。`Store.reconcile_lane` が done を書くときは同じ `UPDATE` で `claimed_by` / `claimed_at` を空にするので、result を記録して done にする従来フローも claim なしでそのまま通る。
+`Store.claim_task` は `BEGIN IMMEDIATE` の中で `UPDATE ... WHERE id=? AND lane='todo'` を 1 文だけ実行し、rowcount が 0 なら現在の lane を読んで競合として 409 を返す。実装テストでは、独立した 2 つの Store から同時に claim して片方だけが成功すること、失敗した claim が行を変えないこと、claim していない行の release が失敗することを検査する。`Store.release_task` は `lane='doing'` の行だけを todo に戻し、`--worker` を渡したときは `claimed_by` と照合する。`Store.reconcile_lane` が `doing` 以外の lane (`todo` / `done` 等) を書くときは同じ `UPDATE` で `claimed_by` / `claimed_at` を空にするので、result を記録して done にする従来フローも claim なしでそのまま通る。
 
 回収は消費側の責務で、エンジンは `lane='doing'` かつ `claimed_at` が指定時刻以前の行を `Store.stale_tasks` / `Store.tasks(..., stale_seconds=...)` / `task stale` / `GET /api/tasks?stale_seconds=` で返すだけにする。時刻の比較は UTC の ISO 8601 文字列で行い、claim の時刻から一定時間を過ぎた事実だけを提供する。回収の判断、worker への連絡、再 claim はこのモデルの範囲外である。
 

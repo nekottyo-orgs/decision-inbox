@@ -37,7 +37,7 @@ from app import (
     run_check_tick,
     run_wake_pass,
 )
-from test_app import isolated_env
+from test_app import StoreTestCase, isolated_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -163,7 +163,13 @@ class FakeClock:
         self.mono += float(seconds)
 
 
-class CheckRunnerTests(unittest.TestCase):
+class CheckRunnerTests(StoreTestCase):
+    def _db_invariant_options(self):
+        # check_tasks のみを直接 INSERT して CLI の --db 指定検査を行うテストは親 tasks 行を作らない
+        if self._testMethodName == 'test_event_key_lookup_requires_explicit_db':
+            return {'ignore_orphan_check_tasks': True}
+        return {}
+
     def setUp(self):
         # 呼び出し側 shell の check-runner 系環境変数を隔離する (直接呼び出し・CLI 経由の両方)
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)

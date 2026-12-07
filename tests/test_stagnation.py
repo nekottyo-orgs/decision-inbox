@@ -18,6 +18,7 @@ from app import (
     parse_task_stagnation_config,
     run_check_tick,
 )
+from test_app import StoreTestCase
 
 
 def _git(repo, *args):
@@ -39,7 +40,7 @@ class _FakeClock:
         self.mono += float(seconds)
 
 
-class TaskStagnationTests(unittest.TestCase):
+class TaskStagnationTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

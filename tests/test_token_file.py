@@ -16,12 +16,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 from app import AppError, Store
-from test_app import claim_across_commit_wait, isolated_env, request_payload
+from test_app import StoreTestCase, claim_across_commit_wait, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class CliHookAndTokenFileTests(unittest.TestCase):
+class CliHookAndTokenFileTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -282,7 +282,7 @@ class CliHookAndTokenFileTests(unittest.TestCase):
         self.assertEqual(self.store.get(item['id'])['answer']['status'], 'processing')
 
 
-class InProcessTokenFileTests(unittest.TestCase):
+class InProcessTokenFileTests(StoreTestCase):
     """mock が要る検査。main を同じ process で呼ぶので env と --db を一時ディレクトリに閉じる"""
 
     def setUp(self):

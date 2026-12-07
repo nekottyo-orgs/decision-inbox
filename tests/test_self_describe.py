@@ -9,12 +9,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import ADD_EXAMPLE, REQUEST_FIELDS, AppError, Store, make_server, object_fields
-from test_app import isolated_env, request_payload
+from test_app import StoreTestCase, assert_db_invariants, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class SelfDescribeCliTests(unittest.TestCase):
+class SelfDescribeCliTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -107,7 +107,9 @@ class SelfDescribeUnitTests(unittest.TestCase):
                 deadline='2030-01-01T00:00:00+09:00', request_key='run/1',
                 files=[{'path': '/tmp/draft.md', 'label': '下書き'}],
                 image={'url': 'https://example.com/a.png', 'alt': '図'})
-            Store(Path(temp) / 'q.sqlite3').add(payload)
+            db_path = Path(temp) / 'q.sqlite3'
+            Store(db_path).add(payload)
+            assert_db_invariants(db_path)
             self.assertEqual(set(payload) | {'priority'}, set(REQUEST_FIELDS))
 
 
@@ -115,7 +117,9 @@ class SelfDescribeHttpTests(unittest.TestCase):
     def test_post_は不正な_json_を_error_だけで_400_にする(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        server = make_server(Path(temp.name) / 'q.sqlite3', port=0, demo=False)
+        db_path = Path(temp.name) / 'q.sqlite3'
+        server = make_server(db_path, port=0, demo=False)
+        self.addCleanup(lambda: assert_db_invariants(db_path))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 

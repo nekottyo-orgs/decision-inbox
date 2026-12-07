@@ -12,12 +12,12 @@ import unittest.mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 from app import AppError, Store
-from test_app import isolated_env, request_payload
+from test_app import StoreTestCase, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class CliPreAddTests(unittest.TestCase):
+class CliPreAddTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='pre add ')
         self.addCleanup(self.temp.cleanup)

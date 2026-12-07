@@ -9,14 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, Store
-from test_app import isolated_env, request_payload
+from test_app import StoreTestCase, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 # runs 表を足す前の release (PR 13 の merge)。旧 release の app.py がそのまま動くかを確かめる基準
 OLD_RELEASE = 'b4fde647'
 
 
-class RunTests(unittest.TestCase):
+class RunTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -12,10 +12,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, LEGACY_COLUMNS, Store, main
-from test_app import request_payload
+from test_app import StoreTestCase, request_payload
 
 
-class RecoveryTests(unittest.TestCase):
+class RecoveryTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -357,7 +357,7 @@ class RecoveryTests(unittest.TestCase):
         live.execute('PRAGMA journal_mode=WAL')
         live.execute('PRAGMA wal_autocheckpoint=0')
         item = self.answered()
-        backup = Path(self.temp.name) / 'backup.sqlite3'
+        backup = self.register_db(Path(self.temp.name) / 'backup.sqlite3')
         result = Store(self.db, readonly=True).backup(backup)
         self.assertEqual(result['backup'], str(backup))
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
@@ -406,7 +406,7 @@ class RecoveryTests(unittest.TestCase):
         stopped = cli('report', '--id', item['id'], '--token=' + cli('claim', '--worker', 'cli-worker')['token'], '--status', 'blocked', '--reason', '不要', '--next-step', 'なし')
         closed = cli('close', '--id', item['id'], '--decided-at', stopped['answer']['decided_at'], '--reported-at', stopped['answer']['reported_at'])
         self.assertEqual(closed['answer']['status'], 'completed')
-        backup = Path(self.temp.name) / 'cli-backup.sqlite3'
+        backup = self.register_db(Path(self.temp.name) / 'cli-backup.sqlite3')
         self.assertEqual(cli('backup', '--output', str(backup)), {'backup': str(backup)})
         self.assertEqual(Store(backup).get(item['id']), closed)
 

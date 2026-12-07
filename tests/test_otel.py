@@ -44,7 +44,7 @@ from app import (
     run_check_tick,
     seed_demo,
 )
-from test_app import TASK_DEFAULTS, isolated_env
+from test_app import StoreTestCase, TASK_DEFAULTS, isolated_env
 
 OTEL_ENV_KEYS = (
     'OTEL_EXPORTER_OTLP_ENDPOINT',
@@ -167,7 +167,16 @@ def _metrics_by_name(payload):
     return {m['name']: m for m in rm['scopeMetrics'][0]['metrics']}
 
 
-class OTelMetricsTests(unittest.TestCase):
+class OTelMetricsTests(StoreTestCase):
+    def _db_invariant_options(self):
+        # 以下の 2 テストは観測・復旧ロジックの境界検査のため、意図的に不変条件を満たさない行を直接 INSERT する。
+        # - test_task_gauges_exact_parity_with_collector_fixture: 孤児 check_tasks 行 (gamma-task) の wake 回収検査
+        # - test_task_gauges_zero_fill_cue_tasks_and_claimed_by: lane='done' に claimed_by が残る旧行の 0 集計検査
+        if self._testMethodName == 'test_task_gauges_exact_parity_with_collector_fixture':
+            return {'ignore_orphan_check_tasks': True}
+        if self._testMethodName == 'test_task_gauges_zero_fill_cue_tasks_and_claimed_by':
+            return {'ignore_non_doing_claims': True}
+        return {}
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
@@ -633,7 +642,7 @@ class OTelMetricsTests(unittest.TestCase):
 
         # Baseline with OTel disabled
         base_clock = _FakeClock()
-        base_db = self.root / 'base.sqlite3'
+        base_db = self.register_db(self.root / 'base.sqlite3')
         base_body, base_rc = run_check_tick(
             base_db, self.config,
             now_fn=base_clock.now, mono_fn=base_clock.monotonic,
@@ -650,7 +659,7 @@ class OTelMetricsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{closed_port}'}), \
                 _capture_stderr(err_refused):
             body_refused, rc_refused = run_check_tick(
-                self.root / 'refused.sqlite3', self.config,
+                self.register_db(self.root / 'refused.sqlite3'), self.config,
                 now_fn=clock_refused.now, mono_fn=clock_refused.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -692,7 +701,7 @@ class OTelMetricsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{hang_port}'}), \
                     _capture_stderr(err_to):
                 body_to, rc_to = run_check_tick(
-                    self.root / 'timeout.sqlite3', self.config,
+                    self.register_db(self.root / 'timeout.sqlite3'), self.config,
                     now_fn=clock_to.now, mono_fn=clock_to.monotonic,
                     deliver_fn=lambda c, t: True,
                 )
@@ -718,7 +727,7 @@ class OTelMetricsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': err_server.endpoint}), \
                 _capture_stderr(err_500):
             body_500, rc_500 = run_check_tick(
-                self.root / 'http500.sqlite3', self.config,
+                self.register_db(self.root / 'http500.sqlite3'), self.config,
                 now_fn=clock_500.now, mono_fn=clock_500.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -733,7 +742,7 @@ class OTelMetricsTests(unittest.TestCase):
                 mock.patch.object(_OTelMetricsBatch, 'build_payload', side_effect=RuntimeError('bug in payload')), \
                 _capture_stderr(err_exc):
             body_exc, rc_exc = run_check_tick(
-                self.root / 'exc.sqlite3', self.config,
+                self.register_db(self.root / 'exc.sqlite3'), self.config,
                 now_fn=clock_exc.now, mono_fn=clock_exc.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -766,7 +775,7 @@ class OTelMetricsTests(unittest.TestCase):
                 'OTEL_EXPORTER_OTLP_PROTOCOL': bad_proto,
             }), _capture_stderr(err_buf):
                 body, rc = run_check_tick(
-                    self.root / f'proto-{bad_proto.replace("/", "_")}.sqlite3',
+                    self.register_db(self.root / f'proto-{bad_proto.replace("/", "_")}.sqlite3'),
                     self.config,
                     now_fn=lambda: 1_700_000_000.0,
                     mono_fn=_FakeClock().monotonic,
@@ -2173,7 +2182,7 @@ class OTelMetricsTests(unittest.TestCase):
 
         # 1) DB missing tasks table (e.g. skipped tick against a check-only DB):
         #    must NOT emit bogus 0 gauges, while still sending cue.tick.runs and returning rc=0.
-        partial_db = self.root / 'partial.sqlite3'
+        partial_db = self.register_db(self.root / 'partial.sqlite3')
         with contextlib.closing(sqlite3.connect(partial_db)) as conn, conn:
             conn.executescript(
                 '''
@@ -2280,7 +2289,7 @@ class OTelMetricsTests(unittest.TestCase):
         clock = _FakeClock(wall=float(now_epoch), mono=100.0)
 
         def _collect_case(name, task_rows, check_task_rows):
-            db = self.root / f'{name}.sqlite3'
+            db = self.register_db(self.root / f'{name}.sqlite3')
             Store(db)
             ensure_check_schema(db)
             with contextlib.closing(sqlite3.connect(db)) as conn, conn:
@@ -2425,8 +2434,9 @@ class OTelMetricsTests(unittest.TestCase):
         )
         self.assertEqual(self._gauge_series(m_active, 'cue_tasks_claimed_by'), {(('claimed_by', 'worker-1'),): 1})
 
-        # 3) worker-1 stops claiming (lane leaves 'doing'), another done row retains claimed_by='worker-done',
-        #    and worker-2 actively claims a task -> worker-1 and worker-done emit 0 while worker-2 emits 1
+        # 3) worker-1 stops claiming via reconcile_lane (DI-3 clears claimed_by/claimed_at on non-doing),
+        #    another legacy/malformed done row retains claimed_by='worker-done',
+        #    and worker-2 actively claims a task -> worker-done emits 0 while worker-2 emits 1
         store = Store(self.db)
         store.reconcile_lane('t-beta-claim', 'human_action', machine='stopped')
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
@@ -2457,21 +2467,18 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(
             self._gauge_series(m_released, 'cue_tasks_claimed_by'),
             {
-                (('claimed_by', 'worker-1'),): 0,
                 (('claimed_by', 'worker-done'),): 0,
                 (('claimed_by', 'worker-2'),): 1,
             },
         )
 
-        # 4) All claimants stop claiming -> every known claimant still emits 0
+        # 4) All claimants stop claiming via reconcile_lane -> legacy non-doing claimant still emits 0
         store.reconcile_lane('t-beta-claim-2', 'worker', machine='handoff')
         m_all_idle = _tick()
         self.assertEqual(
             self._gauge_series(m_all_idle, 'cue_tasks_claimed_by'),
             {
-                (('claimed_by', 'worker-1'),): 0,
                 (('claimed_by', 'worker-done'),): 0,
-                (('claimed_by', 'worker-2'),): 0,
             },
         )
 
@@ -2534,7 +2541,7 @@ class OTelMetricsTests(unittest.TestCase):
             _git(repo, 'add', '.')
             _git(repo, 'commit', '-m', 'init')
 
-            db = self.root / f'db-{mode}.sqlite3'
+            db = self.register_db(self.root / f'db-{mode}.sqlite3')
             Store(db)
             ensure_check_schema(db)
             now_epoch = 2_000_000_000
