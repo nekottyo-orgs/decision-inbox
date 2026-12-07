@@ -68,12 +68,17 @@ def _sqlite_ro(db_path):
     """台帳 DB を読み取り専用で開く。存在しない場合はそのまま sqlite3 のエラーにする。"""
     resolved = Path(db_path).expanduser().resolve()
     connection = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=5.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute('PRAGMA query_only=ON')
-    connection.execute('PRAGMA busy_timeout=5000')
-    # extract の全 SELECT を同一の read transaction で読む。並行する tick / prune が
-    # 途中でコミットしても、ゴールデン内で tick / run / tasks の見える時点がずれない。
-    connection.execute('BEGIN')
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute('PRAGMA query_only=ON')
+        connection.execute('PRAGMA busy_timeout=5000')
+        # extract の全 SELECT を同一の read transaction で読む。並行する tick / prune が
+        # 途中でコミットしても、ゴールデン内で tick / run / tasks の見える時点がずれない。
+        connection.execute('BEGIN')
+    except BaseException:
+        with contextlib.suppress(Exception):
+            connection.close()
+        raise
     return connection
 
 
