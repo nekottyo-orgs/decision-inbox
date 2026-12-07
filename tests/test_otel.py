@@ -2580,12 +2580,15 @@ class OTelMetricsTests(unittest.TestCase):
         import app
         import cue_otel
 
-        # 1) _otel_warn の worker 起動と pending 増減が app facade 越しに見えること
+        # 1) _otel_warn の worker 起動/再利用と pending 増減が app facade 越しに見えること
         _otel_warn_drain()
-        with cue_otel._OTEL_WARN_COND:
-            cue_otel._OTEL_WARN_THREAD = None
-        self.assertIsNone(app._OTEL_WARN_THREAD)
         self.assertEqual(app._OTEL_WARN_PENDING, 0)
+
+        worker_before = cue_otel._OTEL_WARN_THREAD
+        sentinel = object()
+        with mock.patch.object(cue_otel, '_OTEL_WARN_THREAD', sentinel):
+            self.assertIs(app._OTEL_WARN_THREAD, sentinel)
+        self.assertIs(app._OTEL_WARN_THREAD, worker_before)
 
         warn_started = threading.Event()
         warn_release = threading.Event()
@@ -2600,6 +2603,10 @@ class OTelMetricsTests(unittest.TestCase):
             _otel_warn('facade-warn-worker-check')
             self.assertTrue(warn_started.wait(timeout=2.0))
             self.assertIsNotNone(app._OTEL_WARN_THREAD)
+            if worker_before is not None and worker_before.is_alive():
+                self.assertIs(app._OTEL_WARN_THREAD, worker_before)
+            else:
+                self.assertIsNot(app._OTEL_WARN_THREAD, worker_before)
             self.assertIs(app._OTEL_WARN_THREAD, cue_otel._OTEL_WARN_THREAD)
             self.assertEqual(app._OTEL_WARN_PENDING, 1)
             from app import _OTEL_WARN_THREAD as imported_warn_thread
