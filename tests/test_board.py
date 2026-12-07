@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import json
 from pathlib import Path
@@ -143,7 +144,7 @@ class BoardStoreTests(unittest.TestCase):
         self.assertEqual(self.store.unread(), {'posts': 0, 'decisions': 1})
 
     def test_posts_表を足しても_user_version_は_2_のまま(self):
-        with sqlite3.connect(self.db) as connection:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
             self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
             self.assertIsNotNone(connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='posts'").fetchone())
@@ -187,7 +188,7 @@ class BoardHTTPTests(unittest.TestCase):
     def test_http_checks_は登録済み_check_の設定と直近の実行を返す(self):
         Store(self.db)
         ensure_check_schema(self.db)
-        with sqlite3.connect(self.db) as connection:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
             connection.executemany(
                 '''INSERT INTO checks(
                        name, interval, command, timeout, skill, env, fault_threshold, enabled,
@@ -239,7 +240,7 @@ class BoardHTTPTests(unittest.TestCase):
     def test_http_checks_は_env_などの内部_mirror_を返さない(self):
         Store(self.db)
         ensure_check_schema(self.db)
-        with sqlite3.connect(self.db) as connection:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute(
                 '''INSERT INTO checks(
                        name, interval, command, timeout, skill, env, fault_threshold, enabled,

@@ -2488,6 +2488,27 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertEqual(fault_count_of('c_done_empty'), 1)
         self.assertEqual(fault_count_of('c_done_nonempty'), 1)
 
+    def test_sqlite_ro_closes_connection_on_init_failure(self):
+        def fail_on_pragma(sql, *_args):
+            if sql == 'PRAGMA query_only=ON':
+                raise sqlite3.OperationalError('pragma failed')
+
+        fake_conn = mock.Mock()
+        fake_conn.execute.side_effect = fail_on_pragma
+        with mock.patch.object(difftest_mod.sqlite3, 'connect', return_value=fake_conn):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'pragma failed'):
+                difftest_mod._sqlite_ro(self.db)
+        fake_conn.close.assert_called_once_with()
+
+        # close() 自体が例外を出しても元の例外を隠さない。
+        fake_conn_close_err = mock.Mock()
+        fake_conn_close_err.execute.side_effect = fail_on_pragma
+        fake_conn_close_err.close.side_effect = RuntimeError('close failed')
+        with mock.patch.object(difftest_mod.sqlite3, 'connect', return_value=fake_conn_close_err):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'pragma failed'):
+                difftest_mod._sqlite_ro(self.db)
+        fake_conn_close_err.close.assert_called_once_with()
+
 
 if __name__ == '__main__':
     unittest.main()
