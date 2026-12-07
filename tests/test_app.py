@@ -609,5 +609,104 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(len(Store(self.db).list()), 1)
 
 
+class CueStoreFacadeTests(unittest.TestCase):
+    def test_app_facade_reexports_cue_store_identically_and_avoids_app_import(self):
+        import ast
+        import app
+        import cue_store
+
+        exported_names = (
+            'FILE_LIMIT',
+            'INBOX_HEADER_LIMIT',
+            'INBOX_WAIT',
+            'MSG_NAME',
+            'MSG_REQ',
+            'MSG_STATES',
+            'MSG_WAIT',
+            'NOT_WITHDRAWN',
+            'Store',
+            '_seed_demo',
+            'canonical',
+            'inbox_messages',
+            'message_request',
+            'open_message_file',
+            'prefix_clause',
+            'read_text_file',
+            'seed_demo',
+        )
+        app_globals = set(vars(app))
+        for name in exported_names:
+            self.assertIn(name, app_globals)
+            self.assertIs(getattr(app, name), getattr(cue_store, name))
+
+        from app import (
+            FILE_LIMIT as facade_file_limit,
+            NOT_WITHDRAWN as facade_not_withdrawn,
+            Store as facade_store,
+            _seed_demo as facade__seed_demo,
+            canonical as facade_canonical,
+            inbox_messages as facade_inbox_messages,
+            message_request as facade_message_request,
+            prefix_clause as facade_prefix_clause,
+            read_text_file as facade_read_text_file,
+            seed_demo as facade_seed_demo,
+        )
+        self.assertIs(facade_file_limit, cue_store.FILE_LIMIT)
+        self.assertIs(facade_not_withdrawn, cue_store.NOT_WITHDRAWN)
+        self.assertIs(facade_store, cue_store.Store)
+        self.assertIs(facade__seed_demo, cue_store._seed_demo)
+        self.assertIs(facade_canonical, cue_store.canonical)
+        self.assertIs(facade_inbox_messages, cue_store.inbox_messages)
+        self.assertIs(facade_message_request, cue_store.message_request)
+        self.assertIs(facade_prefix_clause, cue_store.prefix_clause)
+        self.assertIs(facade_read_text_file, cue_store.read_text_file)
+        self.assertIs(facade_seed_demo, cue_store.seed_demo)
+
+        # cue_store must not import app (avoid circular imports); verify both AST and standalone import.
+        tree = ast.parse((ROOT / 'cue_store.py').read_text(encoding='utf-8'))
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split('.')[0])
+        self.assertNotIn('app', imported_modules)
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                'import sys, cue_store; assert "app" not in sys.modules',
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cue_store_standalone_roundtrip_without_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'standalone.sqlite3'
+            code = (
+                'import sys; '
+                'import cue_store; '
+                'assert "app" not in sys.modules; '
+                f's = cue_store.Store({str(db_path)!r}); '
+                'cue_store.seed_demo(s); '
+                'assert len(s.list()) == 4; '
+                'assert len(s.tasks()) == 2; '
+                'assert "app" not in sys.modules'
+            )
+            probe = subprocess.run(
+                [sys.executable, '-c', code],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

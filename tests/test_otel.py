@@ -1250,7 +1250,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertIn('cue.tasks.created', metrics)
 
         # seed_demo 途中で例外が起きても suppress フラグが復帰すること
-        with mock.patch('app._seed_demo', side_effect=RuntimeError('seed failed')):
+        with mock.patch('cue_store._seed_demo', side_effect=RuntimeError('seed failed')):
             with self.assertRaises(RuntimeError):
                 seed_demo(store)
         self.assertFalse(store.suppress_task_created_otel)

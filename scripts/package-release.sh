@@ -15,6 +15,7 @@ files=(
   cue_gauges.py
   cue_model.py
   cue_otel.py
+  cue_store.py
   cue_tui.py
   cue-core-adapter
   assets/demo-flow.svg
