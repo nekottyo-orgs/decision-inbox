@@ -18,7 +18,7 @@ from test_app import request_payload
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER = ROOT / 'scripts/update-release.py'
 FILES = (
-    'app.py', 'cue_model.py', 'cue_otel.py', 'cue_tui.py', 'cue-core-adapter', 'assets/demo-flow.svg',
+    'app.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_tui.py', 'cue-core-adapter', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
     'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
 )
