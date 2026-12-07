@@ -282,8 +282,30 @@ impl<'de> Deserialize<'de> for TimedOut {
 
 const MAX_CONFIG_JSON_DEPTH: usize = 128;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawConfigParseError {
+    NonFiniteNumber(String),
+    RecursionLimitExceeded(String),
+    InvalidRequest(String),
+}
+
+fn parse_finite_f64_token(
+    token: &str,
+    parse_err_msg: &str,
+) -> Result<ConfigValue, RawConfigParseError> {
+    let parsed: f64 = token
+        .parse()
+        .map_err(|_| RawConfigParseError::InvalidRequest(parse_err_msg.to_string()))?;
+    if !parsed.is_finite() {
+        return Err(RawConfigParseError::NonFiniteNumber(
+            "number must be finite".into(),
+        ));
+    }
+    Ok(ConfigValue::Float(parsed))
+}
+
 /// Classify a raw JSON number token strictly per RFC 8259 without `deserialize_any`.
-fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
+fn parse_config_number(token: &str) -> Result<ConfigValue, RawConfigParseError> {
     let bytes = token.as_bytes();
     let mut i = 0;
 
@@ -295,7 +317,9 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
         Some(b'0') => {
             i += 1;
             if matches!(bytes.get(i), Some(b'0'..=b'9')) {
-                return Err("leading zero in JSON number".into());
+                return Err(RawConfigParseError::InvalidRequest(
+                    "leading zero in JSON number".into(),
+                ));
             }
         }
         Some(b'1'..=b'9') => {
@@ -304,7 +328,11 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
                 i += 1;
             }
         }
-        _ => return Err("invalid JSON number".into()),
+        _ => {
+            return Err(RawConfigParseError::InvalidRequest(
+                "invalid JSON number".into(),
+            ));
+        }
     }
 
     let mut is_float = false;
@@ -312,7 +340,9 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
         is_float = true;
         i += 1;
         if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
-            return Err("missing fractional digits in JSON number".into());
+            return Err(RawConfigParseError::InvalidRequest(
+                "missing fractional digits in JSON number".into(),
+            ));
         }
         while matches!(bytes.get(i), Some(b'0'..=b'9')) {
             i += 1;
@@ -326,7 +356,9 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
             i += 1;
         }
         if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
-            return Err("missing exponent digits in JSON number".into());
+            return Err(RawConfigParseError::InvalidRequest(
+                "missing exponent digits in JSON number".into(),
+            ));
         }
         while matches!(bytes.get(i), Some(b'0'..=b'9')) {
             i += 1;
@@ -334,17 +366,13 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
     }
 
     if i != bytes.len() {
-        return Err("trailing characters in JSON number".into());
+        return Err(RawConfigParseError::InvalidRequest(
+            "trailing characters in JSON number".into(),
+        ));
     }
 
     if is_float {
-        let parsed: f64 = token
-            .parse()
-            .map_err(|_| "invalid float literal".to_string())?;
-        if !parsed.is_finite() {
-            return Err("number must be finite".into());
-        }
-        Ok(ConfigValue::Float(parsed))
+        parse_finite_f64_token(token, "invalid float literal")
     } else if token == "-0" || token == "0" {
         Ok(ConfigValue::Int(0))
     } else if let Ok(v) = token.parse::<i64>() {
@@ -354,13 +382,7 @@ fn parse_config_number(token: &str) -> Result<ConfigValue, String> {
     } else {
         // Integers outside `i64::MIN..=u64::MAX` behave like Python `float(n)`:
         // rejected as non-int for integer fields and finite-checked for float fields.
-        let parsed: f64 = token
-            .parse()
-            .map_err(|_| "invalid integer literal".to_string())?;
-        if !parsed.is_finite() {
-            return Err("number must be finite".into());
-        }
-        Ok(ConfigValue::Float(parsed))
+        parse_finite_f64_token(token, "invalid integer literal")
     }
 }
 
@@ -392,7 +414,17 @@ impl<'a> JsonConfigParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Result<ConfigValue, String> {
+    fn enter_container(&mut self) -> Result<(), RawConfigParseError> {
+        if self.depth >= MAX_CONFIG_JSON_DEPTH {
+            return Err(RawConfigParseError::RecursionLimitExceeded(
+                "recursion limit exceeded".into(),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn parse_value(&mut self) -> Result<ConfigValue, RawConfigParseError> {
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
@@ -411,13 +443,15 @@ impl<'a> JsonConfigParser<'a> {
                 Ok(ConfigValue::Null)
             }
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err("unexpected token in config JSON".into()),
+            _ => Err(RawConfigParseError::InvalidRequest(
+                "unexpected token in config JSON".into(),
+            )),
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<String, RawConfigParseError> {
         if self.peek() != Some(b'"') {
-            return Err("expected string".into());
+            return Err(RawConfigParseError::InvalidRequest("expected string".into()));
         }
         let start = self.pos;
         let mut i = start + 1;
@@ -426,22 +460,28 @@ impl<'a> JsonConfigParser<'a> {
                 b'\\' => {
                     i += 2;
                     if i > self.bytes.len() {
-                        return Err("unterminated escape in JSON string".into());
+                        return Err(RawConfigParseError::InvalidRequest(
+                            "unterminated escape in JSON string".into(),
+                        ));
                     }
                 }
                 b'"' => {
-                    let slice = std::str::from_utf8(&self.bytes[start..=i])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let slice = std::str::from_utf8(&self.bytes[start..=i]).map_err(|_| {
+                        RawConfigParseError::InvalidRequest("invalid UTF-8 in JSON string".into())
+                    })?;
                     self.pos = i + 1;
-                    return serde_json::from_str::<String>(slice).map_err(|e| e.to_string());
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| RawConfigParseError::InvalidRequest(e.to_string()));
                 }
                 _ => i += 1,
             }
         }
-        Err("unterminated JSON string".into())
+        Err(RawConfigParseError::InvalidRequest(
+            "unterminated JSON string".into(),
+        ))
     }
 
-    fn parse_number(&mut self) -> Result<ConfigValue, String> {
+    fn parse_number(&mut self) -> Result<ConfigValue, RawConfigParseError> {
         let start = self.pos;
         while matches!(
             self.peek(),
@@ -449,16 +489,14 @@ impl<'a> JsonConfigParser<'a> {
         ) {
             self.pos += 1;
         }
-        let token = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        let token = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+            RawConfigParseError::InvalidRequest("invalid UTF-8 in JSON number".into())
+        })?;
         parse_config_number(token)
     }
 
-    fn parse_array(&mut self) -> Result<ConfigValue, String> {
-        if self.depth >= MAX_CONFIG_JSON_DEPTH {
-            return Err("recursion limit exceeded".into());
-        }
-        self.depth += 1;
+    fn parse_array(&mut self) -> Result<ConfigValue, RawConfigParseError> {
+        self.enter_container()?;
         self.pos += 1;
         self.skip_ws();
         let mut items = Vec::new();
@@ -476,18 +514,19 @@ impl<'a> JsonConfigParser<'a> {
                     self.pos += 1;
                     break Ok(ConfigValue::Array(items));
                 }
-                _ => break Err("expected ',' or ']' in JSON array".into()),
+                _ => {
+                    break Err(RawConfigParseError::InvalidRequest(
+                        "expected ',' or ']' in JSON array".into(),
+                    ));
+                }
             }
         };
         self.depth -= 1;
         result
     }
 
-    fn parse_object(&mut self) -> Result<ConfigValue, String> {
-        if self.depth >= MAX_CONFIG_JSON_DEPTH {
-            return Err("recursion limit exceeded".into());
-        }
-        self.depth += 1;
+    fn parse_object(&mut self) -> Result<ConfigValue, RawConfigParseError> {
+        self.enter_container()?;
         self.pos += 1;
         self.skip_ws();
         let mut table = BTreeMap::new();
@@ -501,12 +540,16 @@ impl<'a> JsonConfigParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                break Err("expected ':' in JSON object".into());
+                break Err(RawConfigParseError::InvalidRequest(
+                    "expected ':' in JSON object".into(),
+                ));
             }
             self.pos += 1;
             let val = self.parse_value()?;
             if table.insert(key.clone(), val).is_some() {
-                break Err(format!("duplicate key {key:?}"));
+                break Err(RawConfigParseError::InvalidRequest(format!(
+                    "duplicate key {key:?}"
+                )));
             }
             self.skip_ws();
             match self.peek() {
@@ -515,7 +558,11 @@ impl<'a> JsonConfigParser<'a> {
                     self.pos += 1;
                     break Ok(ConfigValue::Table(table));
                 }
-                _ => break Err("expected ',' or '}' in JSON object".into()),
+                _ => {
+                    break Err(RawConfigParseError::InvalidRequest(
+                        "expected ',' or '}' in JSON object".into(),
+                    ));
+                }
             }
         };
         self.depth -= 1;
@@ -525,12 +572,14 @@ impl<'a> JsonConfigParser<'a> {
 
 /// Parse a validated raw JSON slice into `ConfigValue` without `arbitrary_precision`'s
 /// `deserialize_any` `$serde_json::private::Number` coercion.
-fn parse_raw_config_value(raw: &str) -> Result<ConfigValue, String> {
+fn parse_raw_config_value(raw: &str) -> Result<ConfigValue, RawConfigParseError> {
     let mut parser = JsonConfigParser::new(raw);
     let value = parser.parse_value()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
-        return Err("trailing characters in config JSON".into());
+        return Err(RawConfigParseError::InvalidRequest(
+            "trailing characters in config JSON".into(),
+        ));
     }
     Ok(value)
 }
@@ -1622,11 +1671,36 @@ fn map_commit_error(error: CommitError) -> AdapterError {
     AdapterError::new(error.code(), error.to_string())
 }
 
+fn validate_config_error_json(code: &str, message: &str) -> Value {
+    json!({
+        "ok": true,
+        "op": "validate_config",
+        "valid": false,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+}
+
 fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
     let request: ValidateConfigRequest =
         serde_json::from_str(input).map_err(AdapterError::invalid_request)?;
-    let config = parse_raw_config_value(request.config.get())
-        .map_err(|message| AdapterError::new("invalid_request", message))?;
+    let config = match parse_raw_config_value(request.config.get()) {
+        Ok(config) => config,
+        Err(RawConfigParseError::NonFiniteNumber(message)) => {
+            return Ok(validate_config_error_json("non_finite_number", &message));
+        }
+        Err(RawConfigParseError::RecursionLimitExceeded(message)) => {
+            return Ok(validate_config_error_json(
+                "recursion_limit_exceeded",
+                &message,
+            ));
+        }
+        Err(RawConfigParseError::InvalidRequest(message)) => {
+            return Err(AdapterError::new("invalid_request", message));
+        }
+    };
     let ctx = CommandResolutionContext {
         checkout_root: request.command_context.checkout_root,
         resolved_commands: request
@@ -1677,15 +1751,7 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
                 "c12": validated.core_engine.c12,
             },
         })),
-        Err(error) => Ok(json!({
-            "ok": true,
-            "op": "validate_config",
-            "valid": false,
-            "error": {
-                "code": error.code(),
-                "message": error.to_string(),
-            },
-        })),
+        Err(error) => Ok(validate_config_error_json(error.code(), &error.to_string())),
     }
 }
 
@@ -3200,9 +3266,14 @@ mod tests {
         let dup_resolved = r#"{"op":"validate_config","config":{"checks":[]},"command_context":{"checkout_root":"/repo","resolved_commands":{"a":{"real_path":"/repo/a","is_file":true},"a":{"real_path":"/repo/a","is_file":true}}}}"#;
         assert_eq!(run_str(dup_resolved).unwrap_err().code, "invalid_request");
 
-        // Non-finite 1e400 and missing command_context are rejected as invalid_request.
+        // Non-finite 1e400 inside config returns valid=false (`non_finite_number`),
+        // while missing command_context stays invalid_request.
         let inf_timeout = r#"{"op":"validate_config","config":{"checks":[{"name":"c1","interval":60,"command":"scripts/ok.sh","timeout":1e400,"skill":"s1"}]},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
-        assert_eq!(run_str(inf_timeout).unwrap_err().code, "invalid_request");
+        let inf_resp = run_str(inf_timeout).unwrap();
+        assert_eq!(inf_resp["ok"], true);
+        assert_eq!(inf_resp["op"], "validate_config");
+        assert_eq!(inf_resp["valid"], false);
+        assert_eq!(inf_resp["error"]["code"], "non_finite_number");
 
         let missing_ctx = r#"{"op":"validate_config","config":{"checks":[]}}"#;
         assert_eq!(run_str(missing_ctx).unwrap_err().code, "invalid_request");
@@ -3500,6 +3571,93 @@ mod tests {
             env_resp["checks"][0]["env"]["$serde_json::private::Number"],
             "10.5"
         );
+    }
+
+    #[test]
+    fn adapter_validate_config_classifies_config_parse_failures_without_affecting_other_ops() {
+        let ctx_json = r#"{"checkout_root":"/repo","resolved_commands":{"scripts/ok.sh":{"real_path":"/repo/scripts/ok.sh","is_file":true}}}"#;
+
+        // 1. Huge non-finite integer literals (10**400, -10**400) inside config return valid=false.
+        let huge_pos = format!("1{}", "0".repeat(400));
+        let huge_neg = format!("-1{}", "0".repeat(400));
+        for huge in [&huge_pos, &huge_neg] {
+            let req = format!(
+                r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":{huge},"command":"scripts/ok.sh","timeout":10,"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+            );
+            match execute_reader(req.as_bytes()) {
+                CliOutcome::Ok(resp) => {
+                    assert_eq!(resp["ok"], true);
+                    assert_eq!(resp["op"], "validate_config");
+                    assert_eq!(resp["valid"], false);
+                    assert_eq!(resp["error"]["code"], "non_finite_number");
+                }
+                other => panic!("expected Ok(valid=false) for interval={huge}, got {other:?}"),
+            }
+        }
+
+        // 2. Large finite integers (10**18, 10**30) remain valid=true.
+        for (finite_int, expected_f64) in [
+            ("1000000000000000000", 1e18_f64),
+            ("1000000000000000000000000000000", 1e30_f64),
+        ] {
+            let req = format!(
+                r#"{{"op":"validate_config","config":{{"checks":[{{"name":"c1","interval":{finite_int},"command":"scripts/ok.sh","timeout":10,"skill":"s1"}}]}},"command_context":{ctx_json}}}"#
+            );
+            let resp = run_str(&req).unwrap();
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["valid"], true);
+            assert_eq!(resp["checks"][0]["interval"], expected_f64);
+        }
+
+        // 3. Deeply nested unknown keys (200 levels) and exact MAX_CONFIG_JSON_DEPTH (128) boundary.
+        let make_nested_req = |depth: usize| -> String {
+            let mut inner = String::from(r#""leaf""#);
+            for _ in 0..depth {
+                inner = format!(r#"{{"k":{inner}}}"#);
+            }
+            format!(
+                r#"{{"op":"validate_config","config":{{"checks":[],"extra":{inner}}},"command_context":{ctx_json}}}"#
+            )
+        };
+
+        // Total depth 128 (root config=1 + 127 nested objects) passes parser and hits policy unknown_top_level_key.
+        match execute_reader(make_nested_req(MAX_CONFIG_JSON_DEPTH - 1).as_bytes()) {
+            CliOutcome::Ok(resp) => {
+                assert_eq!(resp["ok"], true);
+                assert_eq!(resp["op"], "validate_config");
+                assert_eq!(resp["valid"], false);
+                assert_eq!(resp["error"]["code"], "unknown_top_level_key");
+            }
+            other => panic!("expected Ok(unknown_top_level_key) at boundary, got {other:?}"),
+        }
+
+        // Total depth 129 (root config=1 + 128 nested objects) and 200 levels hit recursion_limit_exceeded.
+        for depth in [MAX_CONFIG_JSON_DEPTH, 200] {
+            match execute_reader(make_nested_req(depth).as_bytes()) {
+                CliOutcome::Ok(resp) => {
+                    assert_eq!(resp["ok"], true);
+                    assert_eq!(resp["op"], "validate_config");
+                    assert_eq!(resp["valid"], false);
+                    assert_eq!(resp["error"]["code"], "recursion_limit_exceeded");
+                }
+                other => panic!("expected Ok(recursion_limit_exceeded) at depth {depth}, got {other:?}"),
+            }
+        }
+
+        // 4. Other ops still fail with invalid_request (AdapterErr) for non-finite numbers and deep nesting.
+        let other_bad_cases = [
+            format!(r#"{{"op":"due_info","tick_started_ts":{huge_pos},"row":{{"interval":300}}}}"#),
+            format!(r#"{{"op":"select_due","tick_started_ts":1000.0,"checks":[{{"name":"a","interval":{huge_pos}}}]}}"#),
+            format!(r#"{{"op":"plan_mirror_sync","existing":[],"checks":[{{"name":"c1","interval":{huge_pos},"command":"[\"scripts/ok.sh\"]","command_identity":"[\"/repo/scripts/ok.sh\"]","argv":["/repo/scripts/ok.sh"],"timeout":10,"skill":"s1","env":{{}},"fault_threshold":3,"enabled":true,"toml_order":0}}]}}"#),
+            format!(r#"{{"op":"detect_stagnation","config":{{"enabled":true,"threshold_seconds":7200}},"now_ts":{huge_pos},"candidates":[],"open_notice":null,"last_done_at":null}}"#),
+            format!(r#"{{"op":"wake_evaluate_pass","candidates":[],"outcomes":[],"item_timeout_sec":{huge_pos},"cb_limit":2}}"#),
+        ];
+        for raw in other_bad_cases {
+            match execute_reader(raw.as_bytes()) {
+                CliOutcome::AdapterErr(err) => assert_eq!(err.code, "invalid_request", "raw={raw}"),
+                other => panic!("expected AdapterErr(invalid_request) for {raw}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
