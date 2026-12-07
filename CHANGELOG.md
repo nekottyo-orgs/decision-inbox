@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.23](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.22...v0.0.23) - 2026-12-07
+
+- wake_prepare の失敗を wake_failed に計上する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/128
+
 ## [v0.0.22](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.21...v0.0.22) - 2026-12-07
 
 - fix(store): delete_task の関連行削除と reconcile_lane の claim 解除・DB 不変条件検査を追加 (agents #1187) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/124
