@@ -3671,7 +3671,13 @@ def run_wake_pass(
                         local_recovery_done = True
                     if failure_reasons_out is not None:
                         failure_reasons_out.append(f'wake_prepare: {adapter_error}')
-                    return set(), True, 0
+                    # wake_prepare が失敗したら配送は 1 件も試行していない。
+                    # wake_evaluate_pass と同じ番兵でパス失敗を failed_ids にも残し、
+                    # 呼び出し側の wake_failed 集計から監視できるようにする。
+                    failed_ids = {'__wake_prepare__'}
+                    if failed_ids_out is not None:
+                        failed_ids_out.update(failed_ids)
+                    return failed_ids, True, 0
 
                 if not local_recovery_done:
                     for tid in recovery_ids:

@@ -1234,7 +1234,7 @@ elif op == 'select_prune_targets':
         self.assertIn('wake_plan_delivery', ops)
         self.assertIn('wake_evaluate_pass', ops)
 
-        # 2. Failure in wake_prepare -> pass-level failure (wake_failed=0, truncated warning logged, no delivery, tick completes ok)
+        # 2. Failure in wake_prepare -> pass-level failure counted in wake_failed, no delivery, tick completes ok
         clock.advance(120)
         self.wake_log.unlink(missing_ok=True)
         self.stub_log.unlink(missing_ok=True)
@@ -1246,7 +1246,7 @@ elif op == 'select_prune_targets':
                 now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=True,
             )
         self.assertEqual((rc_fail, body_fail['status']), (0, 'ok'))
-        self.assertEqual(body_fail['wake_failed'], 0)
+        self.assertGreaterEqual(body_fail['wake_failed'], 1)
         self.assertIn('warning: check tick wake issue', err_buf.getvalue())
         self.assertIn('wake_prepare', err_buf.getvalue())
         self.assertFalse(self.wake_log.exists())
@@ -1381,6 +1381,95 @@ elif op == 'select_prune_targets':
         )
         second_wake_count = len([l for l in self.wake_log.read_text(encoding='utf-8').splitlines() if l.strip()])
         self.assertEqual(second_wake_count, first_wake_count)
+
+    def test_f2_wake_prepare_failure_records_sentinel_and_counts_wake_failed(self):
+        self._commit_config(
+            '[core_engine]\nc11 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\necho \'{"key":"k1","title":"t1","body":"b1"}\'\n'},
+        )
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
+                   VALUES('t-prep-fail', 'title', 'req', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'done')'''
+            )
+            conn.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
+                   VALUES('t-prep-fail', 'c1', 'event', 'k-prep-fail', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')'''
+            )
+        self.wake_log.unlink(missing_ok=True)
+        self._install_stub(fail_op='wake_prepare')
+        clock = FakeClock()
+        failed_ids_out = set()
+        failure_reasons = []
+        failed_ids, truncated, attempted = app.run_wake_pass(
+            self.db,
+            now_iso_fn=lambda: app._iso_utc(clock.now()),
+            mono_fn=clock.monotonic,
+            run_inbox_bin=str(self.run_inbox),
+            failed_ids_out=failed_ids_out,
+            failure_reasons_out=failure_reasons,
+            engine='rust',
+        )
+        self.assertEqual(failed_ids, {'__wake_prepare__'})
+        self.assertEqual(failed_ids_out, {'__wake_prepare__'})
+        self.assertTrue(truncated)
+        self.assertEqual(attempted, 0)
+        self.assertEqual(len(failure_reasons), 1)
+        self.assertIn('wake_prepare', failure_reasons[0])
+        self.assertFalse(self.wake_log.exists())
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            needs_wake, notified_at, last_attempt = conn.execute(
+                "SELECT needs_wake, notified_at, last_wake_attempt_at FROM check_tasks WHERE task_id='t-prep-fail'"
+            ).fetchone()
+        self.assertEqual((needs_wake, notified_at, last_attempt), (1, None, None))
+
+        # run_check_tick の集計でも同じ番兵が wake_failed に計上される
+        self._install_stub(fail_op='wake_prepare')
+        with contextlib.redirect_stderr(io.StringIO()):
+            body, rc = app.run_check_tick(
+                self.db, self.config, run_inbox_bin=str(self.run_inbox),
+                now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=True,
+            )
+        self.assertEqual((rc, body['status']), (0, 'ok'))
+        self.assertEqual(body['wake_failed'], 1)
+        self.assertFalse(self.wake_log.exists())
+
+    def test_f2_wake_prepare_success_keeps_failed_ids_empty(self):
+        app.ensure_check_schema(self.db)
+        self._install_stub()
+        clock = FakeClock()
+        # needs_wake=0: nothing to wake, no failure recorded
+        failed_ids, truncated, attempted = app.run_wake_pass(
+            self.db,
+            now_iso_fn=lambda: app._iso_utc(clock.now()),
+            mono_fn=clock.monotonic,
+            run_inbox_bin=str(self.run_inbox),
+            engine='rust',
+        )
+        self.assertEqual(failed_ids, set())
+        self.assertFalse(truncated)
+        self.assertEqual(attempted, 0)
+        # wake_prepare 成功時も failed_ids に何も入らない
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
+                   VALUES('t-prep-ok', 'title', 'req', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'done')'''
+            )
+            conn.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
+                   VALUES('t-prep-ok', 'c1', 'event', 'k-prep-ok', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')'''
+            )
+        failed_ids, truncated, attempted = app.run_wake_pass(
+            self.db,
+            now_iso_fn=lambda: app._iso_utc(clock.now()),
+            mono_fn=clock.monotonic,
+            run_inbox_bin=str(self.run_inbox),
+            engine='rust',
+        )
+        self.assertEqual(failed_ids, set())
+        self.assertFalse(truncated)
+        self.assertEqual(attempted, 1)
 
     def test_f2_wake_stops_on_db_contention_after_delivery_write(self):
         app.ensure_check_schema(self.db)
@@ -2642,8 +2731,8 @@ elif op == 'finalize_tick':
                     failure_reasons_out=reasons_out,
                     engine='rust',
                 )
-            self.assertEqual(res, (set(), True, 0))
-            self.assertEqual(failed_out, set())
+            self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
+            self.assertEqual(failed_out, {'__wake_prepare__'})
             self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
             with contextlib.closing(sqlite3.connect(self.db)) as conn:
                 nw = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
@@ -2667,8 +2756,8 @@ elif op == 'finalize_tick':
                 failure_reasons_out=reasons_out2,
                 engine='rust',
             )
-        self.assertEqual(res2, (set(), True, 0))
-        self.assertEqual(failed_out2, set())
+        self.assertEqual(res2, ({'__wake_prepare__'}, True, 0))
+        self.assertEqual(failed_out2, {'__wake_prepare__'})
         self.assertTrue(any('wake_prepare:' in r for r in reasons_out2))
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0], 0)
@@ -3387,6 +3476,7 @@ elif op == 'finalize_tick':
             with self.subTest(case=label):
                 seed()
                 delivered = []
+                failed_out = set()
                 reasons = []
                 prep_resp = {
                     'ok': True,
@@ -3404,11 +3494,13 @@ elif op == 'finalize_tick':
                     now_iso_fn=lambda: app._iso_utc(clock.now()),
                     mono_fn=clock.monotonic,
                     deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+                    failed_ids_out=failed_out,
                     failure_reasons_out=reasons,
                     engine='rust',
                 )
                 self.assertEqual(delivered, [], msg=f'{label}: must not deliver invalid candidate')
-                self.assertEqual(res, (set(), True, 0))
+                self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
+                self.assertEqual(failed_out, {'__wake_prepare__'})
                 self.assertTrue(any('wake_prepare:' in r for r in reasons))
                 with contextlib.closing(sqlite3.connect(self.db)) as conn:
                     rows = {r[0]: (r[1], r[2], r[3]) for r in conn.execute('SELECT task_id, needs_wake, notified_at, last_wake_attempt_at FROM check_tasks')}
@@ -3479,6 +3571,7 @@ elif op == 'finalize_tick':
             with self.subTest(case=label):
                 seed()
                 delivered = []
+                failed_out = set()
                 reasons = []
                 self._install_stub(custom_handlers={
                     'wake_prepare': {
@@ -3496,11 +3589,13 @@ elif op == 'finalize_tick':
                     mono_fn=clock.monotonic,
                     skip_task_ids=skip_ids,
                     deliver_fn=lambda c, t: (delivered.append(c['task_id']) or True, ''),
+                    failed_ids_out=failed_out,
                     failure_reasons_out=reasons,
                     engine='rust',
                 )
                 self.assertEqual(delivered, [], msg=f'{label}: must not deliver invalid candidate list')
-                self.assertEqual(res, (set(), True, 0))
+                self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
+                self.assertEqual(failed_out, {'__wake_prepare__'})
                 self.assertTrue(any('wake_prepare:' in r for r in reasons))
                 with contextlib.closing(sqlite3.connect(self.db)) as conn:
                     rows = {r[0]: (r[1], r[2]) for r in conn.execute('SELECT task_id, needs_wake, notified_at FROM check_tasks')}
@@ -4703,7 +4798,7 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             nw2 = dict(conn.execute('SELECT task_id, needs_wake FROM check_tasks').fetchall())
         self.assertEqual(nw2, {'t-done': 0, 't-todo': 1})
 
-    def test_m7_wake_prepare_failure_leaves_failed_empty_and_allows_end_pass_delivery(self):
+    def test_m7_wake_prepare_failure_counts_wake_failed_and_allows_end_pass_delivery(self):
         self._commit_config(
             '[core_engine]\nc11 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
@@ -4740,9 +4835,10 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         self.assertEqual((rc, body['status']), (0, 'ok'))
         self.assertEqual(prep_calls[0], 2)
         self.assertEqual(delivered, ['t-m7'])
-        self.assertEqual(body['wake_failed'], 0)
+        self.assertEqual(body['wake_failed'], 1)
         self.assertEqual(body['unnotified_tasks'], 0)
         self.assertIn('wake_prepare:', err_buf.getvalue())
+        self.assertIn('warning: check tick wake issue (wake_failed=1, truncated=True, unnotified=0)', err_buf.getvalue())
 
     def test_m8_check_event_keys_rust_accepts_iterator_input(self):
         app.ensure_check_schema(self.db)
