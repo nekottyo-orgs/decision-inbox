@@ -62,7 +62,7 @@ jobs:
           # 上流の git diff が SIGPIPE で失敗して pipefail により全体が失敗する（変更ファイルが
           # 多い PR ほど一致していても relevant=false になる）ため使わない。
           # 単独ファイル名は行全体の完全一致、ディレクトリは prefix で判定する。
-          if grep -Eq '^(app\.py|cue_model\.py|API\.md|scripts/update-release\.py|\.github/workflows/claim-verification\.yml)$|^(proofs/|tests/|core-rs/)' <<< "$changed"; then
+          if grep -Eq '^(app\.py|cue_model\.py|cue_otel\.py|API\.md|scripts/update-release\.py|\.github/workflows/claim-verification\.yml)$|^(proofs/|tests/|core-rs/)' <<< "$changed"; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
           else
             echo "relevant=false" >> "$GITHUB_OUTPUT"

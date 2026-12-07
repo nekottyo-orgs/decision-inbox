@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import cue_otel  # noqa: E402
 import app  # noqa: E402
 
 SUPPORTED_OPS = (
@@ -1182,7 +1183,7 @@ def _eval_finalize_tick(inp, env):
                 yield conn
 
         stderr_buf = io.StringIO()
-        with mock.patch.object(app, '_otel_metrics_from_env', return_value=otel_batch), \
+        with mock.patch.object(cue_otel, '_otel_metrics_from_env', return_value=otel_batch), \
                 mock.patch.object(app, 'load_core_engine_config', return_value=app.default_core_engine_config()), \
                 mock.patch.object(app, 'run_wake_pass', side_effect=fake_wake_pass), \
                 mock.patch.object(app, 'load_and_validate_checks_config', side_effect=fake_load_config), \

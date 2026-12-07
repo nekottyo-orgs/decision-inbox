@@ -953,7 +953,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(server.requests, [])
 
     def test_export_in_flight_guard_skips_while_previous_export_is_running(self):
-        import app as app_module
+        import cue_otel as app_module
 
         # 前のテストが残した export thread があれば終わるまで待つ (状態を clean にしてから始める)
         wait_until = time.monotonic() + 5.0
@@ -1003,7 +1003,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertEqual(post_mock.call_count, 2)
 
     def test_export_skip_warning_throttle_and_episode_reset(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1061,7 +1061,7 @@ class OTelMetricsTests(unittest.TestCase):
             holder['release'].set()
 
     def test_export_thread_start_failure_resets_in_flight_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1081,7 +1081,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertFalse(app_module._OTEL_EXPORT_IN_FLIGHT)
 
     def test_export_thread_constructor_failure_resets_in_flight_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while app_module._OTEL_EXPORT_IN_FLIGHT and time.monotonic() < wait_until:
@@ -1164,7 +1164,7 @@ class OTelMetricsTests(unittest.TestCase):
         with contextlib.closing(urllib.error.HTTPError(
             'http://127.0.0.1:4318/v1/metrics', 500, 'Server\nwarning: forged', {}, None,
         )) as nl_error, \
-                mock.patch('app._post_otlp_json', side_effect=nl_error), \
+                mock.patch('cue_otel._post_otlp_json', side_effect=nl_error), \
                 mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}), \
                 _capture_stderr(err_http_nl):
             Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-reason-nl', 'title': 'Reason NL'})
@@ -1256,7 +1256,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertFalse(store.suppress_task_created_otel)
 
     def test_stale_in_flight_export_is_force_released_with_generation_guard(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1391,7 +1391,7 @@ class OTelMetricsTests(unittest.TestCase):
 
         # flush / add_task 経路でもトークン入り URL が警告に出ないこと
         err_buf = io.StringIO()
-        with mock.patch('app._post_otlp_json', side_effect=urllib.error.URLError(f'unreachable {metrics_url}')), \
+        with mock.patch('cue_otel._post_otlp_json', side_effect=urllib.error.URLError(f'unreachable {metrics_url}')), \
                 mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': base_endpoint}), \
                 _capture_stderr(err_buf):
             task = Store(self.db).add_task({**TASK_DEFAULTS, 'id': 't-scrub', 'title': 'Scrub'})
@@ -1490,7 +1490,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertNotIn('tok_secret', warn_text)
 
     def test_otel_warn_does_not_block_caller_on_stderr_backpressure(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1631,7 +1631,7 @@ class OTelMetricsTests(unittest.TestCase):
             os.close(r_fd)
 
     def test_otel_warn_fd_partial_write_and_blocking_io_are_fail_open(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1651,7 +1651,7 @@ class OTelMetricsTests(unittest.TestCase):
                 return 3
             raise BlockingIOError(11, 'Resource temporarily unavailable')
 
-        with mock.patch('app.os.write', side_effect=partial_then_block), \
+        with mock.patch('cue_otel.os.write', side_effect=partial_then_block), \
                 mock.patch('sys.stderr', _FdStderr()):
             _otel_warn('partial-then-eagain')
             _otel_warn_drain(timeout=2.0)
@@ -1661,7 +1661,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(app_module._OTEL_WARN_PENDING, 0)
 
     def test_otel_warn_survives_runtime_error_restarts_when_full_and_rolls_back_base_exception(self):
-        import app as app_module
+        import cue_otel as app_module
 
         _otel_warn_drain()
 
@@ -1732,7 +1732,7 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertIn('after-base-exc', recover_buf.getvalue())
 
     def test_export_stale_release_caps_live_threads_at_max(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1794,7 +1794,7 @@ class OTelMetricsTests(unittest.TestCase):
             self.assertEqual(app_module._OTEL_EXPORT_LIVE_THREADS, 0)
 
     def test_export_stale_uses_only_prior_deadline_and_handles_non_positive_deadline(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -1845,7 +1845,7 @@ class OTelMetricsTests(unittest.TestCase):
                     time.sleep(0.01)
 
     def test_export_stale_release_warn_base_exception_rolls_back_state(self):
-        import app as app_module
+        import cue_otel as app_module
 
         wait_until = time.monotonic() + 5.0
         while (app_module._OTEL_EXPORT_IN_FLIGHT or app_module._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
@@ -2575,6 +2575,156 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(results['python'], results['rust'])
         self.assertEqual(results['rust']['cue_tasks_claimed_by'], {(('claimed_by', 'worker-1'),): 1})
         self.assertEqual(results['rust']['cue_tasks_unprocessed'], {(('check', 'c_fired'),): 1, (('check', 'c_ok'),): 0})
+
+    def test_app_facade_tracks_cue_otel_state_transitions(self):
+        import app
+        import cue_otel
+
+        # 1) _otel_warn の worker 起動/再利用と pending 増減が app facade 越しに見えること
+        _otel_warn_drain()
+        self.assertEqual(app._OTEL_WARN_PENDING, 0)
+
+        worker_before = cue_otel._OTEL_WARN_THREAD
+        sentinel = object()
+        with mock.patch.object(cue_otel, '_OTEL_WARN_THREAD', sentinel):
+            self.assertIs(app._OTEL_WARN_THREAD, sentinel)
+        self.assertIs(app._OTEL_WARN_THREAD, worker_before)
+
+        warn_started = threading.Event()
+        warn_release = threading.Event()
+        self.addCleanup(warn_release.set)
+        self.addCleanup(_otel_warn_drain)
+
+        def blocking_warn_write(stream, message):
+            warn_started.set()
+            warn_release.wait(timeout=10.0)
+
+        with mock.patch.object(cue_otel, '_write_otel_warn', side_effect=blocking_warn_write):
+            _otel_warn('facade-warn-worker-check')
+            self.assertTrue(warn_started.wait(timeout=2.0))
+            self.assertIsNotNone(app._OTEL_WARN_THREAD)
+            if worker_before is not None and worker_before.is_alive():
+                self.assertIs(app._OTEL_WARN_THREAD, worker_before)
+            else:
+                self.assertIsNot(app._OTEL_WARN_THREAD, worker_before)
+            self.assertIs(app._OTEL_WARN_THREAD, cue_otel._OTEL_WARN_THREAD)
+            self.assertEqual(app._OTEL_WARN_PENDING, 1)
+            from app import _OTEL_WARN_THREAD as imported_warn_thread
+            self.assertIs(imported_warn_thread, cue_otel._OTEL_WARN_THREAD)
+            warn_release.set()
+            _otel_warn_drain(timeout=2.0)
+
+        self.assertEqual(app._OTEL_WARN_PENDING, 0)
+
+        # 2) _export_otlp_json の状態遷移 (6 変数すべて) が app facade と from app import に追随すること
+        wait_until = time.monotonic() + 5.0
+        while (cue_otel._OTEL_EXPORT_IN_FLIGHT or cue_otel._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertFalse(app._OTEL_EXPORT_IN_FLIGHT)
+        self.assertEqual(app._OTEL_EXPORT_LIVE_THREADS, 0)
+
+        gen_before = cue_otel._OTEL_EXPORT_GENERATION
+        self.assertEqual(app._OTEL_EXPORT_GENERATION, gen_before)
+
+        export_started = threading.Event()
+        export_release = threading.Event()
+        self.addCleanup(export_release.set)
+
+        def blocking_post(url, body, *, timeout):
+            export_started.set()
+            export_release.wait(timeout=10.0)
+            return None
+
+        url = 'http://127.0.0.1:4318/v1/metrics'
+        short_deadline = 0.05
+        with mock.patch.object(cue_otel, '_post_otlp_json', side_effect=blocking_post):
+            with self.assertRaises(TimeoutError):
+                cue_otel._export_otlp_json(url, b'{}', timeout=5.0, deadline=short_deadline)
+            self.assertTrue(export_started.wait(timeout=2.0))
+
+            self.assertTrue(app._OTEL_EXPORT_IN_FLIGHT)
+            self.assertEqual(app._OTEL_EXPORT_LIVE_THREADS, 1)
+            self.assertEqual(app._OTEL_EXPORT_GENERATION, gen_before + 1)
+            self.assertEqual(app._OTEL_EXPORT_DEADLINE, short_deadline)
+            self.assertIsNotNone(app._OTEL_EXPORT_STARTED_AT)
+            self.assertEqual(app._OTEL_EXPORT_STARTED_AT, cue_otel._OTEL_EXPORT_STARTED_AT)
+            self.assertEqual(app._OTEL_EXPORT_SKIPPED, 0)
+
+            with _capture_stderr(io.StringIO()):
+                self.assertIsNone(cue_otel._export_otlp_json(url, b'{}', timeout=5.0, deadline=5.0))
+            self.assertEqual(app._OTEL_EXPORT_SKIPPED, 1)
+
+            from app import (
+                _OTEL_EXPORT_DEADLINE as imported_deadline,
+                _OTEL_EXPORT_GENERATION as imported_generation,
+                _OTEL_EXPORT_IN_FLIGHT as imported_in_flight,
+                _OTEL_EXPORT_LIVE_THREADS as imported_live_threads,
+                _OTEL_EXPORT_SKIPPED as imported_skipped,
+                _OTEL_EXPORT_STARTED_AT as imported_started_at,
+            )
+            self.assertTrue(imported_in_flight)
+            self.assertEqual(imported_live_threads, 1)
+            self.assertEqual(imported_generation, gen_before + 1)
+            self.assertEqual(imported_deadline, short_deadline)
+            self.assertEqual(imported_started_at, cue_otel._OTEL_EXPORT_STARTED_AT)
+            self.assertEqual(imported_skipped, 1)
+
+            export_release.set()
+            wait_until = time.monotonic() + 5.0
+            while (cue_otel._OTEL_EXPORT_IN_FLIGHT or cue_otel._OTEL_EXPORT_LIVE_THREADS) and time.monotonic() < wait_until:
+                time.sleep(0.01)
+
+        self.assertFalse(app._OTEL_EXPORT_IN_FLIGHT)
+        self.assertEqual(app._OTEL_EXPORT_LIVE_THREADS, 0)
+
+    def test_app_facade_forwarding_boundary_and_direct_reexports(self):
+        import app
+        import cue_otel
+
+        forwarded_names = (
+            '_OTEL_WARN_THREAD',
+            '_OTEL_WARN_PENDING',
+            '_OTEL_EXPORT_IN_FLIGHT',
+            '_OTEL_EXPORT_SKIPPED',
+            '_OTEL_EXPORT_STARTED_AT',
+            '_OTEL_EXPORT_DEADLINE',
+            '_OTEL_EXPORT_GENERATION',
+            '_OTEL_EXPORT_LIVE_THREADS',
+        )
+        app_globals = set(vars(app))
+        for name in forwarded_names:
+            self.assertNotIn(name, app_globals)
+            sentinel = object()
+            with mock.patch.object(cue_otel, name, sentinel):
+                self.assertIs(getattr(app, name), sentinel)
+
+        # from app import <name> 形式でも __getattr__ 経由で現在値を取得できること
+        with mock.patch.object(cue_otel, '_OTEL_WARN_PENDING', 42):
+            from app import _OTEL_WARN_PENDING as imported_pending
+            self.assertEqual(imported_pending, 42)
+
+        # 再代入されない共有オブジェクト・定数・関数・クラスは直接 import のまま
+        direct_names = (
+            '_OTEL_WARN_QUEUE',
+            '_OTEL_WARN_COND',
+            '_OTEL_EXPORT_LOCK',
+            '_OTEL_WARN_MAX_QUEUE',
+            'OTEL_EXPORT_DEADLINE_SEC',
+            '_otel_warn',
+            '_OTelMetricsBatch',
+        )
+        for name in direct_names:
+            self.assertIn(name, app_globals)
+            self.assertIs(getattr(app, name), getattr(cue_otel, name))
+
+        # 存在しない属性・転送対象外の cue_otel 属性は fail-closed に AttributeError になること
+        with self.assertRaises(AttributeError):
+            _ = app._NONEXISTENT_OTEL_ATTR
+        with self.assertRaises(ImportError):
+            from app import _NONEXISTENT_OTEL_ATTR  # noqa: F401
+        with mock.patch.object(cue_otel, '_UNEXPORTED_OTEL_STATE', 'secret', create=True):
+            with self.assertRaises(AttributeError):
+                _ = app._UNEXPORTED_OTEL_STATE
 
 
 if __name__ == '__main__':

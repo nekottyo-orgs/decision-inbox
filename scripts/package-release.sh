@@ -13,6 +13,7 @@ npm --prefix frontend run build
 files=(
   app.py
   cue_model.py
+  cue_otel.py
   cue_tui.py
   cue-core-adapter
   assets/demo-flow.svg
