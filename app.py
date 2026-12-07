@@ -2751,12 +2751,9 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
     in_state = {'error': None}
     out_state = {'chunks': [], 'eof': False, 'error': False}
     err_state = {'chunks': [], 'eof': False, 'error': False}
-    in_thread = threading.Thread(target=_write_stdin_pipe, args=(process.stdin, payload_bytes, in_state), daemon=True)
-    out_thread = threading.Thread(target=_drain_pipe, args=(process.stdout, CHECK_ADAPTER_STDOUT_LIMIT + 1, out_state), daemon=True)
-    err_thread = threading.Thread(target=_drain_pipe, args=(process.stderr, CHECK_ADAPTER_STDERR_LIMIT, err_state), daemon=True)
-    in_thread.start()
-    out_thread.start()
-    err_thread.start()
+    in_thread = None
+    out_thread = None
+    err_thread = None
 
     cleanup_reserve = min(0.5, timeout_val * 0.35)
     wait_deadline = max(time.monotonic(), real_deadline - cleanup_reserve)
@@ -2774,16 +2771,22 @@ def _invoke_core_adapter(payload, *, op=None, timeout=CHECK_ADAPTER_TIMEOUT_SEC)
             mono_fn=time.monotonic,
         )
         for thread, stream in ((out_thread, process.stdout), (err_thread, process.stderr), (in_thread, process.stdin)):
-            if thread.is_alive():
+            if thread is not None and thread.is_alive():
                 rem_t = max(0.0, dl - time.monotonic())
                 if rem_t > 0:
                     thread.join(timeout=rem_t)
             # スレッドがまだ生きている間に stream を close しない
-            if not thread.is_alive() and stream is not None:
+            if (thread is None or not thread.is_alive()) and stream is not None and not getattr(stream, 'closed', False):
                 with suppress(OSError, ValueError):
                     stream.close()
 
     try:
+        in_thread = threading.Thread(target=_write_stdin_pipe, args=(process.stdin, payload_bytes, in_state), daemon=True)
+        out_thread = threading.Thread(target=_drain_pipe, args=(process.stdout, CHECK_ADAPTER_STDOUT_LIMIT + 1, out_state), daemon=True)
+        err_thread = threading.Thread(target=_drain_pipe, args=(process.stderr, CHECK_ADAPTER_STDERR_LIMIT, err_state), daemon=True)
+        in_thread.start()
+        out_thread.start()
+        err_thread.start()
         wait_rem = max(0.0, wait_deadline - time.monotonic())
         try:
             process.wait(timeout=wait_rem)
@@ -3834,10 +3837,10 @@ def _drain_pipe(stream, limit, state):
                 take = data[:limit - total]
                 state['chunks'].append(take)
                 total += len(take)
-    except OSError:
+    except (OSError, ValueError):
         state['error'] = True
     finally:
-        with suppress(OSError):
+        with suppress(OSError, ValueError):
             stream.close()
 
 

@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -281,6 +282,53 @@ sys.exit(1)
         self.assertEqual(res_strict.returncode, 0, res_strict.stderr)
 
 
+class _TrackedPipeStream:
+    """os.fdopen で所有権を引き継いだパイプ stream の close 回数と EBADF を記録する。"""
+
+    def __init__(self, fd, mode):
+        self.fd = fd
+        self._raw = os.fdopen(fd, mode, buffering=0)
+        self._lock = threading.Lock()
+        self.close_calls = 0
+        self.underlying_closes = 0
+        self.close_errors = []
+
+    def close(self):
+        with self._lock:
+            self.close_calls += 1
+            was_closed = self._raw.closed
+            try:
+                self._raw.close()
+            except OSError as exc:
+                self.close_errors.append(exc)
+                raise
+            if not was_closed:
+                self.underlying_closes += 1
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _FakeAdapterProcess:
+    """_invoke_core_adapter の境界試験用プロセススタブ。"""
+
+    def __init__(self, pid, stdin, stdout, stderr, *, returncode=0, wait_fn=None):
+        self.pid = pid
+        self.stdin = stdin
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self._wait_fn = wait_fn
+
+    def wait(self, timeout=None):
+        if self._wait_fn is not None:
+            return self._wait_fn(timeout)
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+
 class CoreAdapterGlueTests(unittest.TestCase):
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
@@ -433,31 +481,118 @@ sys.exit(0)
         gc_pid3 = int(pid_stdin_small.read_text(encoding='utf-8').strip())
         self.assertTrue(_wait_pid_stopped(gc_pid3, timeout=2.0), f'grandchild {gc_pid3} holding stdin (small) survived')
 
-    def test_m2_adapter_pipe_join_shares_single_deadline_within_real_deadline(self):
-        # Controlled leader + real OS pipes: leader exits 0 immediately while pipes stay open,
-        # deterministically exercising the pipe-join path without child-process startup jitter.
+    def _open_controlled_pipes(self):
+        # 所有権を分離する:
+        # - 子側端 (in_r, out_w, err_w) はテストが raw fd として所有し、1 回だけ os.close する。
+        # - 親側端 (in_w, out_r, err_r) は os.fdopen へ所有権を移し、raw os.close は呼ばず stream.close() のみで閉じる。
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
         err_r, err_w = os.pipe()
+        child_fds = [in_r, out_w, err_w]
+        parent_pending = [in_w, out_r, err_r]
+        child_closes = {fd: 0 for fd in child_fds}
+        streams = []
+        spawned_threads = []
 
-        def _close_pipes():
-            for fd in (in_r, in_w, out_r, out_w, err_r, err_w):
-                with contextlib.suppress(OSError):
+        def close_child_ends():
+            errors = []
+            while child_fds:
+                fd = child_fds.pop()
+                try:
                     os.close(fd)
+                    child_closes[fd] += 1
+                except OSError as exc:
+                    errors.append((fd, exc))
+            if errors:
+                raise AssertionError(f'unexpected os.close errors on child pipe fds: {errors!r}')
 
-        self.addCleanup(_close_pipes)
+        def cleanup_pipes():
+            cleanup_errors = []
+            try:
+                close_child_ends()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+            for thread in spawned_threads:
+                if thread.ident is not None:
+                    thread.join(timeout=2.0)
+            while parent_pending:
+                fd = parent_pending.pop()
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    cleanup_errors.append(exc)
+            for stream in streams:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError as exc:
+                        cleanup_errors.append(exc)
+            self.assertEqual(cleanup_errors, [], f'pipe cleanup errors: {cleanup_errors!r}')
+            for thread in spawned_threads:
+                self.assertFalse(thread.is_alive(), 'pipe worker thread remained alive after test cleanup')
+            for fd, count in child_closes.items():
+                self.assertEqual(count, 1, f'child pipe fd {fd} closed {count} times')
+            for stream in streams:
+                self.assertTrue(stream.closed, f'parent pipe stream fd {stream.fd} remained open')
+                self.assertEqual(stream.close_errors, [], f'parent pipe fd {stream.fd} close errors: {stream.close_errors!r}')
+                self.assertEqual(stream.underlying_closes, 1, f'parent pipe fd {stream.fd} closed {stream.underlying_closes} times')
 
-        class _ImmediateExitProcess:
-            pid = 999_999
-            stdin = os.fdopen(in_w, 'wb', buffering=0)
-            stdout = os.fdopen(out_r, 'rb', buffering=0)
-            stderr = os.fdopen(err_r, 'rb', buffering=0)
+        self.addCleanup(cleanup_pipes)
 
-            def wait(self, timeout=None):
-                return 0
+        def wrap_parent(fd, mode):
+            stream = _TrackedPipeStream(fd, mode)
+            parent_pending.remove(fd)
+            streams.append(stream)
+            return stream
 
-            def poll(self):
-                return 0
+        stdin = wrap_parent(in_w, 'wb')
+        stdout = wrap_parent(out_r, 'rb')
+        stderr = wrap_parent(err_r, 'rb')
+        return stdin, stdout, stderr, close_child_ends, spawned_threads
+
+    @contextlib.contextmanager
+    def _spy_pipe_threads(self, spawned, *, fail_on_call=None, fail_on_init=None):
+        orig_thread_cls = threading.Thread
+        orig_start = orig_thread_cls.start
+        init_calls = [0]
+        start_calls = [0]
+
+        def spy_init(*args, **kwargs):
+            if kwargs.get('target') in (app._write_stdin_pipe, app._drain_pipe):
+                init_calls[0] += 1
+                if fail_on_init is not None and init_calls[0] == fail_on_init:
+                    raise MemoryError('simulated thread allocation failure')
+            return orig_thread_cls(*args, **kwargs)
+
+        def spy_start(thread_self, *args, **kwargs):
+            is_pipe_worker = getattr(thread_self, '_target', None) in (app._write_stdin_pipe, app._drain_pipe)
+            if is_pipe_worker:
+                start_calls[0] += 1
+                if fail_on_call is not None and start_calls[0] == fail_on_call:
+                    raise RuntimeError('simulated thread launch failure')
+            res = orig_start(thread_self, *args, **kwargs)
+            if is_pipe_worker:
+                spawned.append(thread_self)
+            return res
+
+        with contextlib.ExitStack() as stack:
+            if fail_on_init is not None:
+                stack.enter_context(mock.patch.object(app.threading, 'Thread', spy_init))
+            stack.enter_context(mock.patch.object(orig_thread_cls, 'start', spy_start))
+            yield
+
+    def _assert_streams_closed_once(self, *streams):
+        for stream in streams:
+            self.assertTrue(stream.closed, f'parent pipe stream fd {stream.fd} remained open')
+            self.assertEqual(stream.close_calls, 1, f'parent pipe fd {stream.fd} close_calls={stream.close_calls}')
+            self.assertEqual(stream.underlying_closes, 1, f'parent pipe fd {stream.fd} closed {stream.underlying_closes} times')
+            self.assertEqual(stream.close_errors, [], f'parent pipe fd {stream.fd} close errors: {stream.close_errors!r}')
+
+    def test_m2_adapter_pipe_join_shares_single_deadline_within_real_deadline(self):
+        # Controlled leader + real OS pipes: leader exits 0 immediately while pipes stay open,
+        # deterministically exercising the pipe-join path without child-process startup jitter.
+        stdin_stream, stdout_stream, stderr_stream, _close_child_ends, spawned_threads = self._open_controlled_pipes()
+        proc = _FakeAdapterProcess(999_999, stdin_stream, stdout_stream, stderr_stream, returncode=0)
 
         cleanup_calls = []
         join_timeouts = []
@@ -474,9 +609,10 @@ sys.exit(0)
         large_payload = {'op': 'due_info', 'pad': 'x' * (512 * 1024)}
         timeout_val = 0.25
 
-        with mock.patch.object(app.subprocess, 'Popen', return_value=_ImmediateExitProcess()), \
+        with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
                 mock.patch.object(app, '_terminate_process_group', side_effect=lambda *a, **kw: cleanup_calls.append(a)), \
                 mock.patch.object(app, '_pgid_alive', return_value=False), \
+                self._spy_pipe_threads(spawned_threads), \
                 mock.patch.object(threading.Thread, 'join', spy_join):
             t0 = time.monotonic()
             with self.assertRaises(app.CoreAdapterError) as ctx:
@@ -485,10 +621,105 @@ sys.exit(0)
 
         self.assertIs(type(ctx.exception), app.CoreAdapterError)
         self.assertIn('kept stdin/stdout/stderr open after process exit', str(ctx.exception))
+        self.assertEqual(len(spawned_threads), 3)
         self.assertGreaterEqual(len(cleanup_calls), 1)
         self.assertGreaterEqual(len(join_timeouts), 1)
         self.assertLessEqual(sum(join_timeouts), timeout_val + 0.02, f'join timeouts {join_timeouts} were not bounded by shared deadline')
         self.assertLessEqual(elapsed, timeout_val + 0.05, f'elapsed {elapsed:.3f}s exceeded real_deadline + 50ms')
+
+    def test_m2_adapter_pipe_cleanup_no_leak_or_double_close_on_boundaries(self):
+        stub_bin = self.root / 'stub-boundary'
+        _write_exec(stub_bin, '#!/bin/sh\nexit 0\n')
+        os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(stub_bin)
+
+        # 1. Deadline elapsed (TimeoutExpired -> _terminate_process_group closes child ends)
+        with self.subTest('timeout_expired'):
+            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+
+            def wait_timeout(timeout=None):
+                raise subprocess.TimeoutExpired(cmd=['stub'], timeout=timeout)
+
+            proc = _FakeAdapterProcess(999_991, stdin_s, stdout_s, stderr_s, returncode=None, wait_fn=wait_timeout)
+            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(app, '_terminate_process_group', side_effect=lambda *_a, **_kw: close_child_ends()), \
+                    self._spy_pipe_threads(spawned):
+                with self.assertRaises(app.CoreAdapterTimeoutError):
+                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.2)
+
+            self.assertEqual(len(spawned), 3)
+            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+
+        # 2. Adapter abnormal exit (non-zero returncode)
+        with self.subTest('abnormal_exit'):
+            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+            proc = _FakeAdapterProcess(
+                999_992, stdin_s, stdout_s, stderr_s, returncode=1,
+                wait_fn=lambda _timeout=None: (close_child_ends(), 1)[1],
+            )
+            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(app, '_pgid_alive', return_value=False), \
+                    self._spy_pipe_threads(spawned):
+                with self.assertRaises(app.CoreAdapterError) as ctx:
+                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+
+            self.assertIn('exited with code 1', str(ctx.exception))
+            self.assertEqual(len(spawned), 3)
+            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+
+        # 3. Fail-closed on stdout pipe OSError / ValueError (must not succeed even if returncode == 0)
+        for subtest_name, read_exc in (
+            ('pipe_read_error_fail_closed', OSError(errno.EIO, 'pipe read failed')),
+            ('pipe_read_value_error_fail_closed', ValueError('I/O operation on closed file.')),
+        ):
+            with self.subTest(subtest_name):
+                stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+                stdout_s.read = mock.MagicMock(side_effect=read_exc)
+                proc = _FakeAdapterProcess(
+                    999_993, stdin_s, stdout_s, stderr_s, returncode=0,
+                    wait_fn=lambda _timeout=None: (close_child_ends(), 0)[1],
+                )
+                with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                        mock.patch.object(app, '_pgid_alive', return_value=False), \
+                        self._spy_pipe_threads(spawned):
+                    with self.assertRaises(app.CoreAdapterError) as ctx:
+                        app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+
+                self.assertIn('failed to read complete stdout', str(ctx.exception))
+                self.assertEqual(len(spawned), 3)
+                self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+
+        # 4. Thread-start failure cleans up process group, started threads, and unstarted stream
+        with self.subTest('thread_start_failure'):
+            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+            proc = _FakeAdapterProcess(999_994, stdin_s, stdout_s, stderr_s, returncode=None)
+            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(app, '_terminate_process_group', side_effect=lambda *_a, **_kw: close_child_ends()), \
+                    self._spy_pipe_threads(spawned, fail_on_call=3):
+                with self.assertRaises(RuntimeError):
+                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+
+            self.assertEqual(len(spawned), 2)
+            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+
+        # 5. Thread-creation failure cleans up process group and streams even with uncreated (None) threads
+        with self.subTest('thread_init_failure'):
+            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+            proc = _FakeAdapterProcess(999_995, stdin_s, stdout_s, stderr_s, returncode=None)
+            terminate_calls = []
+
+            def spy_terminate(*_a, **_kw):
+                terminate_calls.append(1)
+                close_child_ends()
+
+            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(app, '_terminate_process_group', side_effect=spy_terminate), \
+                    self._spy_pipe_threads(spawned, fail_on_init=2):
+                with self.assertRaises(MemoryError):
+                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+
+            self.assertEqual(len(terminate_calls), 1)
+            self.assertEqual(len(spawned), 0)
+            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
 
     def test_d5_adapter_exit_zero_with_open_pipes_cleans_up_process_group(self):
         pid_file = self.root / 'gc_d5.pid'
