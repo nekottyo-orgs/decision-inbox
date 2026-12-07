@@ -180,7 +180,7 @@ class MessageTests(unittest.TestCase):
             after = (inbox / 'new').stat()
             self.assertNotEqual(after.st_mtime_ns, before.st_mtime_ns)
 
-        with patch('app.message_request', side_effect=move_during_scan):
+        with patch('cue_store.message_request', side_effect=move_during_scan):
             self.assertEqual(self.status(self.store.sync_messages, 'r1', inbox), 409)
         self.assertEqual(self.store.messages('r1')['messages'], [existing])
 
