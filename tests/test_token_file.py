@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 from app import AppError, Store
+import cue_claims
 from test_app import StoreTestCase, claim_across_commit_wait, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,7 +173,7 @@ class CliHookAndTokenFileTests(StoreTestCase):
     def test_commit_の直後に落ちても_token_入りの一時ファイルは残らない(self):
         # finally の後始末が走らない落ち方 (SIGKILL) を、後始末を空にして近似する
         self.answered()
-        with mock.patch.object(app, 'unlink_temp', lambda path: None):
+        with mock.patch.object(cue_claims, 'unlink_temp', lambda path: None):
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, {'DECISION_INBOX_CLAIMS_DIR': str(self.claims)}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = app.main(['--db', str(self.db), 'claim', '--worker', 'w', '--token-file', 'auto'])
@@ -329,7 +330,7 @@ class InProcessTokenFileTests(StoreTestCase):
         def spy(source, destination):
             seen.append(self.locked())
             return replace(source, destination)
-        with mock.patch.object(app.os, 'replace', spy):
+        with mock.patch.object(cue_claims.os, 'replace', spy):
             self.main('renew', '--id', self.item['id'], '--token-file', str(target), '--lease-seconds', '3600')
         # ロックの外で置き換えると、complete と別 claim が同じ PATH を使った後に古い token で上書きできる
         self.assertEqual(seen, [True])
@@ -351,7 +352,7 @@ class InProcessTokenFileTests(StoreTestCase):
                 replacement.write_text(json.dumps({**original, 'token': 'other'}))
                 os.replace(replacement, target)
             return data
-        with mock.patch.object(app, 'read_token_file', swap), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.object(cue_claims, 'read_token_file', swap), contextlib.redirect_stderr(io.StringIO()):
             code = app.main(['--db', str(self.db), 'renew', '--id', self.item['id'], '--token-file', str(target)])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(target.read_text())['token'], 'other')
@@ -364,7 +365,7 @@ class InProcessTokenFileTests(StoreTestCase):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 directories.append((os.fstat(descriptor).st_ino, self.locked()))
             return fsync(descriptor)
-        with mock.patch.object(app.os, 'fsync', spy):
+        with mock.patch.object(cue_claims.os, 'fsync', spy):
             self.main('claim', '--worker', 'w', '--token-file', 'auto')
         # auto が作った claims_dir と、その名前を持つ親の両方
         self.assertEqual(sorted(directories), sorted([(self.claims.stat().st_ino, True), (self.root.stat().st_ino, True)]))
@@ -379,7 +380,7 @@ class InProcessTokenFileTests(StoreTestCase):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 directories.append((os.fstat(descriptor).st_ino, self.locked()))
             return fsync(descriptor)
-        with mock.patch.object(app.os, 'fsync', spy):
+        with mock.patch.object(cue_claims.os, 'fsync', spy):
             self.main('claim', '--worker', 'w', '--token-file', 'auto')
         # 書き込みロックを握っている間、つまり commit の前に親を fsync している
         self.assertIn((self.root.stat().st_ino, True), directories)
@@ -401,7 +402,7 @@ class InProcessTokenFileTests(StoreTestCase):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 raise OSError(5, 'Input/output error')
             return fsync(descriptor)
-        with mock.patch.object(app.os, 'fsync', failing), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.object(cue_claims.os, 'fsync', failing), contextlib.redirect_stderr(io.StringIO()):
             code = app.main(['--db', str(self.db), 'claim', '--worker', 'w', '--token-file', 'auto'])
         self.assertEqual(code, 1)
         self.assertEqual(list(self.claims.iterdir()), [])
@@ -478,7 +479,7 @@ class InProcessTokenFileTests(StoreTestCase):
             with (
                 mock.patch('app.Store', return_value=self.store),
                 mock.patch.object(app.sqlite3, 'connect', no_wait),
-                mock.patch.object(app.os, 'link', wraps=os.link) as link,
+                mock.patch.object(cue_claims.os, 'link', wraps=os.link) as link,
                 contextlib.redirect_stdout(out),
                 contextlib.redirect_stderr(err),
             ):
@@ -524,13 +525,139 @@ class InProcessTokenFileTests(StoreTestCase):
         temp = mock.Mock()
         temp.unlink.side_effect = PermissionError(13, 'Permission denied')
         out = io.StringIO()
-        with mock.patch.object(app.sys, 'stderr', None), contextlib.redirect_stdout(out):
+        with mock.patch.object(cue_claims.sys, 'stderr', None), contextlib.redirect_stdout(out):
             app.unlink_temp(temp)
         self.assertEqual(out.getvalue(), '')
         broken = mock.Mock()
         broken.write.side_effect = OSError(5, 'Input/output error')
-        with mock.patch.object(app.sys, 'stderr', broken):
+        with mock.patch.object(cue_claims.sys, 'stderr', broken):
             app.unlink_temp(temp)
+
+
+class CueClaimsFacadeTests(unittest.TestCase):
+    def test_app_facade_reexports_cue_claims_identically_and_avoids_app_import(self):
+        import ast
+
+        exported_names = (
+            'CLAIM_FILE',
+            'PRE_ADD_TIMEOUT',
+            'TOKEN_FILE_LIMIT',
+            'claim_to_file',
+            'claims_dir',
+            'fsync_dir',
+            'hooks_dir',
+            'kill_pre_add',
+            'list_claims',
+            'open_temp',
+            'pre_add_hook',
+            'read_token_file',
+            'renew_with_file',
+            'require_run_prefix',
+            'run_pre_add',
+            'sweep_claims',
+            'token_from',
+            'unlink_temp',
+            'write_synced',
+        )
+        app_globals = set(vars(app))
+        for name in exported_names:
+            self.assertIn(name, app_globals)
+            self.assertIs(getattr(app, name), getattr(cue_claims, name))
+
+        from app import (
+            CLAIM_FILE as facade_claim_file,
+            PRE_ADD_TIMEOUT as facade_pre_add_timeout,
+            TOKEN_FILE_LIMIT as facade_token_file_limit,
+            claim_to_file as facade_claim_to_file,
+            claims_dir as facade_claims_dir,
+            fsync_dir as facade_fsync_dir,
+            hooks_dir as facade_hooks_dir,
+            kill_pre_add as facade_kill_pre_add,
+            list_claims as facade_list_claims,
+            open_temp as facade_open_temp,
+            pre_add_hook as facade_pre_add_hook,
+            read_token_file as facade_read_token_file,
+            renew_with_file as facade_renew_with_file,
+            require_run_prefix as facade_require_run_prefix,
+            run_pre_add as facade_run_pre_add,
+            sweep_claims as facade_sweep_claims,
+            token_from as facade_token_from,
+            unlink_temp as facade_unlink_temp,
+            write_synced as facade_write_synced,
+        )
+        self.assertIs(facade_claim_file, cue_claims.CLAIM_FILE)
+        self.assertIs(facade_pre_add_timeout, cue_claims.PRE_ADD_TIMEOUT)
+        self.assertIs(facade_token_file_limit, cue_claims.TOKEN_FILE_LIMIT)
+        self.assertIs(facade_claim_to_file, cue_claims.claim_to_file)
+        self.assertIs(facade_claims_dir, cue_claims.claims_dir)
+        self.assertIs(facade_fsync_dir, cue_claims.fsync_dir)
+        self.assertIs(facade_hooks_dir, cue_claims.hooks_dir)
+        self.assertIs(facade_kill_pre_add, cue_claims.kill_pre_add)
+        self.assertIs(facade_list_claims, cue_claims.list_claims)
+        self.assertIs(facade_open_temp, cue_claims.open_temp)
+        self.assertIs(facade_pre_add_hook, cue_claims.pre_add_hook)
+        self.assertIs(facade_read_token_file, cue_claims.read_token_file)
+        self.assertIs(facade_renew_with_file, cue_claims.renew_with_file)
+        self.assertIs(facade_require_run_prefix, cue_claims.require_run_prefix)
+        self.assertIs(facade_run_pre_add, cue_claims.run_pre_add)
+        self.assertIs(facade_sweep_claims, cue_claims.sweep_claims)
+        self.assertIs(facade_token_from, cue_claims.token_from)
+        self.assertIs(facade_unlink_temp, cue_claims.unlink_temp)
+        self.assertIs(facade_write_synced, cue_claims.write_synced)
+
+        tree = ast.parse((ROOT / 'cue_claims.py').read_text(encoding='utf-8'))
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split('.')[0])
+        self.assertNotIn('app', imported_modules)
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                (
+                    'import sys, cue_claims\n'
+                    'if "app" in sys.modules:\n'
+                    '    raise SystemExit("app unexpectedly imported")\n'
+                ),
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cue_claims_standalone_roundtrip_without_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = (
+                'import json, sys\n'
+                'from pathlib import Path\n'
+                'import cue_claims\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported before calls")\n'
+                f'root = Path({tmp!r})\n'
+                'token_path = root / "tok.json"\n'
+                'fd, temp = cue_claims.open_temp(root)\n'
+                'cue_claims.write_synced(fd, {"id": "a" * 32, "token": "t1"})\n'
+                'temp.replace(token_path)\n'
+                'data = cue_claims.read_token_file(token_path, "a" * 32)\n'
+                'if data["token"] != "t1":\n'
+                '    raise SystemExit("token mismatch")\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported after roundtrip")\n'
+            )
+            probe = subprocess.run(
+                [sys.executable, '-c', code],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
 
 
 if __name__ == '__main__':

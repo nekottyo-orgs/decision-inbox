@@ -12,6 +12,7 @@ import unittest.mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 from app import AppError, Store
+import cue_claims
 from test_app import StoreTestCase, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,7 +114,7 @@ class PreAddTimeoutTests(unittest.TestCase):
             hook = Path(temp) / 'pre-add'
             hook.write_text('#!/bin/sh\nexec sleep 5\n', encoding='utf-8')
             hook.chmod(0o755)
-            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(app, 'PRE_ADD_TIMEOUT', 0.2):
+            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(cue_claims, 'PRE_ADD_TIMEOUT', 0.2):
                 with self.assertRaises(AppError) as caught:
                     app.run_pre_add(request_payload())
             self.assertIn('0.2 秒で終わりませんでした', str(caught.exception))
@@ -124,7 +125,7 @@ class PreAddTimeoutTests(unittest.TestCase):
             pid_file = Path(temp) / 'child.pid'
             hook.write_text(f'#!/bin/sh\nsleep 5 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n', encoding='utf-8')
             hook.chmod(0o755)
-            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(app, 'PRE_ADD_TIMEOUT', 0.5):
+            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(cue_claims, 'PRE_ADD_TIMEOUT', 0.5):
                 with self.assertRaises(AppError):
                     app.run_pre_add(request_payload())
             child = int(pid_file.read_text())
@@ -151,7 +152,7 @@ class PreAddTimeoutTests(unittest.TestCase):
 
             with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), \
                     unittest.mock.patch.object(subprocess.Popen, 'communicate', autospec=True, side_effect=interrupted), \
-                    unittest.mock.patch.object(app.os, 'killpg', wraps=os.killpg) as killpg:
+                    unittest.mock.patch.object(cue_claims.os, 'killpg', wraps=os.killpg) as killpg:
                 with self.assertRaises(KeyboardInterrupt):
                     app.run_pre_add(request_payload())
             killpg.assert_called_once()
@@ -165,7 +166,7 @@ class PreAddTimeoutTests(unittest.TestCase):
             hook = Path(temp) / 'pre-add'
             hook.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
             hook.chmod(0o755)
-            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(app.tempfile, 'TemporaryFile', side_effect=OSError(28, 'No space left on device')):
+            with unittest.mock.patch.dict(os.environ, {'DECISION_INBOX_HOOKS_DIR': temp}), unittest.mock.patch.object(cue_claims.tempfile, 'TemporaryFile', side_effect=OSError(28, 'No space left on device')):
                 with self.assertRaises(AppError) as caught:
                     app.run_pre_add(request_payload())
             self.assertTrue(str(caught.exception).startswith('pre-add が登録を断りました: '))
