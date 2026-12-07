@@ -4640,14 +4640,14 @@ for key in keys:
         orig_prune = app_mod.prune_check_history
         orig_validate = app_mod.load_and_validate_checks_config
 
-        def run_capturing_stages(*, wall, tick_budget, finalize_reserve, commit_reserve, kill_grace=5.0, rust_deadlines=False):
+        def run_capturing_stages(*, wall, tick_budget, finalize_reserve, commit_reserve, kill_grace=5.0, rust_deadlines=False, mono=1000.0):
             with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
                 if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='check_runs'").fetchone():
                     conn.execute('DELETE FROM check_runs')
                 if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='checks'").fetchone():
                     conn.execute('UPDATE checks SET last_started=NULL, last_actual_started_at=NULL, last_outcome=NULL, fault_count=0')
 
-            clock = FakeClock(wall=wall, mono=1000.0)
+            clock = FakeClock(wall=wall, mono=mono)
             captured_locals = {}
             cmd_calls = []
             commit_calls = []
@@ -4836,6 +4836,45 @@ for key in keys:
             self.assertEqual(cmd6[0]['cleanup_deadline'], 1010.0)
             self.assertEqual(commit6[0]['retry_deadline'], 1010.0)
             self.assertEqual(cmd6[0]['exec_deadline'], 1005.0)
+
+        # 6. 浮動小数の丸め境界回帰ケース:
+        #    mono_start=1024.0, tick_budget=8e-14, finalize_reserve=1.6e-13 では tick_deadline が丸めで
+        #    1024.0 になり、tick_deadline - effective_reserve (1024.0 - 8e-14) が mono_start を下回る。
+        #    mono_start 下限 clamp により end_work_deadline == mono_start (1024.0) が保たれること。
+        with self.subTest(case='rounding_boundary_end_work_clamped_to_mono_start'):
+            body7, rc7, loc7, cmd7, commit7, _ = run_capturing_stages(
+                wall=1700000600.0, mono=1024.0, tick_budget=8e-14, finalize_reserve=1.6e-13, commit_reserve=None,
+            )
+            self.assertEqual((rc7, body7['status']), (0, 'aborted'))
+            self.assertIsNone(body7['checks_deferred'])
+            self.assertEqual(cmd7, [])
+            self.assertEqual(commit7, [])
+            self.assertEqual(loc7['mono_start'], 1024.0)
+            self.assertEqual(loc7['tick_deadline'], 1024.0)
+            self.assertEqual(loc7['effective_reserve'], 8e-14)
+            self.assertEqual(loc7['end_work_deadline'], loc7['mono_start'])
+            self.assertGreaterEqual(loc7['end_work_deadline'], loc7['mono_start'])
+            self.assertLessEqual(loc7['end_work_deadline'], loc7['tick_deadline'])
+
+        # 7. commit_start_deadline / exec_deadline の丸め境界回帰ケース:
+        #    mono_start=0.1, tick_budget=10.0, finalize_reserve=0.0, commit_reserve=20.0 では
+        #    end_work_deadline=10.1, work_budget=10.0 となり、10.1 - 10.0 が 0.1 を下回る。
+        #    mono_start 下限 clamp により全 4 段階の単調順が保たれること。
+        with self.subTest(case='rounding_boundary_commit_start_clamped_to_mono_start'):
+            body8, rc8, loc8, cmd8, commit8, _ = run_capturing_stages(
+                wall=1700000700.0, mono=0.1, tick_budget=10.0, finalize_reserve=0.0, commit_reserve=20.0,
+            )
+            self.assertEqual((rc8, body8['status']), (0, 'aborted'))
+            self.assertEqual(body8['checks_deferred'], 1)
+            self.assertEqual(cmd8, [])
+            self.assertEqual(commit8, [])
+            self.assertEqual(loc8['mono_start'], 0.1)
+            self.assertEqual(loc8['commit_start_deadline'], loc8['mono_start'])
+            self.assertEqual(loc8['exec_deadline'], loc8['mono_start'])
+            self.assertLessEqual(loc8['mono_start'], loc8['exec_deadline'])
+            self.assertLessEqual(loc8['exec_deadline'], loc8['commit_start_deadline'])
+            self.assertLessEqual(loc8['commit_start_deadline'], loc8['end_work_deadline'])
+            self.assertLessEqual(loc8['end_work_deadline'], loc8['tick_deadline'])
 
 
 if __name__ == '__main__':
