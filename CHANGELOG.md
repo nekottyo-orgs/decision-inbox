@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.18](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.17...v0.0.18) - 2026-12-07
+
+- fix: close sqlite3.Connection in difftest factories and test suites by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/115
+- refactor: app.py から cue_otel.py を切り出す (agents #1142 PR2) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/114
+
 ## [v0.0.17](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.16...v0.0.17) - 2026-12-07
 
 - fix(check): run_check_tick の reserve を作業予算で cap する (agents #774) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/116
