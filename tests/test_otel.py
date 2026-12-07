@@ -2210,7 +2210,7 @@ class OTelMetricsTests(unittest.TestCase):
         ensure_check_schema(self.db)
         err_buf = io.StringIO()
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': server.endpoint}), \
-                mock.patch('app._collect_cue_task_gauges', side_effect=sqlite3.OperationalError('db locked')), \
+                mock.patch('cue_gauges._collect_cue_task_gauges', side_effect=sqlite3.OperationalError('db locked')), \
                 _capture_stderr(err_buf):
             body2, rc2 = run_check_tick(
                 self.db, self.config,
@@ -2725,6 +2725,102 @@ class OTelMetricsTests(unittest.TestCase):
         with mock.patch.object(cue_otel, '_UNEXPORTED_OTEL_STATE', 'secret', create=True):
             with self.assertRaises(AttributeError):
                 _ = app._UNEXPORTED_OTEL_STATE
+
+    def test_app_facade_reexports_cue_gauges_identically_and_avoids_app_import(self):
+        import ast
+        import app
+        import cue_gauges
+
+        exported_names = (
+            'CUE_GAUGE_REQUIRED_TABLES',
+            '_cue_age_from_epoch',
+            '_collect_cue_check_bucket',
+            '_collect_cue_task_gauges',
+            '_record_cue_task_gauges',
+        )
+        app_globals = set(vars(app))
+        for name in exported_names:
+            self.assertIn(name, app_globals)
+            self.assertIs(getattr(app, name), getattr(cue_gauges, name))
+
+        from app import (
+            CUE_GAUGE_REQUIRED_TABLES as facade_tables,
+            _collect_cue_check_bucket as facade_bucket,
+            _collect_cue_task_gauges as facade_collect,
+            _cue_age_from_epoch as facade_age,
+            _record_cue_task_gauges as facade_record,
+        )
+        self.assertIs(facade_tables, cue_gauges.CUE_GAUGE_REQUIRED_TABLES)
+        self.assertIs(facade_age, cue_gauges._cue_age_from_epoch)
+        self.assertIs(facade_bucket, cue_gauges._collect_cue_check_bucket)
+        self.assertIs(facade_collect, cue_gauges._collect_cue_task_gauges)
+        self.assertIs(facade_record, cue_gauges._record_cue_task_gauges)
+
+        # cue_gauges must not import app (avoid circular imports); verify both AST and standalone import.
+        tree = ast.parse((ROOT / 'cue_gauges.py').read_text(encoding='utf-8'))
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split('.')[0])
+        self.assertNotIn('app', imported_modules)
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                'import sys, cue_gauges; assert "app" not in sys.modules',
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cue_gauges_record_accepts_duck_typed_otel_and_injected_db_helpers(self):
+        import app
+        import cue_gauges
+
+        Store(self.db)
+        ensure_check_schema(self.db)
+
+        recorded = []
+
+        class DuckOTel:
+            enabled = True
+
+            def record_gauge(self, name, value, attributes=None):
+                recorded.append((name, value, attributes))
+
+        cue_gauges._record_cue_task_gauges(
+            DuckOTel(),
+            self.db,
+            readonly_db=app._check_readonly_db,
+            table_exists=app._table_exists,
+            now_fn=lambda: 2_000_000_000,
+        )
+        self.assertIn(('cue_task_oldest_todo_age_seconds', 0, None), recorded)
+        self.assertIn(('cue_check_tasks_unnotified', 0, None), recorded)
+
+        # record_gauge failure warns via cue_otel._otel_warn without raising
+        class FailingOTel:
+            enabled = True
+
+            def record_gauge(self, name, value, attributes=None):
+                raise RuntimeError('gauge sink broken')
+
+        err_buf = io.StringIO()
+        with _capture_stderr(err_buf):
+            cue_gauges._record_cue_task_gauges(
+                FailingOTel(),
+                self.db,
+                readonly_db=app._check_readonly_db,
+                table_exists=app._table_exists,
+                now_fn=lambda: 2_000_000_000,
+            )
+        self.assertIn('failed to record Cue task gauges', err_buf.getvalue())
 
 
 if __name__ == '__main__':

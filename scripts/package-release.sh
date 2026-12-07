@@ -12,6 +12,7 @@ npm --prefix frontend run build
 # Keep the existing Cue install layout and only include files needed at runtime.
 files=(
   app.py
+  cue_gauges.py
   cue_model.py
   cue_otel.py
   cue_tui.py
