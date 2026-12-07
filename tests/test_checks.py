@@ -4627,6 +4627,255 @@ for key in keys:
         self.assertIsNotNone(tick_o['finished_at'])
         self.assertIsNone(tick_o['checks_deferred'])
 
+    def test_explicit_reserves_capped_by_budget_and_stages_remain_ordered(self):
+        self.commit_config(
+            '[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 1\nskill = "s1"\n',
+            {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+        )
+        app_mod = sys.modules['app']
+        orig_run_cmd = app_mod.run_check_command
+        orig_commit_retry = app_mod._commit_check_run_with_retry
+        orig_sync = app_mod.sync_checks_mirror
+        orig_select = app_mod.select_due_checks
+        orig_prune = app_mod.prune_check_history
+        orig_validate = app_mod.load_and_validate_checks_config
+
+        def run_capturing_stages(*, wall, tick_budget, finalize_reserve, commit_reserve, kill_grace=5.0, rust_deadlines=False, mono=1000.0):
+            with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+                if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='check_runs'").fetchone():
+                    conn.execute('DELETE FROM check_runs')
+                if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='checks'").fetchone():
+                    conn.execute('UPDATE checks SET last_started=NULL, last_actual_started_at=NULL, last_outcome=NULL, fault_count=0')
+
+            clock = FakeClock(wall=wall, mono=mono)
+            captured_locals = {}
+            cmd_calls = []
+            commit_calls = []
+            rust_calls = {}
+            target_code = run_check_tick.__code__
+            prev_trace = sys.gettrace()
+
+            def trace_fn(frame, event, arg):
+                if frame.f_code is target_code:
+                    if event == 'return':
+                        for key in (
+                            'mono_start',
+                            'tick_deadline',
+                            'effective_reserve',
+                            'end_work_deadline',
+                            'work_budget',
+                            'effective_commit_reserve',
+                            'commit_start_deadline',
+                            'exec_deadline',
+                        ):
+                            if key in frame.f_locals:
+                                captured_locals[key] = frame.f_locals[key]
+                    return trace_fn
+                return None
+
+            def spy_run_cmd(chk, config_dir, exec_deadline_arg, *args, **kwargs):
+                cmd_calls.append({
+                    'exec_deadline': exec_deadline_arg,
+                    'cleanup_deadline': kwargs.get('cleanup_deadline'),
+                })
+                return orig_run_cmd(chk, config_dir, exec_deadline_arg, *args, **kwargs)
+
+            def spy_commit_retry(*args, **kwargs):
+                commit_calls.append({'retry_deadline': kwargs.get('retry_deadline')})
+                return orig_commit_retry(*args, **kwargs)
+
+            def validate_with_rust_flags(*args, **kwargs):
+                checkout_root, config_dir, checks_cfg, stagnation_cfg, eng_cfg = orig_validate(*args, **kwargs)
+                eng_cfg = {**eng_cfg, 'c1': 'rust', 'c2': 'rust'}
+                return checkout_root, config_dir, checks_cfg, stagnation_cfg, eng_cfg
+
+            def spy_sync(*args, **kwargs):
+                rust_calls['sync_deadline'] = kwargs.get('deadline')
+                py_kwargs = {k: v for k, v in kwargs.items() if k not in ('engine', 'deadline', 'mono_fn')}
+                return orig_sync(*args, **py_kwargs)
+
+            def spy_select(*args, **kwargs):
+                rust_calls['select_deadline'] = kwargs.get('deadline')
+                py_kwargs = {k: v for k, v in kwargs.items() if k not in ('engine', 'deadline', 'mono_fn')}
+                return orig_select(*args, **py_kwargs)
+
+            def spy_prune(*args, **kwargs):
+                rust_calls['prune_deadline'] = kwargs.get('deadline')
+                py_kwargs = {k: v for k, v in kwargs.items() if k != 'engine'}
+                return orig_prune(*args, **py_kwargs)
+
+            stack = contextlib.ExitStack()
+            stack.enter_context(mock.patch('app.run_check_command', side_effect=spy_run_cmd))
+            stack.enter_context(mock.patch('app._commit_check_run_with_retry', side_effect=spy_commit_retry))
+            if rust_deadlines:
+                stack.enter_context(mock.patch('app.load_and_validate_checks_config', side_effect=validate_with_rust_flags))
+                stack.enter_context(mock.patch('app.sync_checks_mirror', side_effect=spy_sync))
+                stack.enter_context(mock.patch('app.select_due_checks', side_effect=spy_select))
+                stack.enter_context(mock.patch('app.prune_check_history', side_effect=spy_prune))
+
+            with stack:
+                sys.settrace(trace_fn)
+                try:
+                    body, rc = run_check_tick(
+                        self.db, self.config,
+                        now_fn=clock.now,
+                        mono_fn=clock.monotonic,
+                        tick_budget=tick_budget,
+                        finalize_reserve=finalize_reserve,
+                        commit_reserve=commit_reserve,
+                        kill_grace=kill_grace,
+                        deliver_fn=lambda c, t: True,
+                        wake_enabled=False,
+                    )
+                finally:
+                    sys.settrace(prev_trace)
+            return body, rc, captured_locals, cmd_calls, commit_calls, rust_calls
+
+        # 1. tick_budget=1.0, finalize_reserve=2.0 (issue #774 例):
+        #    effective_reserve は tick_budget=1.0 で cap され、end_work_deadline == mono_start (1000.0) となる。
+        with self.subTest(case='finalize_exceeds_small_budget'):
+            body1, rc1, loc1, cmd1, commit1, _ = run_capturing_stages(
+                wall=1700000000.0, tick_budget=1.0, finalize_reserve=2.0, commit_reserve=None,
+            )
+            self.assertEqual((rc1, body1['status']), (0, 'aborted'))
+            self.assertIsNone(body1['checks_deferred'])
+            self.assertEqual(cmd1, [])
+            self.assertEqual(commit1, [])
+            self.assertEqual(loc1['effective_reserve'], 1.0)
+            self.assertEqual(loc1['end_work_deadline'], loc1['mono_start'])
+            self.assertGreaterEqual(loc1['end_work_deadline'], loc1['mono_start'])
+            self.assertLessEqual(loc1['end_work_deadline'], loc1['tick_deadline'])
+
+        # 2. tick_budget=10.0, finalize_reserve=20.0:
+        #    end_work_deadline == mono_start (1000.0)
+        with self.subTest(case='finalize_exceeds_budget'):
+            body2, rc2, loc2, cmd2, commit2, _ = run_capturing_stages(
+                wall=1700000100.0, tick_budget=10.0, finalize_reserve=20.0, commit_reserve=None,
+            )
+            self.assertEqual((rc2, body2['status']), (0, 'aborted'))
+            self.assertIsNone(body2['checks_deferred'])
+            self.assertEqual(cmd2, [])
+            self.assertEqual(commit2, [])
+            self.assertEqual(loc2['effective_reserve'], 10.0)
+            self.assertEqual(loc2['end_work_deadline'], loc2['mono_start'])
+            self.assertGreaterEqual(loc2['end_work_deadline'], loc2['mono_start'])
+            self.assertLessEqual(loc2['end_work_deadline'], loc2['tick_deadline'])
+
+        # 3. tick_budget=10.0, finalize_reserve=2.0, commit_reserve=20.0:
+        #    work_budget=8.0 で effective_commit_reserve が cap され、commit_start_deadline == mono_start (1000.0)
+        with self.subTest(case='commit_exceeds_work_budget'):
+            body3, rc3, loc3, cmd3, commit3, _ = run_capturing_stages(
+                wall=1700000200.0, tick_budget=10.0, finalize_reserve=2.0, commit_reserve=20.0,
+            )
+            self.assertEqual((rc3, body3['status']), (0, 'aborted'))
+            self.assertEqual(body3['checks_deferred'], 1)
+            self.assertEqual(cmd3, [])
+            self.assertEqual(commit3, [])
+            self.assertEqual(loc3['effective_reserve'], 2.0)
+            self.assertEqual(loc3['end_work_deadline'], 1008.0)
+            self.assertEqual(loc3['work_budget'], 8.0)
+            self.assertEqual(loc3['effective_commit_reserve'], 8.0)
+            self.assertEqual(loc3['commit_start_deadline'], loc3['mono_start'])
+            self.assertEqual(loc3['exec_deadline'], loc3['mono_start'])
+            self.assertLessEqual(loc3['mono_start'], loc3['exec_deadline'])
+            self.assertLessEqual(loc3['exec_deadline'], loc3['commit_start_deadline'])
+            self.assertLessEqual(loc3['commit_start_deadline'], loc3['end_work_deadline'])
+            self.assertLessEqual(loc3['end_work_deadline'], loc3['tick_deadline'])
+
+        # 4. 通常ケース (tick_budget=10.0, finalize_reserve=2.0, commit_reserve=0.5):
+        #    変更前と同一の段階期限になり、下流引数からも同値が観測できること
+        with self.subTest(case='normal_explicit_reserves'):
+            body4, rc4, loc4, cmd4, commit4, rust4 = run_capturing_stages(
+                wall=1700000300.0, tick_budget=10.0, finalize_reserve=2.0, commit_reserve=0.5,
+                kill_grace=5.0, rust_deadlines=True,
+            )
+            self.assertEqual((rc4, body4['status']), (0, 'ok'))
+            self.assertEqual(body4['checks_deferred'], 0)
+            self.assertEqual(len(cmd4), 1)
+            self.assertEqual(len(commit4), 1)
+            self.assertEqual(cmd4[0]['exec_deadline'], 1003.75)
+            self.assertEqual(cmd4[0]['cleanup_deadline'], 1007.5)
+            self.assertEqual(commit4[0]['retry_deadline'], 1008.0)
+            self.assertEqual(rust4['sync_deadline'], 1008.0)
+            self.assertEqual(rust4['select_deadline'], 1008.0)
+            self.assertEqual(rust4['prune_deadline'], 1008.0)
+            self.assertEqual(loc4['effective_reserve'], 2.0)
+            self.assertEqual(loc4['effective_commit_reserve'], 0.5)
+            self.assertEqual(loc4['tick_deadline'], 1010.0)
+            self.assertLessEqual(loc4['mono_start'], loc4['exec_deadline'])
+            self.assertLessEqual(loc4['exec_deadline'], loc4['commit_start_deadline'])
+            self.assertLessEqual(loc4['commit_start_deadline'], loc4['end_work_deadline'])
+            self.assertLessEqual(loc4['end_work_deadline'], loc4['tick_deadline'])
+
+        # 5. 負の reserve / 既定値 (None) 回帰ケース:
+        #    負の明示値は 0.0 で下限され、None は従来の 10% cap 計算を維持する
+        with self.subTest(case='default_none_reserves'):
+            body5, rc5, loc5, cmd5, commit5, _ = run_capturing_stages(
+                wall=1700000400.0, tick_budget=10.0, finalize_reserve=None, commit_reserve=None,
+                kill_grace=5.0,
+            )
+            self.assertEqual((rc5, body5['status']), (0, 'ok'))
+            self.assertEqual(loc5['effective_reserve'], 1.0)
+            self.assertEqual(loc5['end_work_deadline'], 1009.0)
+            self.assertEqual(loc5['effective_commit_reserve'], 0.9)
+            self.assertEqual(loc5['commit_start_deadline'], 1008.1)
+            self.assertEqual(cmd5[0]['cleanup_deadline'], 1008.1)
+            self.assertEqual(commit5[0]['retry_deadline'], 1009.0)
+            self.assertEqual(cmd5[0]['exec_deadline'], 1004.05)
+
+        with self.subTest(case='negative_explicit_reserves_clamped_to_zero'):
+            body6, rc6, loc6, cmd6, commit6, _ = run_capturing_stages(
+                wall=1700000500.0, tick_budget=10.0, finalize_reserve=-1.0, commit_reserve=-2.0,
+                kill_grace=5.0,
+            )
+            self.assertEqual((rc6, body6['status']), (0, 'ok'))
+            self.assertEqual(loc6['effective_reserve'], 0.0)
+            self.assertEqual(loc6['end_work_deadline'], 1010.0)
+            self.assertEqual(loc6['effective_commit_reserve'], 0.0)
+            self.assertEqual(loc6['commit_start_deadline'], 1010.0)
+            self.assertEqual(cmd6[0]['cleanup_deadline'], 1010.0)
+            self.assertEqual(commit6[0]['retry_deadline'], 1010.0)
+            self.assertEqual(cmd6[0]['exec_deadline'], 1005.0)
+
+        # 6. 浮動小数の丸め境界回帰ケース:
+        #    mono_start=1024.0, tick_budget=8e-14, finalize_reserve=1.6e-13 では tick_deadline が丸めで
+        #    1024.0 になり、tick_deadline - effective_reserve (1024.0 - 8e-14) が mono_start を下回る。
+        #    mono_start 下限 clamp により end_work_deadline == mono_start (1024.0) が保たれること。
+        with self.subTest(case='rounding_boundary_end_work_clamped_to_mono_start'):
+            body7, rc7, loc7, cmd7, commit7, _ = run_capturing_stages(
+                wall=1700000600.0, mono=1024.0, tick_budget=8e-14, finalize_reserve=1.6e-13, commit_reserve=None,
+            )
+            self.assertEqual((rc7, body7['status']), (0, 'aborted'))
+            self.assertIsNone(body7['checks_deferred'])
+            self.assertEqual(cmd7, [])
+            self.assertEqual(commit7, [])
+            self.assertEqual(loc7['mono_start'], 1024.0)
+            self.assertEqual(loc7['tick_deadline'], 1024.0)
+            self.assertEqual(loc7['effective_reserve'], 8e-14)
+            self.assertEqual(loc7['end_work_deadline'], loc7['mono_start'])
+            self.assertGreaterEqual(loc7['end_work_deadline'], loc7['mono_start'])
+            self.assertLessEqual(loc7['end_work_deadline'], loc7['tick_deadline'])
+
+        # 7. commit_start_deadline / exec_deadline の丸め境界回帰ケース:
+        #    mono_start=0.1, tick_budget=10.0, finalize_reserve=0.0, commit_reserve=20.0 では
+        #    end_work_deadline=10.1, work_budget=10.0 となり、10.1 - 10.0 が 0.1 を下回る。
+        #    mono_start 下限 clamp により全 4 段階の単調順が保たれること。
+        with self.subTest(case='rounding_boundary_commit_start_clamped_to_mono_start'):
+            body8, rc8, loc8, cmd8, commit8, _ = run_capturing_stages(
+                wall=1700000700.0, mono=0.1, tick_budget=10.0, finalize_reserve=0.0, commit_reserve=20.0,
+            )
+            self.assertEqual((rc8, body8['status']), (0, 'aborted'))
+            self.assertEqual(body8['checks_deferred'], 1)
+            self.assertEqual(cmd8, [])
+            self.assertEqual(commit8, [])
+            self.assertEqual(loc8['mono_start'], 0.1)
+            self.assertEqual(loc8['commit_start_deadline'], loc8['mono_start'])
+            self.assertEqual(loc8['exec_deadline'], loc8['mono_start'])
+            self.assertLessEqual(loc8['mono_start'], loc8['exec_deadline'])
+            self.assertLessEqual(loc8['exec_deadline'], loc8['commit_start_deadline'])
+            self.assertLessEqual(loc8['commit_start_deadline'], loc8['end_work_deadline'])
+            self.assertLessEqual(loc8['end_work_deadline'], loc8['tick_deadline'])
+
 
 if __name__ == '__main__':
     unittest.main()

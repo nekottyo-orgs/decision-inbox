@@ -6112,9 +6112,9 @@ def run_check_tick(
         effective_reserve = (
             min(CHECK_FINALIZE_RESERVE_SEC, max(0.0, float(tick_budget) * 0.1))
             if finalize_reserve is None
-            else max(0.0, float(finalize_reserve))
+            else min(max(0.0, float(finalize_reserve)), max(0.0, float(tick_budget)))
         )
-        end_work_deadline = tick_deadline - effective_reserve
+        end_work_deadline = max(mono_start, tick_deadline - effective_reserve)
 
         # (5) checks テーブルの鏡同期 (DB 待ち時間は end_work_deadline までの残り作業時間で上限する)
         mirror_rem = end_work_deadline - mono_fn()
@@ -6158,13 +6158,13 @@ def run_check_tick(
         effective_commit_reserve = (
             min(CHECK_COMMIT_RESERVE_SEC, work_budget * 0.1)
             if commit_reserve is None
-            else max(0.0, float(commit_reserve))
+            else min(max(0.0, float(commit_reserve)), work_budget)
         )
-        commit_start_deadline = end_work_deadline - effective_commit_reserve
+        commit_start_deadline = max(mono_start, end_work_deadline - effective_commit_reserve)
         pre_commit_budget = max(0.0, commit_start_deadline - mono_start)
         max_cleanup_sec = max(0.0, float(kill_grace)) + CHECK_KILL_WAIT_SEC + CHECK_DRAIN_JOIN_SEC
         effective_cleanup_reserve = min(max_cleanup_sec, pre_commit_budget * 0.5)
-        exec_deadline = commit_start_deadline - effective_cleanup_reserve
+        exec_deadline = max(mono_start, commit_start_deadline - effective_cleanup_reserve)
         checks_deferred = 0
         tick_status = 'ok'
         tick_exit_code = 0
