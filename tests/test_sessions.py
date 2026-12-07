@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, Store
-from test_app import isolated_env, request_payload
+from test_app import StoreTestCase, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 # sessions 表を足す前の main (PR #46 の merge)。旧 release の app.py がそのまま動くかを確かめる基準
@@ -21,7 +21,7 @@ OLD_RELEASE = '6927e03'
 PRE_SAMPLE_RELEASE = 'd0ed5d5'
 
 
-class SessionTests(unittest.TestCase):
+class SessionTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

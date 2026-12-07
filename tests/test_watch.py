@@ -14,12 +14,12 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import SCHEMA, Store, main, watch_ready
-from test_app import request_payload
+from test_app import StoreTestCase, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class WatchTests(unittest.TestCase):
+class WatchTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -139,7 +139,7 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(missing.exists())
 
 
-class KeyPrefixTests(unittest.TestCase):
+class KeyPrefixTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

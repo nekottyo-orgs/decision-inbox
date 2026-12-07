@@ -11,10 +11,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, Store, ensure_check_schema, make_server, task_path_id
-from test_app import request_payload, seed_task
+from test_app import StoreTestCase, request_payload, seed_task
 
 
-class BoardStoreTests(unittest.TestCase):
+class BoardStoreTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -143,6 +143,38 @@ class BoardStoreTests(unittest.TestCase):
         self.store.receive_post(post['id'], {})
         self.assertEqual(self.store.unread(), {'posts': 0, 'decisions': 1})
 
+    def test_delete_task_は未受領_post_も削除し_unread_が_0_に戻る(self):
+        # check_tasks 表が無い DB でも posts を削除して unread を 0 に戻す
+        seed_task(self.store, {'id': 't1', 'title': '削除対象', 'kind': 'research', 'lane': 'worker'})
+        seed_task(self.store, {'id': 't2', 'title': '残す対象', 'kind': 'research', 'lane': 'worker'})
+        self.store.create_post('t1', {'body': '未受領の投稿'})
+        self.assertEqual(self.store.unread(), {'posts': 1, 'decisions': 0})
+        self.assertEqual(self.store.delete_task('t1'), {'deleted': 't1'})
+        self.assertEqual(self.store.posts()['posts'], [])
+        self.assertEqual(self.store.unread(), {'posts': 0, 'decisions': 0})
+        self.assertEqual([task['id'] for task in self.store.tasks()], ['t2'])
+        self.assertEqual(self.status(self.store.delete_task, 't1'), 404)
+
+    def test_delete_task_は_posts_と_check_tasks_を同一トランザクションで削除する(self):
+        ensure_check_schema(self.db)
+        seed_task(self.store, {'id': 't1', 'title': '削除対象', 'kind': 'research', 'lane': 'todo'})
+        seed_task(self.store, {'id': 't2', 'title': '残す対象', 'kind': 'research', 'lane': 'todo'})
+        self.store.create_post('t1', {'body': '消える投稿'})
+        self.store.create_post('t2', {'body': '残る投稿'})
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES (?, 'c1', 'event', ?, 's1', 1, '2026-01-01T00:00:00Z')",
+                [('t1', 'k1'), ('t2', 'k2')],
+            )
+        self.assertEqual(self.store.unread(), {'posts': 2, 'decisions': 0})
+        self.assertEqual(self.store.delete_task('t1'), {'deleted': 't1'})
+        self.assertEqual([p['task_id'] for p in self.store.posts()['posts']], ['t2'])
+        self.assertEqual(self.store.unread(), {'posts': 1, 'decisions': 0})
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            check_task_ids = [row[0] for row in connection.execute('SELECT task_id FROM check_tasks ORDER BY task_id')]
+        self.assertEqual(check_task_ids, ['t2'])
+
     def test_posts_表を足しても_user_version_は_2_のまま(self):
         with contextlib.closing(sqlite3.connect(self.db)) as connection:
             self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
@@ -150,7 +182,7 @@ class BoardStoreTests(unittest.TestCase):
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='posts'").fetchone())
 
 
-class BoardHTTPTests(unittest.TestCase):
+class BoardHTTPTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

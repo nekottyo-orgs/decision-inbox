@@ -97,4 +97,77 @@ theorem receivedIsTerminal (now : Nat) (receiver : String) (p : Post)
   let pickedUp ← receive 150 "uuid-9" second
   pure (pickedUp.state == .received)) == some true
 
+/-- task 削除時の参照整合性を表す最小の状態。
+    posts と checkTasks の taskId がすべて tasks に存在することを保つ。 -/
+structure InboxState where
+  tasks : List String
+  posts : List Post
+  checkTasks : List String
+  deriving DecidableEq
+
+def ReferentialIntegrity (s : InboxState) : Prop :=
+  (∀ p ∈ s.posts, p.taskId ∈ s.tasks) ∧
+  (∀ tid ∈ s.checkTasks, tid ∈ s.tasks)
+
+def deleteTask (targetId : String) (s : InboxState) : Option InboxState :=
+  if targetId ∈ s.tasks then
+    some {
+      tasks := s.tasks.filter (· ≠ targetId)
+      posts := s.posts.filter (·.taskId ≠ targetId)
+      checkTasks := s.checkTasks.filter (· ≠ targetId)
+    }
+  else
+    none
+
+theorem deleteTaskMissingReturnsNone (targetId : String) (s : InboxState)
+    (missing : targetId ∉ s.tasks) :
+    deleteTask targetId s = none := by
+  simp [deleteTask, missing]
+
+theorem deleteTaskPreservesIntegrity (targetId : String) (s s' : InboxState)
+    (ok : ReferentialIntegrity s)
+    (deleted : deleteTask targetId s = some s') :
+    ReferentialIntegrity s' := by
+  unfold deleteTask at deleted
+  split at deleted
+  · injection deleted with hs
+    subst hs
+    rcases ok with ⟨hposts, hchecks⟩
+    constructor
+    · intro p hp
+      simp only [List.mem_filter, decide_eq_true_eq] at hp ⊢
+      exact ⟨hposts p hp.1, hp.2⟩
+    · intro tid htid
+      simp only [List.mem_filter, decide_eq_true_eq] at htid ⊢
+      exact ⟨hchecks tid htid.1, htid.2⟩
+  · simp at deleted
+
+theorem deleteTaskRemovesPostsAndCheckTasks (targetId : String) (s s' : InboxState)
+    (deleted : deleteTask targetId s = some s') :
+    targetId ∉ s'.tasks ∧
+    (∀ p ∈ s'.posts, p.taskId ≠ targetId) ∧
+    targetId ∉ s'.checkTasks := by
+  unfold deleteTask at deleted
+  split at deleted
+  · injection deleted with hs
+    subst hs
+    refine ⟨?_, ?_, ?_⟩
+    · simp [List.mem_filter]
+    · intro p hp
+      simp only [List.mem_filter, decide_eq_true_eq] at hp
+      exact hp.2
+    · simp [List.mem_filter]
+  · simp at deleted
+
+#guard (do
+  let p1 := post 1 "t1" false none 10
+  let p2 := post 2 "t2" true none 20
+  let s : InboxState := { tasks := ["t1", "t2"], posts := [p1, p2], checkTasks := ["t1", "t2"] }
+  guard (deleteTask "missing" s == none)
+  let s' ← deleteTask "t1" s
+  guard (s'.tasks == ["t2"])
+  guard (s'.posts == [p2])
+  guard (s'.checkTasks == ["t2"])
+  some true) == some true
+
 end DeliveryAttempt

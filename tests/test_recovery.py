@@ -12,10 +12,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, LEGACY_COLUMNS, Store, main
-from test_app import request_payload
+from test_app import StoreTestCase, request_payload
 
 
-class RecoveryTests(unittest.TestCase):
+class RecoveryTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

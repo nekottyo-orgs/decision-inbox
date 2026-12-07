@@ -7,13 +7,13 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Store
-from test_app import isolated_env, request_payload
+from test_app import StoreTestCase, isolated_env, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 SOCKET = '/tmp/run-prefix-test.sock'
 
 
-class RunPrefixTests(unittest.TestCase):
+class RunPrefixTests(StoreTestCase):
     # 実 DB には触れず、一時ディレクトリの DB と pre-add 無しの env で CLI を起動する
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -13,12 +13,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import SCHEMA, AppError, Store, decision_text
 from cue_tui import Desk, detail_lines, handle_key
-from test_app import TASK_DEFAULTS, request_payload
+from test_app import StoreTestCase, TASK_DEFAULTS, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class ChangeTests(unittest.TestCase):
+class ChangeTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -207,7 +207,7 @@ class ChangeTests(unittest.TestCase):
         self.assertTrue(decision_text(task).startswith('取り下げ 方針の判断'))
 
 
-class ChangeTuiTests(unittest.TestCase):
+class ChangeTuiTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -268,7 +268,7 @@ class ChangeTuiTests(unittest.TestCase):
         self.assertFalse(handle_key(self.desk, 'q'))
 
 
-class ChangeCliTests(unittest.TestCase):
+class ChangeCliTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

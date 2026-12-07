@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app
 from app import Store, ensure_check_schema
 from scripts import difftest as difftest_mod
-from test_app import isolated_env
+from test_app import StoreTestCase, isolated_env
 
 ROOT = Path(__file__).resolve().parents[1]
 DIFFTEST = ROOT / 'scripts' / 'difftest.py'
@@ -38,7 +38,7 @@ def _write_exec(path, content):
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-class DiffTestFixture(unittest.TestCase):
+class DiffTestFixture(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

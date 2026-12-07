@@ -18,7 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Store
 from cue_tui import Desk, HEADING_COLORS, clip, decision_url, detail_lines, draw, edit_with_editor, handle_key, heading_styles, http_url, safe_text, width, wrap
-from test_app import request_payload
+from test_app import StoreTestCase, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,7 +43,7 @@ class Screen:
         pass
 
 
-class TuiTests(unittest.TestCase):
+class TuiTests(StoreTestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

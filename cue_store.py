@@ -78,6 +78,10 @@ def read_text_file(path, root):
     return content
 
 
+def _table_exists(connection, name):
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def canonical(item):
     return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -585,8 +589,9 @@ class Store:
             ))'''
         params = (identifier, *conditions.values())
         assignment = {'lane': lane, 'machine': machine}
-        # 完了したら claim は解除する。result を記録して done にする従来フローでも同じ経路を通る
-        if lane == 'done':
+        # doing 以外に移すときは claim を解除する (claim した行だけが doing と claimed_by / claimed_at を持つ)。
+        # result を記録して done にする従来フローでも同じ経路を通る
+        if lane != 'doing':
             assignment['claimed_by'] = ''
             assignment['claimed_at'] = ''
         if pane is not None:
@@ -611,8 +616,12 @@ class Store:
 
     def delete_task(self, identifier):
         with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
             if not connection.execute('DELETE FROM tasks WHERE id=?', (identifier,)).rowcount:
                 raise AppError(404, 'task が見つかりません')
+            connection.execute('DELETE FROM posts WHERE task_id=?', (identifier,))
+            if _table_exists(connection, 'check_tasks'):
+                connection.execute('DELETE FROM check_tasks WHERE task_id=?', (identifier,))
         return {'deleted': identifier}
 
     def open_run(self, payload):

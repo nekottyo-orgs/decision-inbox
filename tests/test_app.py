@@ -75,7 +75,90 @@ def request_payload(**changes):
     return value
 
 
-class StoreTests(unittest.TestCase):
+def assert_db_invariants(db_path, *, ignore_orphan_check_tasks=False, ignore_non_doing_claims=False):
+    """DB ファイルが Store の不変条件 (参照整合性・lane と claim の整合) を満たすことを検証する。"""
+    if db_path is None:
+        return
+    path = Path(db_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as connection:
+        connection.row_factory = sqlite3.Row
+        tables = {
+            row['name']
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        has_tasks = 'tasks' in tables
+        if has_tasks and not ignore_non_doing_claims:
+            task_columns = {
+                row['name'] for row in connection.execute('PRAGMA table_info(tasks)')
+            }
+            if {'claimed_by', 'claimed_at'} <= task_columns:
+                bad_claims = [
+                    dict(row)
+                    for row in connection.execute(
+                        "SELECT id, lane, claimed_by, claimed_at FROM tasks "
+                        "WHERE lane != 'doing' AND (claimed_by != '' OR claimed_at != '')"
+                    )
+                ]
+                if bad_claims:
+                    raise AssertionError(
+                        f'lane != doing なのに claimed_by / claimed_at が残っています ({path}): {bad_claims}'
+                    )
+        if 'posts' in tables:
+            if has_tasks:
+                orphan_posts = [
+                    dict(row)
+                    for row in connection.execute(
+                        'SELECT id, task_id FROM posts '
+                        'WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = posts.task_id)'
+                    )
+                ]
+            else:
+                orphan_posts = [
+                    dict(row) for row in connection.execute('SELECT id, task_id FROM posts')
+                ]
+            if orphan_posts:
+                raise AssertionError(
+                    f'posts.task_id が tasks.id に存在しません ({path}): {orphan_posts}'
+                )
+        if 'check_tasks' in tables and not ignore_orphan_check_tasks:
+            if has_tasks:
+                orphan_check_tasks = [
+                    dict(row)
+                    for row in connection.execute(
+                        'SELECT task_id, check_name, kind, dedup_key FROM check_tasks '
+                        'WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = check_tasks.task_id)'
+                    )
+                ]
+            else:
+                orphan_check_tasks = [
+                    dict(row)
+                    for row in connection.execute(
+                        'SELECT task_id, check_name, kind, dedup_key FROM check_tasks'
+                    )
+                ]
+            if orphan_check_tasks:
+                raise AssertionError(
+                    f'check_tasks.task_id が tasks.id に存在しません ({path}): {orphan_check_tasks}'
+                )
+
+
+class StoreTestCase(unittest.TestCase):
+    """Store / ファイル DB を使うテストの tearDown で DB 不変条件を自動検査する基底クラス。"""
+
+    def _db_invariant_options(self):
+        return {}
+
+    def tearDown(self):
+        super().tearDown()
+        db_path = getattr(self, 'db', None)
+        if db_path is None and hasattr(self, 'store'):
+            db_path = getattr(self.store, 'path', None)
+        assert_db_invariants(db_path, **self._db_invariant_options())
+
+
+class StoreTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -194,8 +277,49 @@ class StoreTests(unittest.TestCase):
             self.assert_app_error(400, lambda: self.store.claim('worker', seconds))
         self.assert_app_error(400, lambda: self.store.claim(''))
 
+    def test_assert_db_invariants_detects_violations(self):
+        from app import ensure_check_schema
 
-class HTTPTests(unittest.TestCase):
+        with tempfile.TemporaryDirectory() as bad_dir:
+            bad_db = Path(bad_dir) / 'bad.sqlite3'
+            bad_store = Store(bad_db)
+            ensure_check_schema(bad_db)
+            bad_store.add_task({**TASK_DEFAULTS, 'id': 'ok', 'title': '正常'})
+            assert_db_invariants(bad_db)
+
+            # 1) posts.task_id orphan
+            with closing(sqlite3.connect(bad_db)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO posts(task_id, body, classification, state, created_at) "
+                    "VALUES ('ghost-task', 'orphan', 'unexpected', 'unreceived', '2026-01-01T00:00:00Z')"
+                )
+            with self.assertRaises(AssertionError) as caught:
+                assert_db_invariants(bad_db)
+            self.assertIn('posts.task_id', str(caught.exception))
+            with closing(sqlite3.connect(bad_db)) as conn, conn:
+                conn.execute("DELETE FROM posts WHERE task_id='ghost-task'")
+
+            # 2) check_tasks.task_id orphan
+            with closing(sqlite3.connect(bad_db)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                    "VALUES ('ghost-ct', 'c1', 'event', 'k', 's1', 1, '2026-01-01T00:00:00Z')"
+                )
+            with self.assertRaises(AssertionError) as caught:
+                assert_db_invariants(bad_db)
+            self.assertIn('check_tasks.task_id', str(caught.exception))
+            with closing(sqlite3.connect(bad_db)) as conn, conn:
+                conn.execute("DELETE FROM check_tasks WHERE task_id='ghost-ct'")
+
+            # 3) lane != 'doing' with claimed_by / claimed_at
+            with closing(sqlite3.connect(bad_db)) as conn, conn:
+                conn.execute("UPDATE tasks SET lane='todo', claimed_by='worker-x', claimed_at='2026-01-01T00:00:00Z' WHERE id='ok'")
+            with self.assertRaises(AssertionError) as caught:
+                assert_db_invariants(bad_db)
+            self.assertIn('claimed_by', str(caught.exception))
+
+
+class HTTPTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

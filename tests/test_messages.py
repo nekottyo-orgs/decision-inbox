@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, Store
-from test_app import isolated_env
+from test_app import StoreTestCase, isolated_env
 
 ROOT = Path(__file__).resolve().parents[1]
 # messages 表を足す前の release (task reconcile-lane --from の merge)。旧 release の app.py がそのまま動くかを確かめる基準
@@ -18,7 +18,7 @@ NAME = '1-1700000000000000-pr-1:2-abc123.msg'
 OTHER = '0-1700000000000001-msg-3.4-xyz.msg'
 
 
-class MessageTests(unittest.TestCase):
+class MessageTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

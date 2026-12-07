@@ -44,7 +44,7 @@ from app import (
     run_check_tick,
     seed_demo,
 )
-from test_app import TASK_DEFAULTS, isolated_env
+from test_app import StoreTestCase, TASK_DEFAULTS, isolated_env
 
 OTEL_ENV_KEYS = (
     'OTEL_EXPORTER_OTLP_ENDPOINT',
@@ -167,7 +167,16 @@ def _metrics_by_name(payload):
     return {m['name']: m for m in rm['scopeMetrics'][0]['metrics']}
 
 
-class OTelMetricsTests(unittest.TestCase):
+class OTelMetricsTests(StoreTestCase):
+    def _db_invariant_options(self):
+        # 以下の 2 テストは観測・復旧ロジックの境界検査のため、意図的に不変条件を満たさない行を直接 INSERT する。
+        # - test_task_gauges_exact_parity_with_collector_fixture: 孤児 check_tasks 行 (gamma-task) の wake 回収検査
+        # - test_task_gauges_zero_fill_cue_tasks_and_claimed_by: lane='done' に claimed_by が残る旧行の 0 集計検査
+        if self._testMethodName == 'test_task_gauges_exact_parity_with_collector_fixture':
+            return {'ignore_orphan_check_tasks': True}
+        if self._testMethodName == 'test_task_gauges_zero_fill_cue_tasks_and_claimed_by':
+            return {'ignore_non_doing_claims': True}
+        return {}
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
@@ -2425,8 +2434,9 @@ class OTelMetricsTests(unittest.TestCase):
         )
         self.assertEqual(self._gauge_series(m_active, 'cue_tasks_claimed_by'), {(('claimed_by', 'worker-1'),): 1})
 
-        # 3) worker-1 stops claiming (lane leaves 'doing'), another done row retains claimed_by='worker-done',
-        #    and worker-2 actively claims a task -> worker-1 and worker-done emit 0 while worker-2 emits 1
+        # 3) worker-1 stops claiming via reconcile_lane (DI-3 clears claimed_by/claimed_at on non-doing),
+        #    another legacy/malformed done row retains claimed_by='worker-done',
+        #    and worker-2 actively claims a task -> worker-done emits 0 while worker-2 emits 1
         store = Store(self.db)
         store.reconcile_lane('t-beta-claim', 'human_action', machine='stopped')
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
@@ -2457,21 +2467,18 @@ class OTelMetricsTests(unittest.TestCase):
         self.assertEqual(
             self._gauge_series(m_released, 'cue_tasks_claimed_by'),
             {
-                (('claimed_by', 'worker-1'),): 0,
                 (('claimed_by', 'worker-done'),): 0,
                 (('claimed_by', 'worker-2'),): 1,
             },
         )
 
-        # 4) All claimants stop claiming -> every known claimant still emits 0
+        # 4) All claimants stop claiming via reconcile_lane -> legacy non-doing claimant still emits 0
         store.reconcile_lane('t-beta-claim-2', 'worker', machine='handoff')
         m_all_idle = _tick()
         self.assertEqual(
             self._gauge_series(m_all_idle, 'cue_tasks_claimed_by'),
             {
-                (('claimed_by', 'worker-1'),): 0,
                 (('claimed_by', 'worker-done'),): 0,
-                (('claimed_by', 'worker-2'),): 0,
             },
         )
 

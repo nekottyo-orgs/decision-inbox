@@ -128,6 +128,7 @@ from cue_store import (
     NOT_WITHDRAWN,
     Store,
     _seed_demo,
+    _table_exists,
     canonical,
     inbox_messages,
     message_request,
@@ -4734,10 +4735,6 @@ def _check_readonly_db(db_path):
         with suppress(sqlite3.Error):
             connection.rollback()
         connection.close()
-
-
-def _table_exists(connection, name):
-    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
 def check_event_keys(db_path, check_name, keys, *, engine='python'):

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, LaneConflict, Store
 from unittest.mock import patch
 from cue_tui import Desk, draw, focus_pane, handle_key, tmux_clients
-from test_app import TASK_DEFAULTS, request_payload, seed_task
+from test_app import StoreTestCase, TASK_DEFAULTS, assert_db_invariants, request_payload, seed_task
 from test_tui import Screen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +21,7 @@ PR_URL = 'https://github.com/nekottyo/agents/pull/305'
 ADD_KIND = ('--kind', 'research', '--done-when', TASK_DEFAULTS['done_when'])
 
 
-class TaskTests(unittest.TestCase):
+class TaskTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -303,7 +303,7 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(connection.execute('SELECT id FROM tasks').fetchall(), [('t1',)])
 
 
-class TaskClaimTests(unittest.TestCase):
+class TaskClaimTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -406,8 +406,34 @@ class TaskClaimTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as connection:
             self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
 
+    def test_reconcile_lane_は_doing_以外への遷移で_claim_を解除する(self):
+        for target_lane in ('todo', 'worker', 'human_decision', 'human_action', 'done'):
+            task_id = f't-{target_lane}'
+            with self.subTest(target_lane=target_lane):
+                self.add(task_id)
+                claimed = self.store.claim_task(task_id, 'worker-a')
+                self.assertEqual((claimed['lane'], claimed['claimed_by']), ('doing', 'worker-a'))
+                self.assertTrue(claimed['claimed_at'])
+                moved = self.store.reconcile_lane(task_id, target_lane, expect='doing')
+                self.assertEqual((moved['lane'], moved['claimed_by'], moved['claimed_at']), (target_lane, '', ''))
 
-class TaskCliTests(unittest.TestCase):
+    def test_reconcile_lane_の_doing_内同値再試行は_claim_と活動時刻を維持する(self):
+        self.store.add_task({**TASK_DEFAULTS, 'id': 't1', 'title': 't1', 'pane': 'w1:p1'})
+        claimed = self.store.claim_task('t1', 'worker-a')
+        retried_doing = self.store.reconcile_lane(
+            't1', 'doing', '', 'doing', pane='w1:p1', expect_pane='w1:p1', expect_machine='',
+        )
+        self.assertEqual(retried_doing, claimed)
+
+        moved = self.store.reconcile_lane('t1', 'todo', '', 'doing')
+        self.assertEqual((moved['lane'], moved['claimed_by'], moved['claimed_at']), ('todo', '', ''))
+        retried_todo = self.store.reconcile_lane(
+            't1', 'todo', '', 'todo', pane='w1:p1', expect_pane='w1:p1', expect_machine='',
+        )
+        self.assertEqual(retried_todo, moved)
+
+
+class TaskCliTests(StoreTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -792,9 +818,14 @@ class TmuxClientTests(unittest.TestCase):
         self.assertIsNone(tmux_clients(run))
 
 
-class TaskTuiTests(unittest.TestCase):
+class TaskTuiTests(StoreTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db = Path(self.temp.name) / 'tui.sqlite3'
+
     def make(self, directory, popup=False, results=((True, '移りました'),)):
-        store = Store(Path(directory) / 'tui.sqlite3')
+        store = Store(self.db)
         seed_task(store, {'id': 't1', 'title': '一つ目', 'lane': 'worker', 'pane': 'w9:p1'})
         seed_task(store, {'id': 't2', 'title': '二つ目', 'lane': 'todo', 'pane': 'w9:p2'})
         seed_task(store, {'id': 't3', 'title': '三つ目', 'lane': 'worker', 'pane': 'w9:p3'})
@@ -978,7 +1009,7 @@ class TaskTuiTests(unittest.TestCase):
 
     def test_b_で_task_一覧を開閉できる(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = Store(Path(directory) / 'tui.sqlite3')
+            store = Store(self.db)
             decision = store.add(request_payload(title='方針の判断'))
             store.answer(decision['id'], {'choice': 'minimal'})
             seed_task(store, {'id': 't1', 'title': '実装中の依頼', 'lane': 'worker', 'pane': 'p1', 'decision_id': decision['id']})
@@ -1000,7 +1031,7 @@ class TaskTuiTests(unittest.TestCase):
 
     def test_task_の読み込み失敗は判断の表示と分けて_task_画面に出す(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = Store(Path(directory) / 'tui.sqlite3')
+            store = Store(self.db)
             store.add(request_payload())
             with patch.object(Store, 'tasks', side_effect=sqlite3.OperationalError('locked')):
                 desk = Desk(store)

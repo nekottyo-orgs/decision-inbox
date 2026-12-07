@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app  # noqa: E402
 import cue_otel  # noqa: E402
-from test_app import isolated_env  # noqa: E402
+from test_app import StoreTestCase, isolated_env  # noqa: E402
 from test_checks import _cleanup_pid_file, _wait_pid_stopped  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -747,7 +747,13 @@ exit 0
         self.assertTrue(_wait_pid_stopped(gc_pid, timeout=2.0), f'grandchild {gc_pid} survived')
 
 
-class CoreEngineStubRoutingTests(unittest.TestCase):
+class CoreEngineStubRoutingTests(StoreTestCase):
+    def _db_invariant_options(self):
+        # check_tasks のみを直接 INSERT して check_event_keys の SQL 絞込みを検査するテストは親 tasks 行を作らない
+        if self._testMethodName == 'test_f5_snapshot_sql_filtering_for_event_keys_list_wake_and_stagnation':
+            return {'ignore_orphan_check_tasks': True}
+        return {}
+
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
@@ -3529,8 +3535,14 @@ elif op == 'finalize_tick':
 
 
 
-class CoreEngineRealAdapterIntegrationTests(unittest.TestCase):
+class CoreEngineRealAdapterIntegrationTests(StoreTestCase):
     adapter = None
+
+    def _db_invariant_options(self):
+        # check_tasks のみを直接 INSERT して check_event_keys の iterator 入力を検査するテストは親 tasks 行を作らない
+        if self._testMethodName == 'test_m8_check_event_keys_rust_accepts_iterator_input':
+            return {'ignore_orphan_check_tasks': True}
+        return {}
 
     @classmethod
     def setUpClass(cls):
