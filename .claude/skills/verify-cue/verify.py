@@ -110,7 +110,8 @@ def journey(mode, evidence, state, record):
                unverified=['実 Herdr popup', '共有 DB', '実アカウント', '実モデル'] +
                           (['ブラウザ表示 (web で別に検証)'] if mode == 'tui' else
                            ['TUI の回答連結 (tui で別に検証)']))
-        runtime = ['app.py', 'cue_tui.py', 'assets/demo-flow.svg', 'tests/self-check.sh',
+        runtime = ['app.py', 'cue_model.py', 'cue_otel.py', 'cue_gauges.py', 'cue_store.py', 'cue_tui.py',
+                   'assets/demo-flow.svg', 'tests/self-check.sh',
                    str((SKILL / 'verify.py').relative_to(REPO)), str((SKILL / 'request.json').relative_to(REPO))]
         paths = [*runtime, 'frontend']
         status = subprocess.check_output(['git', 'status', '--porcelain=v1', '--untracked-files=all',

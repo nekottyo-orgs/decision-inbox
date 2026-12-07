@@ -676,7 +676,11 @@ class CueStoreFacadeTests(unittest.TestCase):
             [
                 sys.executable,
                 '-c',
-                'import sys, cue_store; assert "app" not in sys.modules',
+                (
+                    'import sys, cue_store\n'
+                    'if "app" in sys.modules:\n'
+                    '    raise SystemExit("app unexpectedly imported")\n'
+                ),
             ],
             cwd=str(ROOT),
             capture_output=True,
@@ -689,14 +693,18 @@ class CueStoreFacadeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / 'standalone.sqlite3'
             code = (
-                'import sys; '
-                'import cue_store; '
-                'assert "app" not in sys.modules; '
-                f's = cue_store.Store({str(db_path)!r}); '
-                'cue_store.seed_demo(s); '
-                'assert len(s.list()) == 4; '
-                'assert len(s.tasks()) == 2; '
-                'assert "app" not in sys.modules'
+                'import sys\n'
+                'import cue_store\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported before Store")\n'
+                f's = cue_store.Store({str(db_path)!r})\n'
+                'cue_store.seed_demo(s)\n'
+                'if len(s.list()) != 4:\n'
+                '    raise SystemExit(f"expected 4 decisions, got {len(s.list())}")\n'
+                'if len(s.tasks()) != 2:\n'
+                '    raise SystemExit(f"expected 2 tasks, got {len(s.tasks())}")\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported after roundtrip")\n'
             )
             probe = subprocess.run(
                 [sys.executable, '-c', code],
