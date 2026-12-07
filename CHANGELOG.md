@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.19](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.18...v0.0.19) - 2026-12-07
+
+- fix: test_m2 の fd 二重 close を直す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/119
+
 ## [v0.0.18](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.17...v0.0.18) - 2026-12-07
 
 - fix: close sqlite3.Connection in difftest factories and test suites by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/115
