@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, LaneConflict, Store
 from unittest.mock import patch
 from cue_tui import Desk, draw, focus_pane, handle_key, tmux_clients
-from test_app import StoreTestCase, TASK_DEFAULTS, assert_db_invariants, request_payload, seed_task
+from test_app import StoreTestCase, TASK_DEFAULTS, request_payload, seed_task
 from test_tui import Screen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -297,7 +297,7 @@ class TaskTests(StoreTestCase):
 
     def test_backup_に_task_が入る(self):
         self.store.add_task({**TASK_DEFAULTS, 'id': 't1', 'title': '題'})
-        output = Path(self.temp.name) / 'backup.sqlite3'
+        output = self.register_db(Path(self.temp.name) / 'backup.sqlite3')
         self.store.backup(output)
         with contextlib.closing(sqlite3.connect(output)) as connection, connection:
             self.assertEqual(connection.execute('SELECT id FROM tasks').fetchall(), [('t1',)])
@@ -431,6 +431,28 @@ class TaskClaimTests(StoreTestCase):
             't1', 'todo', '', 'todo', pane='w1:p1', expect_pane='w1:p1', expect_machine='',
         )
         self.assertEqual(retried_todo, moved)
+
+    def test_reconcile_lane_の_doing_から_doing_への非同値更新は_claim_を保持する(self):
+        self.store.add_task({**TASK_DEFAULTS, 'id': 't1', 'title': 't1', 'pane': 'w1:p1'})
+        claimed = self.store.claim_task('t1', 'worker-a')
+
+        # machine 変更だけの UPDATE 経路
+        machine_updated = self.store.reconcile_lane('t1', 'doing', 'host-2', 'doing')
+        self.assertEqual(machine_updated['lane'], 'doing')
+        self.assertEqual(machine_updated['machine'], 'host-2')
+        self.assertEqual((machine_updated['claimed_by'], machine_updated['claimed_at']),
+                         (claimed['claimed_by'], claimed['claimed_at']))
+        self.assertGreater(machine_updated['updated_at'], claimed['updated_at'])
+
+        # pane と machine の両方を変える UPDATE 経路
+        pane_updated = self.store.reconcile_lane(
+            't1', 'doing', 'host-3', 'doing', pane='w2:p9', expect_pane='w1:p1', expect_machine='host-2',
+        )
+        self.assertEqual((pane_updated['lane'], pane_updated['machine'], pane_updated['pane']),
+                         ('doing', 'host-3', 'w2:p9'))
+        self.assertEqual((pane_updated['claimed_by'], pane_updated['claimed_at']),
+                         (claimed['claimed_by'], claimed['claimed_at']))
+        self.assertGreater(pane_updated['updated_at'], machine_updated['updated_at'])
 
 
 class TaskCliTests(StoreTestCase):

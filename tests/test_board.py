@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import AppError, Store, ensure_check_schema, make_server, task_path_id
+from app import AppError, Store, check_event_keys, ensure_check_schema, make_server, task_path_id
 from test_app import StoreTestCase, request_payload, seed_task
 
 
@@ -175,6 +175,93 @@ class BoardStoreTests(StoreTestCase):
             check_task_ids = [row[0] for row in connection.execute('SELECT task_id FROM check_tasks ORDER BY task_id')]
         self.assertEqual(check_task_ids, ['t2'])
 
+    def test_delete_task_後に_check_event_keys_から対象_dedup_key_が外れる(self):
+        ensure_check_schema(self.db)
+        seed_task(self.store, {'id': 't1', 'title': '削除対象', 'kind': 'research', 'lane': 'done'})
+        seed_task(self.store, {'id': 't2', 'title': '残す対象', 'kind': 'research', 'lane': 'done'})
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES (?, 'c1', 'event', ?, 's1', 0, '2026-01-01T00:00:00Z')",
+                [('t1', 'k1'), ('t2', 'k2')],
+            )
+        self.assertEqual(check_event_keys(self.db, 'c1', ['k1', 'k2']), ['k1', 'k2'])
+        self.assertEqual(self.store.delete_task('t1'), {'deleted': 't1'})
+        self.assertEqual(check_event_keys(self.db, 'c1', ['k1', 'k2']), ['k2'])
+
+    def test_delete_task_の_check_tasks_削除失敗時は_tasks_と_posts_の削除もロールバックされる(self):
+        ensure_check_schema(self.db)
+        seed_task(self.store, {'id': 't1', 'title': '削除失敗テスト', 'kind': 'research', 'lane': 'todo'})
+        post = self.store.create_post('t1', {'body': 'ロールバックで残る投稿'})
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, created_at) "
+                "VALUES ('t1', 'c1', 'event', 'k1', 's1', 1, '2026-01-01T00:00:00Z')"
+            )
+            connection.execute(
+                "CREATE TRIGGER block_check_task_delete BEFORE DELETE ON check_tasks "
+                "BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;"
+            )
+        with self.assertRaises(sqlite3.Error):
+            self.store.delete_task('t1')
+        self.assertEqual([task['id'] for task in self.store.tasks()], ['t1'])
+        self.assertEqual([item['id'] for item in self.store.posts()['posts']], [post['id']])
+        self.assertEqual(self.store.unread(), {'posts': 1, 'decisions': 0})
+        with contextlib.closing(sqlite3.connect(self.db)) as connection:
+            self.assertEqual(
+                connection.execute('SELECT task_id FROM check_tasks').fetchall(),
+                [('t1',)],
+            )
+
+    def test_receive_post_は_task_id_照合で不一致を_409_にし一致や省略時は受領できる(self):
+        seed_task(self.store, {'id': 't1', 'title': '一つ目', 'kind': 'research', 'lane': 'worker'})
+        seed_task(self.store, {'id': 't2', 'title': '二つ目', 'kind': 'research', 'lane': 'worker'})
+        p1 = self.store.create_post('t1', {'body': '投稿1'})
+        p2 = self.store.create_post('t2', {'body': '投稿2'})
+
+        self.assertEqual(self.status(self.store.receive_post, p1['id'], {'task_id': 't2', 'received_by': 'w1'}), 409)
+        stored_p1 = self.store.thread('t1')['posts'][0]
+        self.assertEqual(stored_p1['state'], 'unreceived')
+        self.assertEqual(stored_p1['received_by'], '')
+        self.assertIsNone(stored_p1['received_at'])
+
+        for bad_task_id in ('', '   ', None, 123):
+            with self.subTest(bad_task_id=bad_task_id):
+                self.assertEqual(self.status(self.store.receive_post, p1['id'], {'task_id': bad_task_id}), 400)
+
+        received = self.store.receive_post(p1['id'], {'task_id': 't1', 'received_by': 'w1'})
+        self.assertEqual((received['state'], received['received_by']), ('received', 'w1'))
+        self.assertIsNotNone(received['received_at'])
+
+        compat = self.store.receive_post(p2['id'], {})
+        self.assertEqual(compat['state'], 'received')
+
+    def test_receive_post_は_delete_task_後の_id_再利用による_stale_ack_を_409_で拒否する(self):
+        seed_task(self.store, {'id': 't-old', 'title': '旧タスク', 'kind': 'research', 'lane': 'worker'})
+        old_post = self.store.create_post('t-old', {'body': '旧タスクの未受領投稿'})
+        self.assertEqual(self.store.delete_task('t-old'), {'deleted': 't-old'})
+
+        seed_task(self.store, {'id': 't-new', 'title': '新タスク', 'kind': 'research', 'lane': 'worker'})
+        new_post = self.store.create_post('t-new', {'body': '新タスクの投稿'})
+        # AUTOINCREMENT なしの INTEGER PRIMARY KEY により、削除された最大 id が再利用される前提を明示確認する
+        self.assertEqual(new_post['id'], old_post['id'])
+
+        self.assertEqual(
+            self.status(self.store.receive_post, old_post['id'], {'task_id': 't-old', 'received_by': 'stale-worker'}),
+            409,
+        )
+        posts_now = self.store.posts()['posts']
+        self.assertEqual(len(posts_now), 1)
+        self.assertEqual((posts_now[0]['id'], posts_now[0]['task_id'], posts_now[0]['state']),
+                         (new_post['id'], 't-new', 'unreceived'))
+        self.assertEqual(posts_now[0]['received_by'], '')
+        self.assertIsNone(posts_now[0]['received_at'])
+        self.assertEqual(self.store.unread(), {'posts': 1, 'decisions': 0})
+
+        accepted = self.store.receive_post(new_post['id'], {'task_id': 't-new', 'received_by': 'new-worker'})
+        self.assertEqual((accepted['state'], accepted['received_by']), ('received', 'new-worker'))
+        self.assertEqual(self.store.unread(), {'posts': 0, 'decisions': 0})
+
     def test_posts_表を足しても_user_version_は_2_のまま(self):
         with contextlib.closing(sqlite3.connect(self.db)) as connection:
             self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
@@ -322,6 +409,29 @@ class BoardHTTPTests(StoreTestCase):
         self.assertEqual(self.request('POST', f"/api/posts/{post['id']}/receive", {})[0], 409)
         self.assertEqual(self.request('GET', '/api/tasks/missing/thread')[0], 404)
         self.assertEqual(self.request('POST', '/api/tasks/missing/posts', {'body': 'x'})[0], 404)
+
+    def test_http_receive_post_は_task_id_不一致と_id_再利用_stale_ack_を_409_にする(self):
+        store = Store(self.db)
+        seed_task(store, {'id': 't-old', 'title': '旧タスク', 'kind': 'research', 'lane': 'worker'})
+        status, old_post = self.request('POST', '/api/tasks/t-old/posts', {'body': '旧投稿'})
+        self.assertEqual(status, 201)
+        self.assertEqual(store.delete_task('t-old'), {'deleted': 't-old'})
+
+        seed_task(store, {'id': 't-new', 'title': '新タスク', 'kind': 'research', 'lane': 'worker'})
+        status, new_post = self.request('POST', '/api/tasks/t-new/posts', {'body': '新投稿'})
+        self.assertEqual(status, 201)
+        self.assertEqual(new_post['id'], old_post['id'])
+
+        status, err = self.request('POST', f"/api/posts/{old_post['id']}/receive", {'task_id': 't-old', 'received_by': 'w-old'})
+        self.assertEqual(status, 409)
+        self.assertIn('task_id', err['error'])
+        status, thread = self.request('GET', '/api/tasks/t-new/thread')
+        self.assertEqual(status, 200)
+        self.assertEqual(thread['posts'][0]['state'], 'unreceived')
+
+        status, ok = self.request('POST', f"/api/posts/{new_post['id']}/receive", {'task_id': 't-new', 'received_by': 'w-new'})
+        self.assertEqual(status, 200)
+        self.assertEqual((ok['state'], ok['received_by']), ('received', 'w-new'))
 
     def test_長い不正な_task_path_でも短時間で終わる(self):
         # CodeQL py/polynomial-redos: 末尾の /thread が無いまま /api/tasks/a を繰り返す入力

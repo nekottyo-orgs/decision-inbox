@@ -44,7 +44,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `receive` | `Store.receive_post` が `BEGIN IMMEDIATE` 内で未受領の行だけを受領済みに更新し、受領済みなら 409 で拒否 |
 | `deleteTask` / `ReferentialIntegrity` | `Store.delete_task` が 1 つの `BEGIN IMMEDIATE` トランザクション内で `tasks` と同じ `task_id` の `posts` / `check_tasks` を同時に削除し、対象 task が無ければ 404 で拒否 |
 
-前提は、SQLite の `BEGIN IMMEDIATE` が書き込みを直列化すること。投稿の本文の検査、宛先の解決、HTTP の入力検査は `tests/test_board.py` で検査する。worker inbox ファイルへの実体化は Cue の外 (Pull 配送側) の接続点で、このモデルの対象外。また `deleteTask` は `tasks`・`posts`・`check_tasks` の参照整合性のみを対象とし、`check_tasks` テーブル未作成の旧 DB に対する存在確認や SQLite の削除件数判定は実装テストで検査する。
+前提は、SQLite の `BEGIN IMMEDIATE` が書き込みを直列化すること。投稿の本文の検査、宛先の解決、HTTP の入力検査は `tests/test_board.py` で検査する。worker inbox ファイルへの実体化は Cue の外 (Pull 配送側) の接続点で、このモデルの対象外。また `deleteTask` は `tasks`・`posts`・`check_tasks` の参照整合性のみを対象とし、`check_tasks` テーブル未作成の旧 DB に対する存在確認や SQLite の削除件数判定は実装テストで検査する。`deleteTask` により `check_tasks` も削除されるため、削除されたタスクは `check event-keys` の照合対象からも外れる (完了済み check タスクを削除すると次回 tick で再起票されうるため、重複抑制を保つ場合は `done` のまま保持する)。さらに `Store.receive_post` に任意の `task_id` が渡された場合の照合 (不一致は 409、`id` 再利用による stale ack 防止) も `tests/test_board.py` で検査する。
 
 実装テストでは、SQLite の独立した接続から競合して claim したときの勝者、読み取りロックによる commit 待ちでの失効、commit 失敗時の元の行、再取得後の旧 token、古い停止報告、短い renew を照合する。モデルの時刻は commit 直後の照合時点で、応答の転送時間は含まない。関連ファイルの変更では、CI が上記と同じ証明と実装テストを実行する。
 

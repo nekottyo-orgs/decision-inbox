@@ -1517,8 +1517,8 @@ print(json.dumps({{'ok': True, 'op': op}}))
 
     def test_f4_prune_filters_non_expired_rows_matches_python_and_respects_deadline(self):
         # Build two identical DBs with 5 expired runs, 3 non-expired runs, 5 expired empty ticks, 2 non-expired ticks
-        db_py = self.root / 'prune_py.sqlite3'
-        db_rs = self.root / 'prune_rs.sqlite3'
+        db_py = self.register_db(self.root / 'prune_py.sqlite3')
+        db_rs = self.register_db(self.root / 'prune_rs.sqlite3')
         cutoff_ts = 1_700_000_000.0
         cutoff_iso = app._iso_utc(cutoff_ts)
 
@@ -1603,7 +1603,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
 
         # Deadline expiration during adapter call must defer (return False, NOT raise CoreAdapterError),
         # delete nothing, and deterministically invoke the adapter (L6: FakeClock budget + call assert)
-        db_dl = self.root / 'prune_dl.sqlite3'
+        db_dl = self.register_db(self.root / 'prune_dl.sqlite3')
         seed_prune_db(db_dl)
         clock_dl = FakeClock(mono=100.0)
         dl_calls = []
@@ -1728,7 +1728,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         self.assertEqual([r['task_id'] for r in prep_rows], ['good-wake'])
 
         # 3. detect_task_stagnation: disabled skips DB & adapter; enabled excludes lane='done'
-        uninit_db = self.root / 'missing-stagnation.sqlite3'
+        uninit_db = self.register_db(self.root / 'missing-stagnation.sqlite3')
         self.stub_log.unlink(missing_ok=True)
         res_disabled = app.detect_task_stagnation(
             uninit_db, 1700000000.0, {'enabled': False, 'threshold_seconds': 60}, engine='rust',
@@ -2727,7 +2727,7 @@ elif op == 'finalize_tick':
         self.assertEqual(len(run_calls2), 1)
 
         # 1c. prune_check_history ticks-loop timeout with remaining budget MUST raise CoreAdapterTimeoutError
-        db_ticks = self.root / 'j9_ticks_only.sqlite3'
+        db_ticks = self.register_db(self.root / 'j9_ticks_only.sqlite3')
         app.ensure_check_schema(db_ticks)
         with contextlib.closing(sqlite3.connect(db_ticks)) as conn, conn:
             conn.execute(
@@ -3250,7 +3250,7 @@ elif op == 'finalize_tick':
         }
 
         # Case 1: missing DB -> tick_summary is None; Case 2: DB exists without check_ticks -> tick_summary is None
-        no_ticks_db = self.root / 'no_ticks.sqlite3'
+        no_ticks_db = self.register_db(self.root / 'no_ticks.sqlite3')
         with contextlib.closing(sqlite3.connect(no_ticks_db)) as conn, conn:
             conn.execute('CREATE TABLE dummy(x INTEGER)')
 
@@ -3699,8 +3699,8 @@ fault_threshold = 2
             raw_stdout = (prefix + ('a' * pad_len) + suffix).encode('utf-8')
             self.assertEqual(len(raw_stdout), target_len)
 
-            db_py = self.root / f'f1_py_{target_len}.sqlite3'
-            db_rs = self.root / f'f1_rs_{target_len}.sqlite3'
+            db_py = self.register_db(self.root / f'f1_py_{target_len}.sqlite3')
+            db_rs = self.register_db(self.root / f'f1_rs_{target_len}.sqlite3')
             shutil.copyfile(self.db, db_py)
             shutil.copyfile(self.db, db_rs)
             res_py = app.commit_check_run(
@@ -3728,8 +3728,8 @@ fault_threshold = 2
         ).encode('utf-8')
         self.assertGreater(len(reencoded), 65536)
 
-        db_m_py = self.root / 'f1_multi_py.sqlite3'
-        db_m_rs = self.root / 'f1_multi_rs.sqlite3'
+        db_m_py = self.register_db(self.root / 'f1_multi_py.sqlite3')
+        db_m_rs = self.register_db(self.root / 'f1_multi_rs.sqlite3')
         shutil.copyfile(self.db, db_m_py)
         shutil.copyfile(self.db, db_m_rs)
         m_py = app.commit_check_run(
@@ -3817,8 +3817,8 @@ fault_threshold = 2
             '{"key":"existing-key","title":"t1","body":"b1"}\n'
             '{"key":"brand-new-key","title":"t2","body":"b2"}\n'
         ).encode('utf-8')
-        db_py = self.root / 'f6_py.sqlite3'
-        db_rs = self.root / 'f6_rs.sqlite3'
+        db_py = self.register_db(self.root / 'f6_py.sqlite3')
+        db_rs = self.register_db(self.root / 'f6_rs.sqlite3')
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         shutil.copyfile(self.db, db_py)
@@ -3966,8 +3966,8 @@ if 'build' in sys.argv:
                     [(app._iso_utc(cutoff_ts - 50), app._iso_utc(cutoff_ts - 49)) for _ in range(n_runs)],
                 )
 
-        db_py = self.root / 'g1_py.sqlite3'
-        db_rs = self.root / 'g1_rs.sqlite3'
+        db_py = self.register_db(self.root / 'g1_py.sqlite3')
+        db_rs = self.register_db(self.root / 'g1_rs.sqlite3')
         seed_many(db_py)
         seed_many(db_rs)
         # H12: Deterministic deadline expiration after 1 batch via injected clock + DB wrapper (independent of SQLite speed)
@@ -4078,8 +4078,8 @@ if 'build' in sys.argv:
             '[core_engine]\nc12 = "rust"\n\n[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
-        db_py = self.root / 'g2_py.sqlite3'
-        db_rs = self.root / 'g2_rs.sqlite3'
+        db_py = self.register_db(self.root / 'g2_py.sqlite3')
+        db_rs = self.register_db(self.root / 'g2_rs.sqlite3')
         cfg_py = self.repo / 'checks_py.toml'
         cfg_py.write_text('[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n', encoding='utf-8')
         _git(self.repo, 'add', 'checks_py.toml')
@@ -4113,7 +4113,7 @@ if 'build' in sys.argv:
 
         results = {}
         for label, cfg in (('py', cfg_py), ('rs', self.config)):
-            db_p = self.root / f'g3_{label}.sqlite3'
+            db_p = self.register_db(self.root / f'g3_{label}.sqlite3')
             clock = FakeClock()
             orig_sync = app.sync_checks_mirror
 
@@ -4249,7 +4249,7 @@ if 'build' in sys.argv:
         sent_logs = {}
         for label, cfg in (('py', cfg_py), ('rs', self.config)):
             self.wake_log.unlink(missing_ok=True)
-            db_p = self.root / f'g11_{label}.sqlite3'
+            db_p = self.register_db(self.root / f'g11_{label}.sqlite3')
             clock = FakeClock()
             body, rc = app.run_check_tick(
                 db_p, cfg, run_inbox_bin=str(self.run_inbox),
@@ -4354,8 +4354,8 @@ if 'build' in sys.argv:
         self.assertLess(len(nested_line), 65536)
         self.assertEqual(app.parse_check_jsonl(nested_line, engine='python')[0], True)
 
-        db_py = self.root / 'h5_py.sqlite3'
-        db_rs = self.root / 'h5_rs.sqlite3'
+        db_py = self.register_db(self.root / 'h5_py.sqlite3')
+        db_rs = self.register_db(self.root / 'h5_rs.sqlite3')
         shutil.copyfile(self.db, db_py)
         shutil.copyfile(self.db, db_rs)
         r_py = app.commit_check_run(
@@ -4379,8 +4379,8 @@ if 'build' in sys.argv:
             pad = total_len - len(prefix) - len(mid)
             payload = (prefix + ('a' * pad) + mid).encode('utf-8')
             self.assertEqual(len(payload), total_len)
-            db_b_py = self.root / f'h5_b_py_{total_len}.sqlite3'
-            db_b_rs = self.root / f'h5_b_rs_{total_len}.sqlite3'
+            db_b_py = self.register_db(self.root / f'h5_b_py_{total_len}.sqlite3')
+            db_b_rs = self.register_db(self.root / f'h5_b_rs_{total_len}.sqlite3')
             shutil.copyfile(self.db, db_b_py)
             shutil.copyfile(self.db, db_b_rs)
             rb_py = app.commit_check_run(
@@ -4424,7 +4424,7 @@ if 'build' in sys.argv:
         )
         for label, toml_body in cases:
             for c1 in ('python', 'rust'):
-                db_case = self.root / f'j2_{label}_{c1}.sqlite3'
+                db_case = self.register_db(self.root / f'j2_{label}_{c1}.sqlite3')
                 self._commit_config(
                     f'[core_engine]\nc1 = "{c1}"\n\n[[checks]]\n{toml_body}',
                     {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
@@ -4459,7 +4459,7 @@ if 'build' in sys.argv:
     def test_j4_commit_check_run_rust_accepts_open_tasks_over_1mib_and_caps_at_64mib(self):
         # Case 1 (CR#4): 600-char check name + 1700 events each with 1 open task (> 1 MiB commit_req)
         long_name = 'c' * 600
-        db_long = self.root / 'j4_long.sqlite3'
+        db_long = self.register_db(self.root / 'j4_long.sqlite3')
         app.ensure_check_schema(db_long)
         lines_long = [f'{{"key":"k{i:04d}","title":"t","body":""}}' for i in range(1700)]
         raw_long = '\n'.join(lines_long).encode('utf-8')
@@ -4480,7 +4480,7 @@ if 'build' in sys.argv:
                 )
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         chk_long = {'name': long_name, 'skill': 's1', 'fault_threshold': 3, 'clock_anomaly': False}
-        db_long_py = self.root / 'j4_long_py.sqlite3'
+        db_long_py = self.register_db(self.root / 'j4_long_py.sqlite3')
         shutil.copyfile(db_long, db_long_py)
         r_long_py = app.commit_check_run(
             db_long_py, 1, chk_long, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
@@ -4496,7 +4496,7 @@ if 'build' in sys.argv:
         self.assertEqual(r_long_rs['outcome'], r_long_py['outcome'])
 
         # Case 2 (CR#4): short check name + 10,000 duplicate open tasks for same key (> 1 MiB commit_req)
-        db_dup = self.root / 'j4_dup.sqlite3'
+        db_dup = self.register_db(self.root / 'j4_dup.sqlite3')
         app.ensure_check_schema(db_dup)
         with contextlib.closing(sqlite3.connect(db_dup)) as conn:
             with conn:
@@ -4511,7 +4511,7 @@ if 'build' in sys.argv:
                 )
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         chk_dup = {'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'clock_anomaly': False}
-        db_dup_py = self.root / 'j4_dup_py.sqlite3'
+        db_dup_py = self.register_db(self.root / 'j4_dup_py.sqlite3')
         shutil.copyfile(db_dup, db_dup_py)
         raw_dup = b'{"key":"k1","title":"t","body":"b"}\n'
         r_dup_py = app.commit_check_run(

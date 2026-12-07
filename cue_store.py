@@ -922,15 +922,19 @@ class Store:
 
     def receive_post(self, post_id, payload):
         """配送試行の受領を記録する。完全 Pull 配送側が宛先 worker の受領を確認したときに呼ぶ接続点で、
-        worker inbox ファイルへの実体化は Cue の外にある。受領済みへの再受領は 409
-        (proofs/DeliveryAttempt.lean の receivedIsTerminal)。"""
-        object_fields(payload, (), ('received_by',))
+        worker inbox ファイルへの実体化は Cue の外にある。任意の task_id が渡された場合は対象 post の
+        task_id と一致することを検証し、id 再利用による stale ack を 409 で拒否する。受領済みへの
+        再受領も 409 (proofs/DeliveryAttempt.lean の receivedIsTerminal)。"""
+        object_fields(payload, (), ('received_by', 'task_id'))
         received_by = text(payload.get('received_by', ''), 'received_by', 200, empty=True)
+        expected_task_id = text(payload['task_id'], 'task_id', 200) if 'task_id' in payload else None
         with self.db() as connection:
             connection.execute('BEGIN IMMEDIATE')
             row = connection.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
             if not row:
                 raise AppError(404, '配送試行が見つかりません')
+            if expected_task_id is not None and row['task_id'] != expected_task_id:
+                raise AppError(409, '配送試行の task_id が一致しません')
             if row['state'] != 'unreceived':
                 raise AppError(409, 'この配送試行は受領済みです')
             connection.execute("UPDATE posts SET state='received', received_at=?, received_by=? WHERE id=? AND state='unreceived'",

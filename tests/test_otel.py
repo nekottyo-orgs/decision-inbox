@@ -642,7 +642,7 @@ class OTelMetricsTests(StoreTestCase):
 
         # Baseline with OTel disabled
         base_clock = _FakeClock()
-        base_db = self.root / 'base.sqlite3'
+        base_db = self.register_db(self.root / 'base.sqlite3')
         base_body, base_rc = run_check_tick(
             base_db, self.config,
             now_fn=base_clock.now, mono_fn=base_clock.monotonic,
@@ -659,7 +659,7 @@ class OTelMetricsTests(StoreTestCase):
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{closed_port}'}), \
                 _capture_stderr(err_refused):
             body_refused, rc_refused = run_check_tick(
-                self.root / 'refused.sqlite3', self.config,
+                self.register_db(self.root / 'refused.sqlite3'), self.config,
                 now_fn=clock_refused.now, mono_fn=clock_refused.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -701,7 +701,7 @@ class OTelMetricsTests(StoreTestCase):
             with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{hang_port}'}), \
                     _capture_stderr(err_to):
                 body_to, rc_to = run_check_tick(
-                    self.root / 'timeout.sqlite3', self.config,
+                    self.register_db(self.root / 'timeout.sqlite3'), self.config,
                     now_fn=clock_to.now, mono_fn=clock_to.monotonic,
                     deliver_fn=lambda c, t: True,
                 )
@@ -727,7 +727,7 @@ class OTelMetricsTests(StoreTestCase):
         with mock.patch.dict(os.environ, {'OTEL_EXPORTER_OTLP_ENDPOINT': err_server.endpoint}), \
                 _capture_stderr(err_500):
             body_500, rc_500 = run_check_tick(
-                self.root / 'http500.sqlite3', self.config,
+                self.register_db(self.root / 'http500.sqlite3'), self.config,
                 now_fn=clock_500.now, mono_fn=clock_500.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -742,7 +742,7 @@ class OTelMetricsTests(StoreTestCase):
                 mock.patch.object(_OTelMetricsBatch, 'build_payload', side_effect=RuntimeError('bug in payload')), \
                 _capture_stderr(err_exc):
             body_exc, rc_exc = run_check_tick(
-                self.root / 'exc.sqlite3', self.config,
+                self.register_db(self.root / 'exc.sqlite3'), self.config,
                 now_fn=clock_exc.now, mono_fn=clock_exc.monotonic,
                 deliver_fn=lambda c, t: True,
             )
@@ -775,7 +775,7 @@ class OTelMetricsTests(StoreTestCase):
                 'OTEL_EXPORTER_OTLP_PROTOCOL': bad_proto,
             }), _capture_stderr(err_buf):
                 body, rc = run_check_tick(
-                    self.root / f'proto-{bad_proto.replace("/", "_")}.sqlite3',
+                    self.register_db(self.root / f'proto-{bad_proto.replace("/", "_")}.sqlite3'),
                     self.config,
                     now_fn=lambda: 1_700_000_000.0,
                     mono_fn=_FakeClock().monotonic,
@@ -2182,7 +2182,7 @@ class OTelMetricsTests(StoreTestCase):
 
         # 1) DB missing tasks table (e.g. skipped tick against a check-only DB):
         #    must NOT emit bogus 0 gauges, while still sending cue.tick.runs and returning rc=0.
-        partial_db = self.root / 'partial.sqlite3'
+        partial_db = self.register_db(self.root / 'partial.sqlite3')
         with contextlib.closing(sqlite3.connect(partial_db)) as conn, conn:
             conn.executescript(
                 '''
@@ -2289,7 +2289,7 @@ class OTelMetricsTests(StoreTestCase):
         clock = _FakeClock(wall=float(now_epoch), mono=100.0)
 
         def _collect_case(name, task_rows, check_task_rows):
-            db = self.root / f'{name}.sqlite3'
+            db = self.register_db(self.root / f'{name}.sqlite3')
             Store(db)
             ensure_check_schema(db)
             with contextlib.closing(sqlite3.connect(db)) as conn, conn:
@@ -2541,7 +2541,7 @@ class OTelMetricsTests(StoreTestCase):
             _git(repo, 'add', '.')
             _git(repo, 'commit', '-m', 'init')
 
-            db = self.root / f'db-{mode}.sqlite3'
+            db = self.register_db(self.root / f'db-{mode}.sqlite3')
             Store(db)
             ensure_check_schema(db)
             now_epoch = 2_000_000_000
