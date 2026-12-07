@@ -6112,7 +6112,7 @@ def run_check_tick(
         effective_reserve = (
             min(CHECK_FINALIZE_RESERVE_SEC, max(0.0, float(tick_budget) * 0.1))
             if finalize_reserve is None
-            else max(0.0, float(finalize_reserve))
+            else min(max(0.0, float(finalize_reserve)), max(0.0, float(tick_budget)))
         )
         end_work_deadline = tick_deadline - effective_reserve
 
@@ -6158,7 +6158,7 @@ def run_check_tick(
         effective_commit_reserve = (
             min(CHECK_COMMIT_RESERVE_SEC, work_budget * 0.1)
             if commit_reserve is None
-            else max(0.0, float(commit_reserve))
+            else min(max(0.0, float(commit_reserve)), work_budget)
         )
         commit_start_deadline = end_work_deadline - effective_commit_reserve
         pre_commit_budget = max(0.0, commit_start_deadline - mono_start)
