@@ -551,22 +551,34 @@ sys.exit(0)
         return stdin, stdout, stderr, close_child_ends, spawned_threads
 
     @contextlib.contextmanager
-    def _spy_pipe_threads(self, spawned, *, fail_on_call=None):
-        orig_start = threading.Thread.start
-        calls = [0]
+    def _spy_pipe_threads(self, spawned, *, fail_on_call=None, fail_on_init=None):
+        orig_thread_cls = threading.Thread
+        orig_start = orig_thread_cls.start
+        init_calls = [0]
+        start_calls = [0]
+
+        def spy_init(*args, **kwargs):
+            if kwargs.get('target') in (app._write_stdin_pipe, app._drain_pipe):
+                init_calls[0] += 1
+                if fail_on_init is not None and init_calls[0] == fail_on_init:
+                    raise MemoryError('simulated thread allocation failure')
+            return orig_thread_cls(*args, **kwargs)
 
         def spy_start(thread_self, *args, **kwargs):
             is_pipe_worker = getattr(thread_self, '_target', None) in (app._write_stdin_pipe, app._drain_pipe)
             if is_pipe_worker:
-                calls[0] += 1
-                if fail_on_call is not None and calls[0] == fail_on_call:
+                start_calls[0] += 1
+                if fail_on_call is not None and start_calls[0] == fail_on_call:
                     raise RuntimeError('simulated thread launch failure')
             res = orig_start(thread_self, *args, **kwargs)
             if is_pipe_worker:
                 spawned.append(thread_self)
             return res
 
-        with mock.patch.object(threading.Thread, 'start', spy_start):
+        with contextlib.ExitStack() as stack:
+            if fail_on_init is not None:
+                stack.enter_context(mock.patch.object(app.threading, 'Thread', spy_init))
+            stack.enter_context(mock.patch.object(orig_thread_cls, 'start', spy_start))
             yield
 
     def _assert_streams_closed_once(self, *streams):
@@ -654,23 +666,27 @@ sys.exit(0)
             self.assertEqual(len(spawned), 3)
             self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
 
-        # 3. Fail-closed on stdout pipe OSError (must not succeed even if returncode == 0)
-        with self.subTest('pipe_read_error_fail_closed'):
-            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
-            stdout_s.read = mock.MagicMock(side_effect=OSError(errno.EIO, 'pipe read failed'))
-            proc = _FakeAdapterProcess(
-                999_993, stdin_s, stdout_s, stderr_s, returncode=0,
-                wait_fn=lambda _timeout=None: (close_child_ends(), 0)[1],
-            )
-            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
-                    mock.patch.object(app, '_pgid_alive', return_value=False), \
-                    self._spy_pipe_threads(spawned):
-                with self.assertRaises(app.CoreAdapterError) as ctx:
-                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+        # 3. Fail-closed on stdout pipe OSError / ValueError (must not succeed even if returncode == 0)
+        for subtest_name, read_exc in (
+            ('pipe_read_error_fail_closed', OSError(errno.EIO, 'pipe read failed')),
+            ('pipe_read_value_error_fail_closed', ValueError('I/O operation on closed file.')),
+        ):
+            with self.subTest(subtest_name):
+                stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+                stdout_s.read = mock.MagicMock(side_effect=read_exc)
+                proc = _FakeAdapterProcess(
+                    999_993, stdin_s, stdout_s, stderr_s, returncode=0,
+                    wait_fn=lambda _timeout=None: (close_child_ends(), 0)[1],
+                )
+                with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                        mock.patch.object(app, '_pgid_alive', return_value=False), \
+                        self._spy_pipe_threads(spawned):
+                    with self.assertRaises(app.CoreAdapterError) as ctx:
+                        app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
 
-            self.assertIn('failed to read complete stdout', str(ctx.exception))
-            self.assertEqual(len(spawned), 3)
-            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+                self.assertIn('failed to read complete stdout', str(ctx.exception))
+                self.assertEqual(len(spawned), 3)
+                self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
 
         # 4. Thread-start failure cleans up process group, started threads, and unstarted stream
         with self.subTest('thread_start_failure'):
@@ -683,6 +699,26 @@ sys.exit(0)
                     app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
 
             self.assertEqual(len(spawned), 2)
+            self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
+
+        # 5. Thread-creation failure cleans up process group and streams even with uncreated (None) threads
+        with self.subTest('thread_init_failure'):
+            stdin_s, stdout_s, stderr_s, close_child_ends, spawned = self._open_controlled_pipes()
+            proc = _FakeAdapterProcess(999_995, stdin_s, stdout_s, stderr_s, returncode=None)
+            terminate_calls = []
+
+            def spy_terminate(*_a, **_kw):
+                terminate_calls.append(1)
+                close_child_ends()
+
+            with mock.patch.object(app.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(app, '_terminate_process_group', side_effect=spy_terminate), \
+                    self._spy_pipe_threads(spawned, fail_on_init=2):
+                with self.assertRaises(MemoryError):
+                    app._invoke_core_adapter({'op': 'due_info'}, op='due_info', timeout=0.5)
+
+            self.assertEqual(len(terminate_calls), 1)
+            self.assertEqual(len(spawned), 0)
             self._assert_streams_closed_once(stdin_s, stdout_s, stderr_s)
 
     def test_d5_adapter_exit_zero_with_open_pipes_cleans_up_process_group(self):
