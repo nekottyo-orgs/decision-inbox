@@ -79,7 +79,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | --- | --- |
 | `openSession` と `WellFormed` | `Store.open_session` が `BEGIN IMMEDIATE` で書き込みを直列化し、重複を検査して挿入。SQLite の部分一意索引 `sessions_open_native (cli, native_session_id) WHERE closed_at IS NULL` と `sessions_open_slot (run_id, role, pane, socket) WHERE closed_at IS NULL` でも一意性を担保 |
 | `sampleRow` | `Store.sample_session` が `BEGIN IMMEDIATE` 内で行 ID・終了時刻・現在の UTC 時刻を照合し、計測列だけを単一の `UPDATE` で最大値に更新。別の行と所属・終了情報を保持し、終了後または現在より後の観測を拒否すること、累積値が減らないことを証明し、再試行と欠測は `#guard` でも検査 |
-| `closeSession` (`byNative` / `bySlot`) | `Store.close_session` が `BEGIN IMMEDIATE` 内で `closed_at IS NULL` の一致行を引き、0 件なら 404、複数件 (`--pane` / `--socket` / `--run-id` で role が重複する場合) なら 409 で拒否し、1 件のときだけ `closed_at` と `close_reason` を更新 |
+| `closeSession` (`byId` / `byNative` / `bySlot`) | `Store.close_session` が `BEGIN IMMEDIATE` 内で `closed_at IS NULL` の一致行を引き、0 件なら 404、複数件 (`--pane` / `--socket` / `--run-id` で role が重複する場合) なら 409 で拒否し、1 件のときだけ `closed_at` と `close_reason` を更新。`byId` は同じネイティブ ID が再登録された後も、照合済みの行だけを対象にすることを `#guard` で検査 |
 | `Closure` (`closedAt`, `reason`) | 開いた行は `closed_at IS NULL` かつ `close_reason = ''`、`close` 時にのみ `closed_at` (ISO 8601) と `close_reason` (`normal` / `replaced` / `crashed` / `closed`) を同時設定 |
 
 前提は、SQLite の `BEGIN IMMEDIATE` が書き込みを直列化すること、部分一意索引 `WHERE closed_at IS NULL` が開いた行にだけ効くこと、および `INTEGER PRIMARY KEY` が一意な単調 ID を割り当てること。時刻は自然数で表し、書き込みトランザクションの順序に対して UTC の壁時計が逆転しないと仮定する。transcript の集計と観測時刻の取得は収集側の前提とする。文字列長・サロゲート・ISO 8601 の解析、`session list` の絞り込み (`--run-id` / `--cli` / `--open-only` / `--since` / `--until`)、SQLite の 2 接続競合、および `PRAGMA user_version = 2` を保った旧 release DB 互換は `tests/test_sessions.py` で検査する。

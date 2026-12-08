@@ -5234,6 +5234,7 @@ def main(argv=None):
             sub.add_argument('--socket', required=True)
             sub.add_argument('--req', help='関連する依頼 id (task id)')
         elif name == 'close':
+            sub.add_argument('--id', type=int, help='session list の行 ID')
             sub.add_argument('--session-id', help='--cli と組で指定する')
             sub.add_argument('--cli', help='--session-id と組で指定する (' + ' / '.join(SESSION_CLIS) + ')')
             sub.add_argument('--pane', help='--socket・--run-id と組で指定する')
@@ -5371,7 +5372,7 @@ def main(argv=None):
                 result = store.open_session(payload)
             elif args.session_command == 'close':
                 result = store.close_session(
-                    cli=args.cli, native_session_id=args.session_id,
+                    row_id=args.id, cli=args.cli, native_session_id=args.session_id,
                     run_id=args.run_id, pane=args.pane, socket=args.socket,
                     role=args.role, reason=args.reason,
                 )
