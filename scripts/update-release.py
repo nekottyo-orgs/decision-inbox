@@ -96,9 +96,33 @@ def unpack(archive, destination):
     return paths
 
 
+def release_entries(directory):
+    """Return the regular files and directories contained in a release."""
+    files = set()
+    directories = set()
+    pending = [(directory, PurePosixPath())]
+    while pending:
+        base, prefix = pending.pop()
+        with os.scandir(base) as entries:
+            for entry in entries:
+                relative = prefix / entry.name
+                if entry.is_symlink():
+                    raise UpdateError('An existing release differs from the verified archive'
+                                      f' (unexpected symlink: {str(relative)!r})')
+                if entry.is_dir(follow_symlinks=False):
+                    directories.add(relative)
+                    pending.append((Path(entry.path), relative))
+                elif entry.is_file(follow_symlinks=False):
+                    files.add(relative)
+                else:
+                    raise UpdateError('An existing release differs from the verified archive'
+                                      f' (unexpected entry: {str(relative)!r})')
+    return files, directories
+
+
 def cli_list(release, db):
-    result = json.loads(run('CLI could not open the DB copy', sys.executable, release / 'app.py',
-                            '--db', db, 'list', '--include-withdrawn'))
+    result = json.loads(run('CLI could not open the DB copy', sys.executable, '-B',
+                            release / 'app.py', '--db', db, 'list', '--include-withdrawn'))
     if not isinstance(result.get('decisions'), list):
         raise UpdateError('Invalid CLI decisions response')
     decisions = {}
@@ -114,7 +138,7 @@ def backup_and_check(previous, candidate, db, root, temporary):
     backups = root / 'backups'
     backups.mkdir(mode=0o700, exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix='before-release-', dir=backups)) / 'decisions.sqlite3'
-    run('DB backup failed', sys.executable, previous / 'app.py', '--db', db,
+    run('DB backup failed', sys.executable, '-B', previous / 'app.py', '--db', db,
         'backup', '--output', backup)
     print(f'DB backup: {backup}', flush=True)
     copy = temporary / 'decisions-copy.sqlite3'
@@ -285,7 +309,7 @@ def activate(args, cli, current, previous_target, old, candidate, temporary, db)
     try:
         switch(current, candidate_target, previous_target, temporary)
         require_current(current, candidate_target)
-        run('CLI could not start', cli, '--help')
+        run('CLI could not start', sys.executable, '-B', cli, '--help')
         require_current(current, candidate_target)
         relink(candidate)
         previous_pid = restart(args, current, candidate_target, db)
@@ -347,14 +371,21 @@ def update(args):
             if candidate.exists() or candidate.is_symlink():
                 if (candidate.is_symlink() or not candidate.is_dir()
                         or not os.access(candidate / 'app.py', os.X_OK)
-                        or (has_adapter and not os.access(candidate / ADAPTER, os.X_OK))
+                        or (has_adapter and not os.access(candidate / ADAPTER, os.X_OK))):
+                    raise UpdateError('An existing release differs from the verified archive')
+                actual_files, actual_directories = release_entries(candidate)
+                expected_directories = {
+                    parent for path in files for parent in path.parents
+                    if parent != PurePosixPath()
+                }
+                if (actual_files != files or actual_directories != expected_directories
                         or any((candidate / path).resolve() != candidate / path
                                or not (candidate / path).is_file()
                                or sha256(candidate / path) != sha256(staged / path) for path in files)):
                     raise UpdateError('An existing release differs from the verified archive')
             if candidate == old:
                 require_current(current, previous_target)
-                run('CLI could not start', cli, '--help')
+                run('CLI could not start', sys.executable, '-B', cli, '--help')
                 verify_plugin(candidate)
                 verify_web_process(args, current, previous_target, db, candidate)
                 require_current(current, previous_target)

@@ -250,6 +250,69 @@ print(f'n127.0.0.1:{port}')
         self.assert_preserved()
         self.assertFalse((self.root / 'extra').exists())
 
+    def make_existing_release(self, extras=()):
+        candidate = self.root / 'releases' / ('a' * 40)
+        for name in FILES:
+            target = candidate / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((self.payload / name).read_bytes())
+        (candidate / 'app.py').chmod(0o755)
+        (candidate / 'cue-core-adapter').chmod(0o755)
+        for name in extras:
+            target = candidate / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('unexpected', encoding='utf-8')
+        return candidate
+
+    def test_existing_release_with_matching_files_is_reused(self):
+        self.make_existing_release()
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current.resolve().name, 'a' * 40)
+
+    def test_existing_release_with_extra_file_is_rejected(self):
+        self.make_existing_release(extras=('notes.txt',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_extra_file_in_subdirectory_is_rejected(self):
+        self.make_existing_release(extras=('frontend/dist/extra.js',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_hidden_extra_file_is_rejected(self):
+        self.make_existing_release(extras=('.hidden',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_unexpected_symlink_is_rejected(self):
+        candidate = self.make_existing_release()
+        (candidate / 'notes.txt').symlink_to(self.payload / 'app.py')
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_empty_directory_is_rejected(self):
+        candidate = self.make_existing_release()
+        (candidate / 'empty').mkdir()
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
     def test_incompatible_candidate_keeps_current_and_preserves_backup(self):
         (self.payload / 'app.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
         self.make_archive()
