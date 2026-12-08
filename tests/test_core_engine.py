@@ -3965,7 +3965,7 @@ fault_threshold = 2
         pkg_root = self.root / 'pkg-repo'
         pkg_root.mkdir()
         for rel in (
-            'app.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'assets/demo-flow.svg',
+            'app.py', 'cue_claims.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'assets/demo-flow.svg',
             'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
             'scripts/package-release.sh',
         ):
@@ -4005,6 +4005,7 @@ if 'build' in sys.argv:
             modes = {m.name: (m.mode & 0o777) for m in tf.getmembers()}
         self.assertEqual(modes['app.py'], 0o755)
         self.assertEqual(modes['cue-core-adapter'], 0o755)
+        self.assertEqual(modes['cue_claims.py'], 0o644)
         self.assertEqual(modes['cue_gauges.py'], 0o644)
         self.assertEqual(modes['cue_model.py'], 0o644)
         self.assertEqual(modes['cue_otel.py'], 0o644)
