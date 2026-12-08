@@ -347,10 +347,14 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 
 `config` (TOML をパースしたスナップショット) と `command_context` (グルーが
 解決した `checkout_root` と `resolved_commands`) を検証する。整数フィールドへの
-小数 (`3.0`) や重複キー、非有限数 (`1e400`) は fail-closed で拒否する
-(`invalid_request` または `valid: false`)。`config` は `RawValue` から直接
-`ConfigValue` に変換するため、`{"$serde_json::private::Number": ...}` 形式の
-オブジェクトも通常の JSON オブジェクトとして扱われ、数値フィールドでは
+小数 (`3.0`) や重複キー、非有限数 (`1e400` / `10**400`)、深いネスト (`>= 128` 段)
+は fail-closed で拒否する (`invalid_request` または `valid: false`)。`config`
+ペイロードの非有限数 (`non_finite_number`) および再帰上限超過
+(`recursion_limit_exceeded`) は、設定ミスとして分類できるよう構造化応答
+(`"ok": true, "valid": false, "error": {...}`) を返す (`command_context` 欠落・
+重複キー等のプロトコル違反は従来どおり `invalid_request`)。`config` は `RawValue`
+から直接 `ConfigValue` に変換するため、`{"$serde_json::private::Number": ...}`
+形式のオブジェクトも通常の JSON オブジェクトとして扱われ、数値フィールドでは
 `valid: false`、`env` キーでは通常文字列キーとして Python と一致して処理される。
 検証成功時は `"valid": true` と `checks` / `task_stagnation` を返し、
 ポリシー拒否時は `"ok": true, "valid": false, "error": {...}` を返す。
@@ -484,8 +488,10 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   これにより `{"$serde_json::private::Number": "10.5"}` 等のオブジェクト
   (Unicode エスケープ鍵を含む) は数値フィールドで `valid: false` として拒否され、
   `env` のキー名 `"$serde_json::private::Number"` や数値 `-0` (`Int(0)` として
-  ポリシー判定へ委譲) も Python と一致する。なお非有限数値リテラル (`1e400`) は
-  デコード段階で `invalid_request` として拒否する。
+  ポリシー判定へ委譲) も Python と一致する。なお `config` 内の非有限数値
+  (`1e400` や `f64` 範囲外の巨大整数 `10**400`) および `MAX_CONFIG_JSON_DEPTH`
+  (128) 以上のネスト超過は、`validate_config` に限り `"ok": true, "valid": false`
+  (`non_finite_number` / `recursion_limit_exceeded`) として返す。
 - adapter の `f64` 出力テキスト表現は `[1e-9, 1e-4)` の範囲で Python `json.dumps`
   と異なる (値はビット一致) ため、将来の shadow 比較はパース済み JSON 値で行う前提とする。
 - C2 / C4–C8 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。

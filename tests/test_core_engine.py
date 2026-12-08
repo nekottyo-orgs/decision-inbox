@@ -5257,6 +5257,104 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             with self.assertRaises(app.CoreAdapterError, msg=f'expected rejection for {bad_deferred}'):
                 app._invoke_core_adapter(bad_req, op='check_status_data')
 
+    def test_cr5_validate_config_parse_failures_classify_as_config_error(self):
+        nested_200 = '[' + '.'.join(['k'] * 200) + ']\nx = 1\n'
+        nested_127 = '[' + '.'.join(['k'] * 127) + ']\nx = 1\n'
+        nested_128 = '[' + '.'.join(['k'] * 128) + ']\nx = 1\n'
+        inline_nested_200 = '{k = ' * 199 + '{k = 1' + '}' * 200
+        bad_cases = (
+            (
+                'interval_10_pow_400',
+                f'[[checks]]\nname = "c1"\ninterval = 1{"0" * 400}\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            ),
+            (
+                'interval_neg_10_pow_400',
+                f'[[checks]]\nname = "c1"\ninterval = -1{"0" * 400}\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            ),
+            (
+                'nested_200_top_level',
+                f'checks = []\n{nested_200}',
+            ),
+            (
+                'nested_200_in_check_entry',
+                f'[[checks]]\nname = "c1"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\nextra = {inline_nested_200}\n',
+            ),
+            (
+                'nested_127_boundary',
+                f'checks = []\n{nested_127}',
+            ),
+            (
+                'nested_128_boundary',
+                f'checks = []\n{nested_128}',
+            ),
+            (
+                'interval_neg_5_control',
+                '[[checks]]\nname = "c1"\ninterval = -5\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+            ),
+        )
+        for label, toml_body in bad_cases:
+            for c1 in ('python', 'rust'):
+                db_case = self.register_db(self.root / f'cr5_{label}_{c1}.sqlite3')
+                self._commit_config(
+                    f'[core_engine]\nc1 = "{c1}"\n\n{toml_body}',
+                    {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+                )
+                with self.assertRaises(app.CheckConfigError, msg=f'{label} c1={c1}'):
+                    app.load_and_validate_checks_config(self.config)
+                clock = FakeClock()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    body, rc = app.run_check_tick(
+                        db_case, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False,
+                    )
+                self.assertEqual((rc, body['status']), (1, 'config_error'), f'{label} c1={c1}')
+                with contextlib.closing(sqlite3.connect(db_case)) as conn:
+                    st = conn.execute('SELECT status FROM check_ticks ORDER BY id DESC LIMIT 1').fetchone()[0]
+                self.assertEqual(st, 'config_error', f'{label} c1={c1}')
+
+        # Boundary & control: valid finite large integer (10**18) and normal config remain valid / ok
+        for label, interval_lit, expected_interval in (
+            ('normal_60', '60', 60.0),
+            ('large_finite_10_pow_18', f'1{"0" * 18}', 1e18),
+        ):
+            for c1 in ('python', 'rust'):
+                db_case = self.register_db(self.root / f'cr5_ok_{label}_{c1}.sqlite3')
+                self._commit_config(
+                    f'[core_engine]\nc1 = "{c1}"\n\n[[checks]]\nname = "c1"\ninterval = {interval_lit}\ncommand = "scripts/ok.sh"\ntimeout = 10\nskill = "s1"\n',
+                    {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
+                )
+                _, _, checks_cfg, _, _ = app.load_and_validate_checks_config(self.config)
+                self.assertEqual(checks_cfg[0]['interval'], expected_interval, f'{label} c1={c1}')
+                clock = FakeClock()
+                body, rc = app.run_check_tick(
+                    db_case, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False,
+                )
+                self.assertEqual((rc, body['status']), (0, 'ok'), f'{label} c1={c1}')
+
+        # Non-validate_config ops still raise CoreAdapterError on non-finite numbers
+        for bad_req, op_name in (
+            (
+                {'op': 'due_info', 'tick_started_ts': 10**400, 'row': {'interval': 300}},
+                'due_info',
+            ),
+            (
+                {'op': 'select_due', 'tick_started_ts': 1000.0, 'checks': [{'name': 'a', 'interval': 10**400}]},
+                'select_due',
+            ),
+            (
+                {
+                    'op': 'detect_stagnation',
+                    'config': {'enabled': True, 'threshold_seconds': 7200},
+                    'now_ts': 10**400,
+                    'candidates': [],
+                    'open_notice': None,
+                    'last_done_at': None,
+                },
+                'detect_stagnation',
+            ),
+        ):
+            with self.assertRaises(app.CoreAdapterError, msg=f'expected CoreAdapterError for {op_name}'):
+                app._invoke_core_adapter(bad_req, op=op_name)
+
 
 if __name__ == '__main__':
     unittest.main()

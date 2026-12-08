@@ -94,6 +94,8 @@ VALIDATE_CONFIG_ERROR_CODES = frozenset({
     'invalid_resolved_command_path',
     'command_outside_checkout',
     'command_not_found',
+    'non_finite_number',
+    'recursion_limit_exceeded',
 })
 
 DEFAULT_SEED = 848
@@ -1960,6 +1962,20 @@ def _gen_validate_config(rng, rand_count):
     add({'checks': [], 'core_engine': {'c2': True}})
     add({'checks': [], 'core_engine': {'c2': 1}})
     add({'checks': [], 'core_engine': {'c2': []}})
+
+    # Config JSON parse failures classified as valid=False (non_finite_number / recursion_limit_exceeded)
+    # and MAX_CONFIG_JSON_DEPTH (128) boundary.
+    def nested_obj(depth):
+        node = 'leaf'
+        for _ in range(depth):
+            node = {'k': node}
+        return node
+
+    add({'checks': [base_chk(interval=10 ** 400)]})
+    add({'checks': [base_chk(interval=-(10 ** 400))]})
+    add({'checks': [], 'extra': nested_obj(127)})
+    add({'checks': [], 'extra': nested_obj(128)})
+    add({'checks': [base_chk(extra=nested_obj(200))]})
 
     # Seeded random mix of valid & invalid configs
     for i in range(rand_count):
