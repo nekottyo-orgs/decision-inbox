@@ -16,7 +16,7 @@ from uuid import UUID
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import AppError, Store, make_server
+from app import AppError, Store, host_matches_allowed, make_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -585,6 +585,44 @@ class HTTPTests(StoreTestCase):
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
 
+    def test_web_allowed_hosts_compare_host_case_insensitively(self):
+        public = 'cue.example.ts.net'
+        # allowed 側と Host 側のどちらに大文字が混じっても同じホスト名として扱う
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='Cue.Example.TS.Net')
+        for host in (f'{public}:8443', f'{public.upper()}:8443'):
+            with self.subTest(host=host):
+                self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': host})[0], 200)
+        # Origin のホスト名も大小文字を区別せず、同じ Host とみなす
+        self.assertEqual(self.request('GET', '/api/decisions', headers={
+            'Host': f'{public.upper()}:8443', 'Origin': f'https://{public}:8443',
+        })[0], 200)
+        # 許可していないホストは大文字でも通さない
+        for host in ('not-' + public, f'not-{public}'.upper(), f'{public}.evil'):
+            with self.subTest(host=host):
+                self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{host}:8443'})[0], 403)
+
+        # ポート付きの allowed は大小文字を無視してもポートは完全一致
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='Cue.Example.TS.Net:8443')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{public.upper()}:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': f'{public.upper()}:9443'})[0], 403)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': public.upper()})[0], 403)
+
+        # ブラケット付き IPv6 もホスト部だけ大小文字を無視する
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:DB8::1]')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::2]:8443'})[0], 403)
+        self.start_with_env(CUE_WEB_ALLOWED_HOSTS='[2001:DB8::1]:8443')
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:8443'})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': '[2001:db8::1]:9443'})[0], 403)
+
+        # 既定の loopback も Host / Origin の大小文字を区別しない
+        self.start_with_env()
+        local = f'localhost:{self.port}'
+        self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': local.upper()})[0], 200)
+        self.assertEqual(self.request('GET', '/api/decisions', headers={
+            'Host': local.upper(), 'Origin': f'http://{local}',
+        })[0], 200)
+
     def test_cross_site_navigation_allows_only_get_navigate(self):
         public = 'cue.example.ts.net'
         public_host = f'{public}:8443'
@@ -773,6 +811,26 @@ class HTTPTests(StoreTestCase):
             self.assertNotIn('Traceback', invalid_date.stderr)
             self.assertEqual(set(json.loads(invalid_date.stderr)), {'error'})
             self.assertEqual(len(Store(self.db).list()), 1)
+
+
+class HostMatchesAllowedTests(unittest.TestCase):
+    def test_host_and_allowed_are_compared_case_insensitively(self):
+        self.assertTrue(host_matches_allowed('EXAMPLE.COM', ['example.com']))
+        self.assertTrue(host_matches_allowed('Example.COM:8443', ['example.com:8443']))
+        self.assertTrue(host_matches_allowed('[2001:DB8::1]:8443', ['[2001:db8::1]']))
+        self.assertTrue(host_matches_allowed('[2001:DB8::1]:8443', ['[2001:db8::1]:8443']))
+        self.assertFalse(host_matches_allowed('EXAMPLE.COM', ['example.org']))
+        self.assertFalse(host_matches_allowed('EXAMPLE.COM:8443', ['example.com:9443']))
+
+    def test_invalid_hosts_are_rejected_without_exceptions(self):
+        for host, allowed in (
+            ('', ['example.com']),
+            (':8443', ['example.com']),
+            ('[2001:db8::1', ['[2001:db8::1]']),
+            ('[2001:db8::1]:8443', []),
+        ):
+            with self.subTest(host=host, allowed=allowed):
+                self.assertFalse(host_matches_allowed(host, allowed))
 
 
 class CueStoreFacadeTests(unittest.TestCase):
