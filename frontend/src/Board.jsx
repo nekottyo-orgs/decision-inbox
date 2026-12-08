@@ -179,24 +179,31 @@ function Thread({taskId, lanes, onOpenDecision}) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [postError, setPostError] = useState('');
-  const alive = useRef(true);
+  // 現在の task の effect が持つ load だけを send 後の再取得に使う。
+  // effect ごとのローカル変数 alive で、古い task の応答は捨てる。
+  const loadRef = useRef(null);
 
-  async function load() {
-    try {
-      const data = await fetchJson(`/api/tasks/${encodeURIComponent(taskId)}/thread`);
-      if (alive.current) { setThread(data); setError(''); }
-    } catch {
-      if (alive.current) setError('thread を読み込めませんでした。自動で再試行します。');
-    }
-  }
   useEffect(() => {
-    alive.current = true;
+    let alive = true;
+    async function load() {
+      try {
+        const data = await fetchJson(`/api/tasks/${encodeURIComponent(taskId)}/thread`);
+        if (alive) { setThread(data); setError(''); }
+      } catch {
+        if (alive) setError('thread を読み込めませんでした。自動で再試行します。');
+      }
+    }
+    loadRef.current = {taskId, load};
     setThread(null);
     setDraft('');
     setPostError('');
     load();
     const timer = setInterval(load, 5000);
-    return () => { alive.current = false; clearInterval(timer); };
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      if (loadRef.current && loadRef.current.load === load) loadRef.current = null;
+    };
   }, [taskId]);
 
   async function send() {
@@ -206,8 +213,10 @@ function Thread({taskId, lanes, onOpenDecision}) {
     setPostError('');
     try {
       await fetchJson(`/api/tasks/${encodeURIComponent(taskId)}/posts`, {body});
+      // 投稿中に別 task へ切り替わっていたら、新しい画面の state には触らない。
+      if (loadRef.current?.taskId !== taskId) return;
       setDraft('');
-      await load();
+      await loadRef.current.load();
     } catch (sendError) {
       setPostError(`投稿できませんでした。${sendError.message}。入力は保持しています。`);
     } finally { setSending(false); }
