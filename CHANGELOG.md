@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.25](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.24...v0.0.25) - 2026-12-08
+
+- validate_config の adapter 解析失敗を config_error に分類する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/130
+
 ## [v0.0.24](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.23...v0.0.24) - 2026-12-08
 
 - refactor: app.py から cue_claims.py を切り出す (agents #1142 PR5) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/126
