@@ -694,7 +694,7 @@ class Store:
                 raise AppError(409, '同じ条件の開いた session があります') from None
             return dict(connection.execute('SELECT * FROM sessions WHERE id=?', (cursor.lastrowid,)).fetchone())
 
-    def close_session(self, *, cli=None, native_session_id=None, run_id=None, pane=None, socket=None, role=None, reason=None):
+    def close_session(self, *, row_id=None, cli=None, native_session_id=None, run_id=None, pane=None, socket=None, role=None, reason=None):
         reason = text(reason, 'reason', 64)
         if reason not in SESSION_CLOSE_REASONS:
             raise AppError(400, 'reason は ' + ' / '.join(SESSION_CLOSE_REASONS) + ' のいずれかを指定してください')
@@ -702,7 +702,13 @@ class Store:
         has_slot = any(value is not None for value in (run_id, pane, socket, role))
         if has_native and has_slot:
             raise AppError(400, '--session-id / --cli と --pane / --socket / --run-id は同時に指定できません')
-        if has_native:
+        if row_id is not None:
+            if has_native or has_slot:
+                raise AppError(400, '--id は他の session 選択条件と同時に指定できません')
+            if type(row_id) is not int or not 1 <= row_id < 2**63:
+                raise AppError(400, 'id は正の SQLite 整数を指定してください')
+            where, params = 'id=?', (row_id,)
+        elif has_native:
             if cli is None or native_session_id is None:
                 raise AppError(400, '--session-id と --cli は一緒に指定してください')
             cli = text(cli, 'cli', 64)
@@ -724,7 +730,7 @@ class Store:
             else:
                 where, params = 'run_id=? AND pane=? AND socket=?', (run_id, pane, socket)
         else:
-            raise AppError(400, '--session-id と --cli の組か、--pane・--socket・--run-id の組を指定してください')
+            raise AppError(400, '--id、--session-id と --cli の組、または --pane・--socket・--run-id の組を指定してください')
         with self.db() as connection:
             connection.execute('BEGIN IMMEDIATE')
             rows = connection.execute(f'SELECT id FROM sessions WHERE {where} AND closed_at IS NULL', params).fetchall()

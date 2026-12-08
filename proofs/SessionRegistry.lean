@@ -62,6 +62,7 @@ structure OpenRequest where
   deriving DecidableEq
 
 inductive CloseTarget where
+  | byId (id : Nat)
   | byNative (key : NativeKey)
   | bySlot (runId pane socket : String) (role : Option Role := none)
   deriving DecidableEq
@@ -89,6 +90,7 @@ def OpenRequest.slotKey (req : OpenRequest) : SlotKey :=
 def matchesOpen (target : CloseTarget) (s : Session) : Bool :=
   s.isOpen &&
     match target with
+    | .byId id => s.id == id
     | .byNative key => s.nativeKey == key
     | .bySlot runId pane socket none =>
         s.runId == runId && s.pane == pane && s.socket == socket
@@ -439,6 +441,11 @@ theorem sampleMonotone (s : Session) (id observedAt now : Nat) (turnCount inputT
   guard (closeSession r3 (.byNative ⟨.claude, "uuid-claude-1"⟩) 121 .normal == none)
   -- Closing unknown session is rejected
   guard (closeSession r3 (.byNative ⟨.claude, "unknown"⟩) 121 .normal == none)
+  -- A stale row ID cannot close a new registration of the same native session.
+  let (reopened, rOther) ← openSession r3 { req1 with runId := "run-2" } 124
+  guard (closeSession rOther (.byId s1.id) 125 .replaced == none)
+  let (closedOther, _) ← closeSession rOther (.byId reopened.id) 125 .normal
+  guard (closedOther.id == reopened.id)
   -- Slot can be reopened after close, and closed record remains immutable
   let (s3, r4) ← openSession r3 { req1 with nativeSessionId := "uuid-claude-2" } 125
   guard (s3.id != s1.id && r4.sessions.contains c1)

@@ -356,6 +356,23 @@ class SessionTests(StoreTestCase):
         self.assertTrue(json.loads(bad_window.stderr)['error'])
         self.assertIn('{"sessions":', self.cli('session', 'list', '--help').stdout)
 
+    def test_close_CLI_の行_ID_は別_run_に再登録した_native_session_を閉じない(self):
+        old = self.store.open_session(self.open_payload())
+        self.store.close_session(cli=old['cli'], native_session_id=old['native_session_id'], reason='normal')
+        new = self.store.open_session(self.open_payload(run_id='run-2'))
+
+        stale = self.cli('session', 'close', '--id', str(old['id']), '--reason', 'replaced')
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertIn('開いた session が見つかりません', json.loads(stale.stderr)['error'])
+        self.assertEqual(self.store.sessions(open_only=True), {'sessions': [new]})
+
+        mixed = self.cli('session', 'close', '--id', str(new['id']), '--cli', new['cli'], '--reason', 'normal')
+        self.assertEqual(mixed.returncode, 1, mixed.stderr)
+        self.assertEqual(self.store.sessions(open_only=True), {'sessions': [new]})
+        closed = self.cli('session', 'close', '--id', str(new['id']), '--reason', 'normal')
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertEqual(json.loads(closed.stdout)['id'], new['id'])
+
     def test_sample_CLI_は再送や逆順で累積値を戻さず欠測を残す(self):
         with patch('cue_model.utc_now', return_value='2000-01-01T10:00:00.000000+00:00'):
             row = self.store.open_session(self.open_payload())
