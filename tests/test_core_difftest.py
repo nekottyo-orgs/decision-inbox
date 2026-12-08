@@ -551,6 +551,45 @@ class CoreDifftestUnitTests(unittest.TestCase):
         )
         self.assertEqual(has_quirk, core_difftest._supports_iso_timestamp(quirk_ts))
 
+        vc_cases = [r for r in cases if r['op'] == 'validate_config']
+        self.assertTrue(any(
+            isinstance(r['input']['config'], dict)
+            and isinstance(r['input']['config'].get('checks'), list)
+            and r['input']['config']['checks']
+            and isinstance(r['input']['config']['checks'][0], dict)
+            and r['input']['config']['checks'][0].get('interval') == 10 ** 400
+            and r['expected'] == {'ok': True, 'op': 'validate_config', 'valid': False}
+            for r in vc_cases
+        ))
+        self.assertTrue(any(
+            isinstance(r['input']['config'], dict)
+            and isinstance(r['input']['config'].get('checks'), list)
+            and r['input']['config']['checks']
+            and isinstance(r['input']['config']['checks'][0], dict)
+            and r['input']['config']['checks'][0].get('interval') == -(10 ** 400)
+            and r['expected'] == {'ok': True, 'op': 'validate_config', 'valid': False}
+            for r in vc_cases
+        ))
+        self.assertTrue(any(
+            isinstance(r['input']['config'], dict)
+            and 'extra' in r['input']['config']
+            and r['expected'] == {'ok': True, 'op': 'validate_config', 'valid': False}
+            for r in vc_cases
+        ))
+        for code in ('non_finite_number', 'recursion_limit_exceeded'):
+            self.assertIsNone(core_difftest._compare_case_response(
+                'validate_config',
+                {'ok': True, 'op': 'validate_config', 'valid': False},
+                {'ok': True, 'op': 'validate_config', 'valid': False, 'error': {'code': code, 'message': 'err'}},
+            ))
+        unknown_diff = core_difftest._compare_case_response(
+            'validate_config',
+            {'ok': True, 'op': 'validate_config', 'valid': False},
+            {'ok': True, 'op': 'validate_config', 'valid': False, 'error': {'code': 'unknown_parse_err', 'message': 'err'}},
+        )
+        self.assertIsNotNone(unknown_diff)
+        self.assertEqual(unknown_diff[0], '$.error')
+
     def test_due_info_iso_quirk_case_is_gated_by_fromisoformat_probe(self):
         quirk_ts = core_difftest._ISO_QUIRK_ZERO_OFFSET_FRACTIONAL
         real_datetime = datetime
@@ -775,6 +814,30 @@ finally:
         self.assertEqual(rep['summary']['mismatched_cases'], 0, rep['mismatches'])
         self.assertEqual(rep['summary']['error_cases'], 0, rep['mismatches'])
         self.assertEqual(rep['summary']['matched_cases'], len(cases))
+
+    def test_validate_config_parse_failure_codes_match_and_fail_without_allowlist(self):
+        vc_cases = core_difftest.generate_cases(seed=848, ops=('validate_config',), random_per_op=0)
+        # Verify the Rust adapter emits both new error codes for generated cases
+        codes_seen = set()
+        for case in vc_cases:
+            resp = core_difftest._invoke_adapter([self.adapter_bin], case['input'], timeout=10.0)
+            if resp.get('valid') is False:
+                codes_seen.add(resp['error']['code'])
+        self.assertIn('non_finite_number', codes_seen)
+        self.assertIn('recursion_limit_exceeded', codes_seen)
+
+        rep = core_difftest.run_cases(vc_cases, adapter_cmd=[self.adapter_bin])
+        self.assertEqual(rep['summary']['mismatched_cases'], 0, rep['mismatches'])
+        self.assertEqual(rep['summary']['error_cases'], 0, rep['mismatches'])
+        self.assertEqual(rep['summary']['matched_cases'], len(vc_cases))
+
+        # Mutation check: removing the two new codes causes exact mismatches on those cases
+        reduced = core_difftest.VALIDATE_CONFIG_ERROR_CODES - {'non_finite_number', 'recursion_limit_exceeded'}
+        with mock.patch.object(core_difftest, 'VALIDATE_CONFIG_ERROR_CODES', reduced):
+            mut_rep = core_difftest.run_cases(vc_cases, adapter_cmd=[self.adapter_bin])
+        self.assertEqual(mut_rep['summary']['error_cases'], 0)
+        self.assertEqual(mut_rep['summary']['mismatched_cases'], 4)
+        self.assertTrue(all(m['field'] == '$.error' for m in mut_rep['mismatches']))
 
 
 if __name__ == '__main__':
