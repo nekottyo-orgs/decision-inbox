@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.26](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.25...v0.0.26) - 2026-12-08
+
+- Board Thread の alive を effect 単位にして画面の上書き競合を修正 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/133
+
 ## [v0.0.25](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.24...v0.0.25) - 2026-12-08
 
 - validate_config の adapter 解析失敗を config_error に分類する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/130
