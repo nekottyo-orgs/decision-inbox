@@ -189,8 +189,28 @@ def launch_environment(description, name, default):
     return next(iter(values)) if values else default
 
 
+def verify_existing_release(candidate, files, expected_hashes, has_adapter):
+    if (candidate.is_symlink() or not candidate.is_dir()
+            or not os.access(candidate / 'app.py', os.X_OK)
+            or (has_adapter and not os.access(candidate / ADAPTER, os.X_OK))):
+        raise UpdateError('An existing release differs from the verified archive')
+    actual_files, actual_directories = release_entries(candidate)
+    expected_directories = {
+        parent for path in files for parent in path.parents
+        if parent != PurePosixPath()
+    }
+    if (actual_files != files or actual_directories != expected_directories
+            or any((candidate / path).resolve() != candidate / path
+                   or not (candidate / path).is_file()
+                   or sha256(candidate / path) != expected_hashes[path] for path in files)):
+        raise UpdateError('An existing release differs from the verified archive')
+
+
 def verify_service(args, current, db):
     description = run('Cannot read the Cue LaunchAgent', 'launchctl', 'print', launch_target(args.service))
+    if launch_environment(description, 'PYTHONDONTWRITEBYTECODE', None) != '1':
+        raise UpdateError('LaunchAgent environment must set PYTHONDONTWRITEBYTECODE=1 '
+                          'so running releases do not gain __pycache__ entries')
     program = re.search(r'(?m)^[ \t]*program = (.+)$', description)
     block = re.search(r'(?m)^[ \t]*arguments = \{\n(.*?)^[ \t]*}', description, re.S)
     arguments = [line.strip() for line in block[1].splitlines()] if block else []
@@ -301,12 +321,15 @@ def switch(current, target, previous, temporary):
     os.replace(replacement, current)
 
 
-def activate(args, cli, current, previous_target, old, candidate, temporary, db):
+def activate(args, cli, current, previous_target, old, candidate, temporary, db,
+             verify_candidate=None):
     verify_plugin(old)
     verify_web_process(args, current, previous_target, db, old)
     print(f'Previous release: {old}\nCandidate release: {candidate}', flush=True)
     candidate_target = str(candidate)
     try:
+        if verify_candidate is not None:
+            verify_candidate()
         switch(current, candidate_target, previous_target, temporary)
         require_current(current, candidate_target)
         run('CLI could not start', sys.executable, '-B', cli, '--help')
@@ -368,22 +391,15 @@ def update(args):
             files = unpack(archive, staged)
             candidate = releases / commit
             has_adapter = ADAPTER in files
+            expected_hashes = {path: sha256(staged / path) for path in files}
+
+            def verify_candidate():
+                verify_existing_release(candidate, files, expected_hashes, has_adapter)
+
             if candidate.exists() or candidate.is_symlink():
-                if (candidate.is_symlink() or not candidate.is_dir()
-                        or not os.access(candidate / 'app.py', os.X_OK)
-                        or (has_adapter and not os.access(candidate / ADAPTER, os.X_OK))):
-                    raise UpdateError('An existing release differs from the verified archive')
-                actual_files, actual_directories = release_entries(candidate)
-                expected_directories = {
-                    parent for path in files for parent in path.parents
-                    if parent != PurePosixPath()
-                }
-                if (actual_files != files or actual_directories != expected_directories
-                        or any((candidate / path).resolve() != candidate / path
-                               or not (candidate / path).is_file()
-                               or sha256(candidate / path) != sha256(staged / path) for path in files)):
-                    raise UpdateError('An existing release differs from the verified archive')
+                verify_candidate()
             if candidate == old:
+                verify_candidate()
                 require_current(current, previous_target)
                 run('CLI could not start', sys.executable, '-B', cli, '--help')
                 verify_plugin(candidate)
@@ -396,7 +412,8 @@ def update(args):
             require_current(current, previous_target)
             if not candidate.exists():
                 staged.rename(candidate)
-            activate(args, cli, current, previous_target, old, candidate, temporary, db)
+            activate(args, cli, current, previous_target, old, candidate, temporary, db,
+                     verify_candidate=verify_candidate)
             require_current(current, str(candidate))
             print(f'Updated to {args.tag} ({commit}). Reopen the Herdr popup to verify TUI.')
 

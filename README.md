@@ -149,6 +149,8 @@ python3 scripts/update-release.py v0.0.1 \
 
 `--db`、`--service`、`--port` は現在稼働している設定の値に合わせます。別の場所に配置した場合は `--root` と `--cli` で既存の配置先と CLI リンクを指定します。
 
+既存環境の移行 (一度だけ必要): 更新コマンドは、稼働中の release に `__pycache__` が生成されると既存 release の完全一致検証に失敗するため、LaunchAgent の `EnvironmentVariables` に `PYTHONDONTWRITEBYTECODE=1` があることを必須とし、無い場合や値が違う場合は fail-closed で停止します。既存の LaunchAgent の `EnvironmentVariables` に `PYTHONDONTWRITEBYTECODE=1` を追加し、既存 release 配下に残っている `__pycache__` は一度だけ削除してから、サービスを再起動してください。再起動後に更新コマンドを実行すると、新しい release でも bytecode が書かれず、同一タグの再実行や旧 release への切り戻しで既存 release を再利用できます。
+
 更新コマンドは、指定した LaunchAgent がこの配置の Cue を指定ポートと DB で起動していることを確認します。公開アーカイブの SHA-256 を照合して別ディレクトリに展開し、`backups/` に SQLite バックアップを残します。バックアップの複製で新旧の CLI に表示される既存の判断を比較し、TUI を読み込めることも確認します。その後 `current` を切り替え、Herdr のリンク先、再起動した Web プロセスが指定ポートを待ち受けていること、ページ、API、配信アセットを照合します。表示まで確認するには、既存の Cue popup を閉じ、Herdr の通常操作で開き直してください。同じタグが有効なら、取得物と起動状態を確認して終了します。
 
 切り替え後に機械検査が失敗し、処理中の release が引き続き有効な場合は、旧 `current` の復元、Herdr の再リンク、Web の再起動を試みます。途中で強制終了した場合や復旧に失敗した場合は、出力に残る旧 release と DB バックアップを使って現状を確認します。旧 release が現在の DB の複製を開けることを確認してから `current` を旧ディレクトリに戻し、上の Herdr リンク操作を実行して既存の Web サービスを再起動します。DB バックアップは復旧の証跡として保持し、共有 DB を自動で上書きしません。

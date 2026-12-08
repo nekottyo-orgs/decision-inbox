@@ -88,6 +88,9 @@ else:
 if sys.argv[1] == 'print':
     script = ('/tmp/unrelated/app.py' if os.getenv('CUE_TEST_WRONG_SERVICE')
               else str(root / 'cue/current/app.py'))
+    bytecode = os.environ.get('CUE_TEST_BYTECODE_ENV', '1')
+    if bytecode != 'absent':
+        print('PYTHONDONTWRITEBYTECODE => ' + bytecode)
     print('program = ' + sys.executable)
     print('state = running')
     print('pid = ' + (root / 'service-pid').read_text())
@@ -270,6 +273,31 @@ print(f'n127.0.0.1:{port}')
         result = self.update(port)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current.resolve().name, 'a' * 40)
+
+    def test_missing_bytecode_env_fails_closed_and_preserves_current_and_db(self):
+        for value in ('absent', '0'):
+            with self.subTest(value=value):
+                self.env['CUE_TEST_BYTECODE_ENV'] = value
+                result = self.update()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('PYTHONDONTWRITEBYTECODE', result.stderr)
+                self.assert_preserved()
+                self.assertFalse((self.temp / 'changes').exists())
+                self.assertFalse((self.temp / 'restarts').exists())
+                del self.env['CUE_TEST_BYTECODE_ENV']
+
+    def test_running_existing_release_without_pycache_is_reused_as_already_active(self):
+        candidate = self.make_existing_release()
+        self.current.unlink()
+        self.current.symlink_to(f'releases/{candidate.name}')
+        (self.temp / 'plugin').write_text(str(candidate / 'herdr-plugin'))
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Already active', result.stdout)
+        self.assertEqual(os.readlink(self.current), f'releases/{candidate.name}')
+        self.assertEqual(self.db.read_bytes(), self.baseline)
+        self.assertFalse((self.temp / 'restarts').exists())
 
     def test_existing_release_with_extra_file_is_rejected(self):
         self.make_existing_release(extras=('notes.txt',))
