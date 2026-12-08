@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.24](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.23...v0.0.24) - 2026-12-08
+
+- refactor: app.py から cue_claims.py を切り出す (agents #1142 PR5) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/126
+
 ## [v0.0.23](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.22...v0.0.23) - 2026-12-07
 
 - wake_prepare の失敗を wake_failed に計上する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/128
