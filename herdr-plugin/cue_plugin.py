@@ -6,6 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+# app をモジュールとして import する前に bytecode 生成を止め、release 内に
+# __pycache__ を作らない (herdr-plugin.toml の python3 -B と二重に防ぐ)。
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app import AppError, object_fields, parse_json, tui_web_url
@@ -39,7 +43,7 @@ def main(argv=None):
         if arguments == ['open']:
             herdr = os.environ.get('HERDR_BIN_PATH') or 'herdr'
             return subprocess.run([herdr, 'plugin', 'pane', 'open', '--plugin', 'nekottyo.cue', '--entrypoint', 'desk'], check=False).returncode
-        command = [sys.executable, str(ROOT / 'app.py'), 'tui']
+        command = [sys.executable, '-B', str(ROOT / 'app.py'), 'tui']
         if config.get('web_url'):
             command.extend(['--web-url', config['web_url']])
         os.execv(sys.executable, command)

@@ -30,6 +30,11 @@ ROOT = APP_PATH.parent
 WEB_ROOT = ROOT / 'frontend' / 'dist'
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'), '/index.html': ('index.html', 'text/html; charset=utf-8'), '/assets/app.js': ('assets/app.js', 'text/javascript; charset=utf-8'), '/assets/app.css': ('assets/app.css', 'text/css; charset=utf-8')}
 
+# release 内で起動しても __pycache__ を作らず、既存 release の完全一致検証を保つ。
+# app.py をモジュールとして import する側は、この行より前に app.pyc を書き得るため、
+# herdr-plugin 側でも import 前に同じ設定と python3 -B を行う。
+sys.dont_write_bytecode = True
+
 import cue_model
 from cue_model import (
     ADD_EXAMPLE,

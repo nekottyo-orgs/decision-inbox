@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 from threading import Thread
+import tomllib
 import unittest
 
 from test_app import request_payload
@@ -293,6 +294,42 @@ print(f'n127.0.0.1:{port}')
         (self.temp / 'plugin').write_text(str(candidate / 'herdr-plugin'))
         port = self.start_web()
         result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Already active', result.stdout)
+        self.assertEqual(os.readlink(self.current), f'releases/{candidate.name}')
+        self.assertEqual(self.db.read_bytes(), self.baseline)
+        self.assertFalse((self.temp / 'restarts').exists())
+
+    def test_cli_and_plugin_without_dash_b_write_no_bytecode_and_are_reused(self):
+        candidate = self.make_existing_release()
+        self.current.unlink()
+        self.current.symlink_to(f'releases/{candidate.name}')
+        (self.temp / 'plugin').write_text(str(candidate / 'herdr-plugin'))
+
+        # 通常の CLI (current/app.py への symlink 先) を -B なしで実行する。
+        listed = subprocess.run(
+            [sys.executable, candidate / 'app.py', '--db', self.db, 'list'],
+            check=False, text=True, capture_output=True)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+
+        # Herdr プラグインも -B なしで起動し、app の import 経路を通す。
+        plugin = subprocess.run(
+            [sys.executable, candidate / 'herdr-plugin/cue_plugin.py'],
+            check=False, text=True, capture_output=True)
+        self.assertEqual(plugin.returncode, 2)
+        self.assertIn('Usage:', plugin.stderr)
+
+        self.assertEqual(list(candidate.rglob('__pycache__')), [])
+        self.assertEqual(list(candidate.rglob('*.pyc')), [])
+
+        # 起動経路側の二重化として、プラグイン定義の両 command に -B がある。
+        manifest = tomllib.loads((candidate / 'herdr-plugin/herdr-plugin.toml').read_text(encoding='utf-8'))
+        commands = [action['command'] for action in manifest['actions']]
+        commands.extend(pane['command'] for pane in manifest['panes'])
+        for command in commands:
+            self.assertEqual(command[:3], ['python3', '-B', 'cue_plugin.py'], command)
+
+        result = self.update(self.start_web())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Already active', result.stdout)
         self.assertEqual(os.readlink(self.current), f'releases/{candidate.name}')
