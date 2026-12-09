@@ -67,7 +67,10 @@ export default function PullRequests({ data, loading, error, onMergeRequest, req
   }
 
   if (!data) return <p className="task-empty">{error || (loading ? 'PR を読み込んでいます。' : '')}</p>;
-  if (!data.available) return <p className="task-empty" id="pr-unavailable">{data.reason}</p>;
+  if (!data.available) return <>
+    <p className="task-empty" id="pr-unavailable">{data.reason}</p>
+    {error && <p className="board-post-error" role="alert">{error}</p>}
+  </>;
   const total = data.groups.reduce((sum, group) => sum + group.total, 0);
   const mergeable = data.groups.reduce((sum, group) => sum + group.mergeable, 0);
   return <div id="pr-board" className="pr-board">
