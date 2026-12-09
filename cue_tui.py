@@ -447,6 +447,15 @@ class Desk:
         row = self.selected_pr()
         if not row:
             return
+        # 確認の間に状態が変わりうるので、送る直前に引き直して今も merge 可の同じ head か確かめる
+        self.load_prs()
+        fresh = next((other for other in self.pr_rows() if other['url'] == row['url']), None)
+        if self.prs.get('stale'):
+            self.pr_message = 'PR の状態が古くなっています。取得が回復してから再読込してください'
+            return
+        if not fresh or not fresh['mergeable'] or fresh['head_sha'] != row['head_sha']:
+            self.pr_message = 'この PR は今は merge 可の状態ではありません。再読込してください'
+            return
         try:
             run_id = self.merge_request(row['url'], row['head_sha'])
         except Exception as error:

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -133,6 +134,11 @@ class BlockerTests(unittest.TestCase):
         for state in ('CLEAN', 'HAS_HOOKS', 'UNSTABLE'):
             self.assertEqual(blockers_of(merge_state_status=state), [])
 
+    def test_unknown_priority_blocks_merge(self):
+        for value in ('P9-new', '', 'p4-merge'):
+            with self.subTest(priority=value):
+                self.assertEqual(blockers_of(priority=value), ['priority 不明'])
+
     def test_draft_does_not_also_report_review_state(self):
         self.assertEqual(blockers_of(is_draft=True, review_decision='CHANGES_REQUESTED', priority='P5-draft'), ['draft'])
 
@@ -170,6 +176,29 @@ class StatusDataTests(TempCase):
         self.assertIsNone(row['head_sha'])
         self.assertEqual(row['self_review'], 'unknown')
         self.assertNotIn('\x1b', row['title'])
+
+    def test_title_drops_c1_bidi_and_lone_surrogates(self):
+        self.snapshot([pr(1, title='a\x85b' + chr(0x202e) + 'c' + chr(0xd800) + 'd')])
+        self.assertEqual(self.data()['groups'][0]['prs'][0]['title'], 'a b c d')
+        json.dumps(self.data(), ensure_ascii=False).encode('utf-8')
+
+    def test_hostile_snapshots_do_not_raise(self):
+        for text in ('{"version":1,"fetched_at":' + '9' * 30 + ',"prs":[]}', '{"version":1,"fetched_at":-9999999999999,"prs":[]}',
+                     '[' * 100000, '{"version":1,"fetched_at":' + str(NOW) + ',"prs":[' + '[' * 100000 + ']}'):
+            with self.subTest(text=text[:40]):
+                pr_snapshot_path(self.db).write_text(text)
+                data = self.data()
+                self.assertFalse(data['available'])
+                self.assertEqual(data['groups'], [])
+
+    def test_record_repo_may_be_owner_name_and_head_may_be_short(self):
+        path = self.records / 'cue' / 'reviews' / 'pr-1.md'
+        path.parent.mkdir(parents=True)
+        path.write_text(f'---\nrepo: nekottyo/cue\npr: 1\nhead_sha: {head(1)[:7]}\n---\n', encoding='utf-8')
+        write_record(self.records, 'nekottyo/cue', 2, head(2)[:6])
+        self.snapshot([pr(1), pr(2)])
+        rows = {row['number']: row for row in self.data()['groups'][0]['prs']}
+        self.assertEqual((rows[1]['self_review'], rows[2]['self_review']), ('current', 'stale'))
 
     def test_self_review_states(self):
         write_record(self.records, 'nekottyo/cue', 1, head(1))
@@ -343,6 +372,18 @@ class HTTPTests(TempCase):
         self.assertEqual((status, data), (200, {'run_id': 'run-1'}))
         self.assertEqual(len(self.log.read_text().splitlines()), 2)
 
+    def test_merge_request_bad_format_is_400_and_stale_is_409(self):
+        for payload in ({'url': 'https://example.com/x', 'head_sha': head(1)}, {'url': pr(1)['url'], 'head_sha': 'abc'}, {'url': 5, 'head_sha': head(1)}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.request('POST', '/api/pr-merge-request', payload)[0], 400)
+        ok = {'url': pr(1)['url'], 'head_sha': head(1)}
+        self.snapshot([pr(1)], fetched_at=int(time.time()) - 901)
+        self.assertEqual(self.request('POST', '/api/pr-merge-request', ok)[0], 409)
+        self.assertFalse(self.log.exists())
+        self.snapshot([pr(1)], fetched_at=int(time.time()))
+        self.assertEqual(self.request('POST', '/api/pr-merge-request', ok)[0], 200)
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
+
     def test_merge_request_is_rechecked_against_the_snapshot(self):
         for payload in ({'url': pr(2)['url'], 'head_sha': head(2)}, {'url': pr(1)['url'], 'head_sha': head(9)}, {'url': pr(3)['url'], 'head_sha': head(3)}):
             with self.subTest(payload=payload):
@@ -424,6 +465,20 @@ class TuiTests(TempCase):
         self.assertEqual(self.desk.mode, 'prs')
         self.assertEqual(self.desk.pr_message, 'この head の merge は依頼済みです')
         self.assertEqual(len(self.requests), 1)
+
+    def test_merge_is_refused_when_the_row_changed_after_confirm(self):
+        self.key('g', 'j', 'j', 'j', 'M')
+        self.snapshot([pr(1, head_sha=head(9)), pr(2), pr(3, repo='assuredjp/x')])
+        self.key('y')
+        self.assertEqual((self.desk.mode, self.requests), ('prs', []))
+        self.assertIn('merge 可の状態ではありません', self.desk.pr_message)
+
+    def test_merge_is_refused_when_the_snapshot_went_stale(self):
+        self.key('g', 'j', 'j', 'j', 'M')
+        self.desk.pr_status = lambda: pr_status_data(self.db, [], now=NOW + 901, records_root=self.records)
+        self.key('y')
+        self.assertEqual(self.requests, [])
+        self.assertIn('古くなっています', self.desk.pr_message)
 
     def test_any_other_key_cancels_the_confirmation(self):
         self.key('g', 'j', 'j', 'j', 'M', 'n')

@@ -388,7 +388,13 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/pr-merge-request':
                     # 画面の表示は古い可能性があるので、依頼の直前に snapshot から導き直して確かめる
                     object_fields(payload, ('url', 'head_sha'))
-                    rows = [row for group in pr_status_data(store.path, store.list())['groups'] for row in group['prs']]
+                    if not (isinstance(payload['url'], str) and PR_PULL_URL.fullmatch(payload['url'])
+                            and isinstance(payload['head_sha'], str) and re.fullmatch(r'[0-9a-f]{40}', payload['head_sha'])):
+                        raise AppError(400, 'url は PR の URL、head_sha は 40 桁の 16 進で指定してください')
+                    status = pr_status_data(store.path, store.list())
+                    if status['stale']:
+                        raise AppError(409, 'PR の状態が古くなっています。取得が回復してから一覧を再読込してください')
+                    rows = [row for group in status['groups'] for row in group['prs']]
                     row = next((row for row in rows if row['url'] == payload['url']), None)
                     if not row or not row['mergeable'] or row['head_sha'] != payload['head_sha']:
                         raise AppError(409, 'この PR は今は merge 可の状態ではありません。一覧を再読込してください')
@@ -843,6 +849,8 @@ PR_STATUS_STALE_SECONDS = 900
 PR_COLLAPSED_OWNERS = ('nekottyo', 'nekottyo-orgs')
 PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
 PR_BLOCKING_PRIORITIES = ('P1-changes', 'P2-comment', 'P3-nit')
+# API.md の契約の 7 値。外の値は blocker にして merge 可にしない (許可リスト)
+PR_PRIORITIES = (*PR_BLOCKING_PRIORITIES, 'P4-merge', 'P4-rereview', 'P4-wait', 'P5-draft')
 # ADR-375: AI が merge してよい owner。それ以外は人が merge する。
 PR_AI_MERGE_OWNERS = ('nekottyo', 'nekottyo-orgs')
 PR_SELF_REVIEW_LABELS = {'current': '済 (現 head)', 'stale': '古い head', 'none': '記録なし', 'unknown': '不明'}
@@ -886,7 +894,8 @@ def review_record_head(repo, number, root):
             meta.setdefault(found[1], found[2].strip('"\''))
     else:
         return None
-    if meta.get('repo') != name or meta.get('pr') != str(number):
+    # 記録側の repo は owner/name 形式のこともあるので末尾の name で比べる
+    if meta.get('repo', '').rsplit('/', 1)[-1] != name or meta.get('pr') != str(number):
         return None
     return meta.get('head_sha') or None
 
@@ -902,6 +911,8 @@ def pr_blockers(pr, self_review, waiting_decision):
         out.append('CI 失敗')
     elif pr['checks'] in ('PENDING', 'EXPECTED'):
         out.append('CI 実行中')
+    if pr['priority'] not in PR_PRIORITIES:
+        out.append('priority 不明')
     pending = pr['priority'] in PR_BLOCKING_PRIORITIES
     if not pr['is_draft']:
         if pr['review_decision'] == 'CHANGES_REQUESTED':
@@ -924,8 +935,9 @@ def pr_blockers(pr, self_review, waiting_decision):
 
 def _pr_row(item, root, waiting_urls):
     head = item.get('head_sha')
+    # 記録の head_sha は短縮形 (7 桁以上) のことがあるので前置一致で比べる
     recorded = review_record_head(item['repo'], item['number'], root)
-    self_review = 'unknown' if not head else 'none' if recorded is None else 'current' if recorded == head else 'stale'
+    self_review = 'unknown' if not head else 'none' if recorded is None else 'current' if len(recorded) >= 7 and head.startswith(recorded.lower()) else 'stale'
     blockers = pr_blockers(item, self_review, item['url'] in waiting_urls)
     return {'number': item['number'], 'title': item['title'], 'url': item['url'], 'draft': item['is_draft'],
             'review_decision': item['review_decision'], 'checks': item['checks'], 'conflict': item['conflict'],
@@ -943,8 +955,9 @@ def _pr_item(raw):
         if not found or f'{found[1]}/{found[2]}' != raw['repo'] or int(found[3]) != raw['number']:
             return None
         head = raw.get('head_sha')
-        return {**{key: raw[key] for key in (*strings, 'number', 'is_draft')},
-                'title': re.sub(r'[\x00-\x1f\x7f]', ' ', raw['title']),
+        # isprintable で制御文字・C1・BIDI・孤立 surrogate を落とす (JSON 応答や端末を壊さない)
+        return {**{key: ''.join(ch if ch.isprintable() else ' ' for ch in raw[key]) for key in strings},
+                'number': raw['number'], 'is_draft': raw['is_draft'],
                 'head_sha': head if isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}', head) else None}
     except (KeyError, TypeError, ValueError):
         return None
@@ -957,13 +970,21 @@ def pr_status_data(db_path, decisions, *, now=None, records_root=None):
         snapshot = json.loads(pr_snapshot_path(db_path).read_text(encoding='utf-8'))
     except FileNotFoundError:
         return {**empty, 'reason': 'PR の snapshot がまだありません (my-pr-reviews の check が書きます)'}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {**empty, 'reason': 'PR の snapshot を読めません'}
     if not isinstance(snapshot, dict):
         return {**empty, 'reason': 'PR の snapshot の形式が想定と違います'}
     fetched = snapshot.get('fetched_at')
     if snapshot.get('version') != PR_STATUS_VERSION or type(fetched) is not int or not isinstance(snapshot.get('prs'), list):
         return {**empty, 'reason': 'PR の snapshot の形式が想定と違います'}
+    # 不正な snapshot (範囲外の fetched_at、深い入れ子など) で一覧全体を落とさない
+    try:
+        return _pr_status_derived(snapshot, fetched, decisions, now, records_root)
+    except (OverflowError, OSError, ValueError, TypeError, RecursionError):
+        return {**empty, 'reason': 'PR の snapshot の形式が想定と違います'}
+
+
+def _pr_status_derived(snapshot, fetched, decisions, now, records_root):
     waiting = {found[0] for item in decisions if item['answer'] is None
                for link in item.get('links', []) for found in [PR_PULL_URL.search(link['url'])] if found}
     root = records_root if records_root is not None else review_records_root()

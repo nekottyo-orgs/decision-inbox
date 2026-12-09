@@ -8,13 +8,11 @@ const selfReviewLabels = { current: '済 (現 head)', stale: '古い head', none
 const mergeKey = row => `${row.url} ${row.head_sha}`;
 
 // 状態は保存済みの snapshot の読み取りだけ (GitHub へは問い合わせない)。merge は実行せず、窓口へ依頼を送る
-export default function PullRequests({ data, loading, error, onMergeRequest }) {
+export default function PullRequests({ data, loading, error, onMergeRequest, requested, setRequested, toggled, setToggled }) {
   const [selected, setSelected] = useState(null);
-  const [requested, setRequested] = useState(() => new Set());
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  // 初期は API の group.collapsed (app.py の PR_COLLAPSED_OWNERS)。人が開閉した repo だけ上書きする
-  const [toggled, setToggled] = useState({});
+  // requested / toggled は他タブへ切り替えても残すため App が持つ。初期は API の group.collapsed (app.py の PR_COLLAPSED_OWNERS)で、人が開閉した repo だけ上書きする
   const groups = data?.groups || [];
   const expanded = group => toggled[group.repo] ?? !group.collapsed;
   const rows = groups.flatMap(group => expanded(group) ? group.prs : []);
@@ -79,7 +77,8 @@ export default function PullRequests({ data, loading, error, onMergeRequest }) {
       {!data.complete && <strong className="pr-warn"> [一部のみ]</strong>}
     </p>
     <div id="pr-notice" className="desk-notice" role="status" aria-live="polite" aria-atomic="true">{message}</div>
-    {!rows.length && <p className="task-empty">open の PR はありません。</p>}
+    {error && <p className="board-post-error" role="alert">{error}</p>}
+    {!total && <p className="task-empty">open の PR はありません。</p>}
     <div className="pr-list" tabIndex={0} role="listbox" aria-label="自分の PR 一覧 (上下キーで選択、Enter でブラウザで開く、左キーで group を畳む)"
       aria-activedescendant={current ? idOf(current) : undefined} onKeyDown={onKeyDown}>
       {groups.map(group => <section key={group.repo} aria-label={group.repo}>
