@@ -299,3 +299,115 @@ def validate_lease(seconds):
     if type(seconds) is not int or not 1 <= seconds <= 3600:
         raise AppError(400, 'lease_seconds は 1〜3600 の整数を指定してください')
     return seconds
+
+
+# merge 後の stg/prod 確認の記録 (pr_verifications 表)。検査と、表の行の読み取りだけを持つ。保存は Store、導出は app.py
+PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
+PR_VERIFY_STATES = ('pending', 'done', 'failed', 'none')
+PR_VERIFY_RESULTS = ('ok', 'ng', 'todo')
+PR_VERIFY_FIELDS = ('url', 'title', 'change', 'env', 'state', 'summary', 'run_url', 'items', 'reason', 'merged_at')
+
+
+def verify_text(value, limit, name):
+    if not isinstance(value, str):
+        raise ValueError(f'{name} は文字列で指定してください')
+    return ''.join(ch if ch.isprintable() else ' ' for ch in value)[:limit].strip()
+
+
+def verify_time(value, name):
+    try:
+        moment = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else None
+        if moment is None:
+            raise ValueError
+        # タイムゾーン無しは UTC とみなす
+        return (moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(f'{name} は ISO 8601 の日時で指定してください') from None
+
+
+def verify_stamp(moment):
+    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def verify_env(payload):
+    state = payload.get('state')
+    if state not in PR_VERIFY_STATES:
+        raise ValueError('state は ' + ' / '.join(PR_VERIFY_STATES) + ' のどれかで指定してください')
+    run_url = payload.get('run_url')
+    if run_url is not None:
+        try:
+            # https のみ。userinfo・空 host・バックスラッシュ・範囲外 port は url() が断る
+            if not (isinstance(run_url, str) and run_url.startswith('https://') and run_url.isprintable() and url(run_url)):
+                raise ValueError
+        except (AppError, ValueError):
+            raise ValueError('run_url は https の URL で指定してください') from None
+    items = payload.get('items', [])
+    if not isinstance(items, list) or len(items) > 20:
+        raise ValueError('items は 20 件までの配列で指定してください')
+    clean_items = []
+    for item in items:
+        if not (isinstance(item, dict) and set(item) == {'label', 'result'} and item['result'] in PR_VERIFY_RESULTS):
+            raise ValueError('items は {label, result: ' + '|'.join(PR_VERIFY_RESULTS) + '} の配列で指定してください')
+        label = verify_text(item['label'], 200, 'label')
+        if not label:
+            raise ValueError('label は空にできません')
+        clean_items.append({'label': label, 'result': item['result']})
+    reason = verify_text(payload.get('reason', ''), 400, 'reason')
+    if state == 'none' and not reason:
+        raise ValueError('state が none のときは reason (確かめることが無い理由) が必要です')
+    return {'state': state, 'summary': verify_text(payload.get('summary', ''), 400, 'summary'), 'run_url': run_url,
+            'items': clean_items, 'reason': reason}
+
+
+def verify_payload(payload):
+    """record_pr_verification の入力を検査して正規化する。不正なら ValueError。title / change / merged_at は有無を区別する。"""
+    if not isinstance(payload, dict):
+        raise ValueError('body は object で指定してください')
+    unknown = sorted(set(payload) - set(PR_VERIFY_FIELDS))
+    if unknown:
+        raise ValueError('未知の項目です: ' + ', '.join(unknown)[:200])
+    found = PR_PULL_URL.fullmatch(payload['url']) if isinstance(payload.get('url'), str) else None
+    if not found:
+        raise ValueError('url は PR の URL (https://github.com/owner/name/pull/N) で指定してください')
+    if payload.get('env') not in ('stg', 'prod'):
+        raise ValueError('env は stg か prod で指定してください')
+    result = {'key': '/'.join(found.groups()[:2]).lower() + '#' + found[3], 'repo': f'{found[1]}/{found[2]}', 'number': int(found[3]),
+              'url': payload['url'], 'env_name': payload['env'], 'env': verify_env(payload)}
+    if 'title' in payload:
+        result['title'] = verify_text(payload['title'], 200, 'title')
+        if not result['title']:
+            raise ValueError('title は空にできません')
+    if 'change' in payload:
+        result['change'] = None if payload['change'] is None else verify_text(payload['change'], 200, 'change') or None
+    if 'merged_at' in payload:
+        result['merged_at'] = verify_stamp(verify_time(payload['merged_at'], 'merged_at'))
+    return result
+
+
+def verify_valid_env(raw):
+    """保存済みの env は外部から壊されうる。型の合わない env は捨てる。"""
+    if not (isinstance(raw, dict) and raw.get('state') in PR_VERIFY_STATES and isinstance(raw.get('summary'), str)
+            and isinstance(raw.get('reason'), str) and (raw.get('run_url') is None or isinstance(raw['run_url'], str))
+            and isinstance(raw.get('items'), list)):
+        return None
+    items = [{'label': item['label'], 'result': item['result']} for item in raw['items']
+             if isinstance(item, dict) and isinstance(item.get('label'), str) and item.get('result') in PR_VERIFY_RESULTS]
+    return {'state': raw['state'], 'summary': raw['summary'], 'run_url': raw['run_url'], 'items': items, 'reason': raw['reason']}
+
+
+def verify_row_record(row):
+    """pr_verifications の行 (dict) を record にする。env の JSON が壊れていたらその env だけ捨てる。行の型が違えば None。"""
+    try:
+        if not (all(isinstance(row.get(k), str) for k in ('repo', 'title', 'url', 'change', 'merged_at', 'updated_at')) and type(row.get('number')) is int):
+            return None
+        verify_time(row['merged_at'], 'merged_at'), verify_time(row['updated_at'], 'updated_at')
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+    def env(text):
+        try:
+            return verify_valid_env(json.loads(text)) if isinstance(text, str) else None
+        except (ValueError, RecursionError):
+            return None
+    return {'repo': row['repo'], 'number': row['number'], 'title': row['title'], 'url': row['url'], 'change': row['change'] or None,
+            'merged_at': row['merged_at'], 'updated_at': row['updated_at'], 'stg': env(row.get('stg')), 'prod': env(row.get('prod'))}

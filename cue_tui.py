@@ -398,7 +398,7 @@ class Desk:
         return self.pr_toggled.get(group['repo'], not group['collapsed'])
 
     def pr_keys(self):
-        # 選べるのは group の見出しと、開いている group の PR (見出しは 'group:<repo>')
+        # 選べるのは確認区画の見出し ('verify:head') と行 ('verify:<key>')、group の見出し ('group:<repo>')、開いている group の PR (url)
         verify = ['verify:head', *[f"verify:{entry['key']}" for entry in self.verify_entries()]] if (self.prs.get('verification') or {}).get('entries') else []
         return verify + [key for group in self.prs.get('groups', []) for key in
                 [f"group:{group['repo']}", *([row['url'] for row in group['prs']] if self.pr_expanded(group) else [])]]
@@ -434,7 +434,7 @@ class Desk:
 
     def open_pr(self):
         row = self.selected_pr()
-        if self.pr_url and self.pr_url.startswith(('group:', 'verify:head')):
+        if self.pr_url == 'verify:head' or self.pr_url in {f"group:{group['repo']}" for group in self.prs.get('groups', [])}:
             self.toggle_pr_group()
         elif self.pr_url and self.pr_url.startswith('verify:'):
             entry = next((entry for entry in self.verify_entries() if f"verify:{entry['key']}" == self.pr_url), None)
@@ -745,24 +745,32 @@ def verify_age(updated_at, now):
 
 def verify_env_text(name, env):
     text = f"{name}: {VERIFY_WORDS.get(env['state'], env['state'])}"
-    detail = env.get('summary') or env.get('reason')
-    run = (env.get('run_urls') or [''])[0]
+    detail = ' / '.join(part for part in (env.get('summary'), env.get('reason')) if part)
+    runs = [url.split('://', 1)[-1][:60] for url in env.get('run_urls') or []]
     numbers = ' '.join('#' + url.rsplit('/', 1)[-1] for url in env.get('prs') or [])
-    return ' '.join(part for part in (text, detail, run.split('://', 1)[-1][:60], f'({numbers})' if numbers else '') if part)
+    return ' '.join(part for part in (text, detail, *runs, f'({numbers})' if numbers else '') if part)
 
 
-def verify_entry_lines(entry, now):
+VERIFY_ITEM_LIMIT = 8
+
+
+def verify_entry_lines(entry, now, columns=100):
     name = entry['change'] or entry['prs'][0]['title']
     numbers = ' '.join(f"#{pr['number']}" for pr in entry['prs'])
     age, fresh = verify_age(entry.get('updated_at'), now)
     first = f"{'更新 ' if fresh else ''}{VERIFY_WORDS[entry['state']]} {name}  (PR: {numbers})"
-    second = f"{verify_env_text('stg', entry['stg'])}  | {verify_env_text('prod', entry['prod'])}  {age}".rstrip()
+    stg, prod = verify_env_text('stg', entry['stg']), verify_env_text('prod', entry['prod'])
+    second = f"{stg}  | {prod}  {age}".rstrip()
+    # 1 行に収まらないときは stg と prod を分け、prod 欄が切れないようにする
+    seconds = [second] if width('  ' + second) < columns else [stg, f'{prod}  {age}'.rstrip()]
     items = [f"{env_name} {VERIFY_WORDS.get(item['result'], item['result'])} {item['label']}"
              for env_name in ('stg', 'prod') for item in entry[env_name].get('items') or []]
-    return first, second, items
+    if len(items) > VERIFY_ITEM_LIMIT:
+        items = [*items[:VERIFY_ITEM_LIMIT], f'他 {len(items) - VERIFY_ITEM_LIMIT} 件']
+    return first, seconds, items
 
 
-def verify_lines(desk):
+def verify_lines(desk, columns=100):
     # 先頭の見出しは「やることがあるか」を一目で示し、要対応の行だけ常に展開する
     entries = (desk.prs.get('verification') or {}).get('entries') or []
     if not entries:
@@ -770,22 +778,22 @@ def verify_lines(desk):
     failed, pending = sum(entry['state'] == 'failed' for entry in entries), sum(entry['state'] == 'pending' for entry in entries)
     settled = len(entries) - failed - pending
     mark = '>' if desk.pr_url == 'verify:head' else ' '
-    lines = [(f"{mark} {'▾' if desk.verify_open else '▸'} merge 後の確認: 要対応 {failed + pending} 件 (失敗 {failed} / 残作業 {pending}) / 確認済 {settled} 件", curses.A_BOLD)]
+    lines = [(f"{mark} {'▾' if desk.verify_open else '▸'} merge 後の確認: 要対応 {failed + pending} 件 (失敗 {failed} / 残作業 {pending}) / 記録上は残作業なし {settled} 件", curses.A_BOLD)]
     selected = (0, 0) if desk.pr_url == 'verify:head' else None
     now = desk.pr_now()
     for entry in desk.verify_entries():
-        first, second, items = verify_entry_lines(entry, now)
+        first, seconds, items = verify_entry_lines(entry, now, columns)
         start, active = len(lines), desk.pr_url == f"verify:{entry['key']}"
-        lines += [(f"{'>' if active else ' '} {first}", 0), (f'  {second}', 0)]
+        lines += [(f"{'>' if active else ' '} {first}", 0), *[(f'  {second}', 0) for second in seconds]]
         if active:
             lines += [(f'    {item}', 0) for item in items]
             selected = (start, len(lines) - 1)
     return lines, selected
 
 
-def pr_lines(desk):
+def pr_lines(desk, columns=100):
     data = desk.prs
-    block, block_selected = verify_lines(desk)
+    block, block_selected = verify_lines(desk, columns)
     if not data['available']:
         # 先頭は見出し行 (draw が別に出す)。確認区画は PR 一覧が読めなくても出す
         return [(data['reason'], curses.A_BOLD), *block], ((block_selected[0] + 1, block_selected[1] + 1) if block_selected else None)
@@ -896,7 +904,7 @@ def draw(screen, desk):
             put(rows - 2, 2, desk.task_message, curses.A_BOLD)
             put(rows - 1, 2, '↑↓ 選択 / Enter 担当 pane へ移る / d 完了の開閉 / b で戻る')
         elif desk.mode in ('prs', 'merge'):
-            lines, selected = pr_lines(desk)
+            lines, selected = pr_lines(desk, columns - 4)
             put(0, 2, '自分の PR  ' + lines[0][0], curses.A_BOLD)
             lines = lines[1:]
             visible = max(1, rows - 3)

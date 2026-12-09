@@ -278,8 +278,47 @@ class Store:
                 created_at TEXT NOT NULL, received_at TEXT, received_by TEXT NOT NULL DEFAULT '')''')
             connection.execute('CREATE INDEX IF NOT EXISTS posts_task ON posts(task_id, id)')
             connection.execute("CREATE INDEX IF NOT EXISTS posts_unreceived ON posts(state) WHERE state='unreceived'")
+            # pr_verifications も IF NOT EXISTS で足すだけ (理由は tasks / runs と同じ)。merge 後の stg/prod 確認の記録で、
+            # 書き手は Cue 自身だけ。env は JSON 文字列 (NULL = 記録なし)、change の空文字 = 束ねない。旧 release に戻すとこの表は読まれない
+            connection.execute('''CREATE TABLE IF NOT EXISTS pr_verifications (
+                pr_key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+                change TEXT NOT NULL DEFAULT '', merged_at TEXT NOT NULL, updated_at TEXT NOT NULL, stg TEXT, prod TEXT)''')
             if version != 2:
                 connection.execute('PRAGMA user_version=2')
+
+    def record_pr_verification(self, payload, now=None):
+        """PR の指定 env の確認状況を丸ごと置換して保存し、保存後の record を返す。入力が不正なら ValueError。
+        他の env は残し、内容が同一なら書かず updated_at も変えない。"""
+        data = cue_model.verify_payload(payload)
+        stamp = cue_model.verify_stamp(datetime.fromtimestamp(time.time() if now is None else now, timezone.utc))
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            old = connection.execute('SELECT * FROM pr_verifications WHERE pr_key=?', (data['key'],)).fetchone()
+            old = dict(old) if old else None
+            if old is None and 'title' not in data:
+                raise ValueError('新しい PR には title が必要です')
+            row = {'pr_key': data['key'], 'repo': data['repo'], 'number': data['number'], 'url': data['url'],
+                   'title': data.get('title', (old or {}).get('title')),
+                   'change': (data['change'] or '') if 'change' in data else (old or {}).get('change', ''),
+                   'merged_at': data.get('merged_at') or (old or {}).get('merged_at') or stamp, 'updated_at': stamp,
+                   'stg': (old or {}).get('stg'), 'prod': (old or {}).get('prod')}
+            row[data['env_name']] = json.dumps(data['env'], ensure_ascii=False)
+            if old is None or {**old, 'updated_at': stamp} != row:
+                connection.execute(f"INSERT OR REPLACE INTO pr_verifications({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+            else:
+                row = old
+        return cue_model.verify_row_record(row)
+
+    def pr_verification_rows(self):
+        """保存済みの record。readonly でも使え、表が無い旧 DB は空。壊れた行・env は捨てる。"""
+        try:
+            with self.db() as connection:
+                rows = [dict(row) for row in connection.execute('SELECT * FROM pr_verifications')]
+        except sqlite3.OperationalError as error:
+            if 'no such table' in str(error):
+                return []
+            raise
+        return [record for record in map(cue_model.verify_row_record, rows) if record]
 
     @contextmanager
     def db(self):

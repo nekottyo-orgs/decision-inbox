@@ -1,8 +1,8 @@
 import http.client
+from contextlib import closing
 import json
-import os
+import sqlite3
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from app import Store, main, make_server, pr_status_data, pr_verification_data, pr_verification_path, record_pr_verification
+from app import Store, main, make_server, pr_status_data, pr_verification_data
 from test_app import isolated_env
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,63 +36,76 @@ class Base(unittest.TestCase):
         Store(self.db)
 
     def record(self, *args, now=NOW, **fields):
-        return record_pr_verification(self.db, payload(*args, **fields), now=now)
+        return Store(self.db).record_pr_verification(payload(*args, **fields), now=now)
+
+    def raw(self, key='nekottyo/cue#1'):
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute('SELECT * FROM pr_verifications WHERE pr_key=?', (key,)).fetchone()
+            return dict(row) if row else None
+
+    def sql(self, statement, *params):
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute(statement, params)
 
     def data(self, now=NOW):
         return pr_verification_data(self.db, now=now)
 
 
 class RecordTest(Base):
-    def test_write_creates_private_file_and_returns_record(self):
+    def test_write_stores_row_and_returns_record(self):
         record = self.record(1, env='stg', state='pending', summary='prod 待ち', items=[{'label': 'smoke', 'result': 'todo'}], change='ISSUE-1')
-        path = pr_verification_path(self.db)
-        self.assertEqual(path.parent, self.db.resolve().parent)
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        saved = json.loads(path.read_text())
-        self.assertEqual(saved['version'], 1)
-        self.assertEqual(saved['records']['nekottyo/cue#1'], record)
+        row = self.raw()
+        self.assertEqual((row['repo'], row['number'], row['change'], row['prod'], json.loads(row['stg']), row['updated_at']),
+                         ('nekottyo/cue', 1, 'ISSUE-1', None, record['stg'], '2027-01-15T08:00:00Z'))
         self.assertEqual((record['stg']['state'], record['prod'], record['change'], record['merged_at']), ('pending', None, 'ISSUE-1', '2027-01-15T08:00:00Z'))
-        self.assertEqual([p.name for p in path.parent.iterdir() if p.name.startswith('.pr-verification.') and not p.name.endswith('.lock')], [])
+        self.assertEqual(sorted(record), ['change', 'merged_at', 'number', 'prod', 'repo', 'stg', 'title', 'updated_at', 'url'])
 
     def test_key_is_lowercased_and_other_env_is_kept_and_env_replaced_whole(self):
         self.record(1, env='stg', state='done', summary='ok', run_url='https://example.com/run/1')
-        record_pr_verification(self.db, {**payload(1, env='prod', state='pending'), 'url': url(1).replace('nekottyo', 'Nekottyo')}, now=NOW + 5)
-        saved = json.loads(pr_verification_path(self.db).read_text())['records']
-        self.assertEqual(list(saved), ['nekottyo/cue#1'])
-        self.assertEqual((saved['nekottyo/cue#1']['stg']['state'], saved['nekottyo/cue#1']['prod']['state']), ('done', 'pending'))
+        Store(self.db).record_pr_verification({**payload(1, env='prod', state='pending'), 'url': url(1).replace('nekottyo', 'Nekottyo')}, now=NOW + 5)
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            self.assertEqual(connection.execute('SELECT pr_key FROM pr_verifications').fetchall(), [('nekottyo/cue#1',)])
+        row = self.raw()
+        self.assertEqual((json.loads(row['stg'])['state'], json.loads(row['prod'])['state']), ('done', 'pending'))
         again = self.record(1, env='stg', state='failed', now=NOW + 9)
         self.assertEqual((again['stg']['summary'], again['stg']['run_url'], again['prod']['state']), ('', None, 'pending'))
 
     def test_idempotent_keeps_updated_at_when_unchanged(self):
         first = self.record(1, state='done', summary='x')
-        path = pr_verification_path(self.db)
-        before = path.read_text()
+        before = self.raw()
         self.assertEqual(self.record(1, state='done', summary='x', now=NOW + 100), first)
-        self.assertEqual(path.read_text(), before)
+        self.assertEqual(self.raw(), before)
         changed = self.record(1, state='done', summary='y', now=NOW + 100)
         self.assertEqual((changed['updated_at'] > first['updated_at'], changed['merged_at']), (True, first['merged_at']))
 
     def test_title_required_only_for_new_record_and_merged_at_given(self):
         with self.assertRaises(ValueError):
-            record_pr_verification(self.db, {'url': url(1), 'env': 'prod', 'state': 'done'}, now=NOW)
+            Store(self.db).record_pr_verification({'url': url(1), 'env': 'prod', 'state': 'done'}, now=NOW)
         self.record(1, merged_at='2026-12-01T00:00:00+09:00')
-        kept = record_pr_verification(self.db, {'url': url(1), 'env': 'stg', 'state': 'done'}, now=NOW)
+        kept = Store(self.db).record_pr_verification({'url': url(1), 'env': 'stg', 'state': 'done'}, now=NOW)
         self.assertEqual((kept['title'], kept['merged_at']), ('PR 1', '2026-11-30T15:00:00Z'))
+        # title は有無で判定する。空白だけ・空文字は更新でも拒否し、保存済みの値を残す
+        for title in ('', '   '):
+            with self.subTest(title=title), self.assertRaises(ValueError):
+                Store(self.db).record_pr_verification({'url': url(1), 'env': 'stg', 'state': 'done', 'title': title}, now=NOW)
+        self.assertEqual(self.raw()['title'], 'PR 1')
 
     def test_validation_errors(self):
         bad = [
             {'url': 'https://github.com/a/b/pull/1/files'}, {'url': 'http://github.com/a/b/pull/1'}, {'env': 'dev'}, {'state': 'ok'},
-            {'run_url': 'http://example.com'}, {'run_url': 'https://a b'}, {'run_url': 3}, {'summary': 3}, {'title': 3},
+            {'run_url': 'http://example.com'}, {'run_url': 'https://a b'}, {'run_url': 3}, {'run_url': 'https://user:pw@example.com/x'},
+            {'run_url': 'https:///x'}, {'run_url': 'https://example.com\\x'}, {'run_url': 'https://example.com:99999/x'}, {'title': ' '}, {'summary': 3}, {'title': 3},
             {'items': 'x'}, {'items': [{'label': 'a', 'result': 'maybe'}]}, {'items': [{'label': 'a'}]},
             {'items': [{'label': 'a', 'result': 'ok'}] * 21}, {'items': [{'label': ' ', 'result': 'ok'}]},
             {'state': 'none'}, {'state': 'none', 'reason': '  '}, {'merged_at': 'yesterday'}, {'merged_at': 3}, {'extra': 1}, {'change': 3},
         ]
         for fields in bad:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
-                record_pr_verification(self.db, {**payload(), **fields}, now=NOW)
+                Store(self.db).record_pr_verification({**payload(), **fields}, now=NOW)
         with self.assertRaises(ValueError):
-            record_pr_verification(self.db, [], now=NOW)
-        self.assertFalse(pr_verification_path(self.db).exists())
+            Store(self.db).record_pr_verification([], now=NOW)
+        self.assertIsNone(self.raw())
 
     def test_none_needs_reason_and_text_is_cleaned_and_cut(self):
         record = self.record(1, state='none', reason='path filter 外で deploy run なし')
@@ -103,27 +116,38 @@ class RecordTest(Base):
         self.assertEqual(record['prod']['summary'][:5], 'a b s')
         self.assertEqual(len(record['prod']['summary']), 400)
 
-    def test_broken_file_is_moved_aside_not_lost(self):
-        path = pr_verification_path(self.db)
-        path.write_text('{broken')
-        self.record(1)
-        self.assertEqual(path.with_name(path.name + '.broken').read_text(), '{broken')
-        self.assertIn('nekottyo/cue#1', json.loads(path.read_text())['records'])
+    def test_concurrent_connections_keep_both_envs(self):
+        barrier = threading.Barrier(2)
+        errors = []
 
-    def test_failed_write_leaves_no_temp_file(self):
-        from unittest.mock import patch
-        with patch('app.os.replace', side_effect=OSError('x')), self.assertRaises(OSError):
-            self.record(1)
-        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith('.pr-verification.') and not p.name.endswith('.lock')], [])
+        def write(env_name):
+            try:
+                barrier.wait()
+                Store(self.db).record_pr_verification(payload(1, env=env_name, state='pending'), now=NOW)
+            except BaseException as error:
+                errors.append(error)
+        threads = [threading.Thread(target=write, args=(name,)) for name in ('stg', 'prod')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        row = self.raw()
+        self.assertEqual((json.loads(row['stg'])['state'], json.loads(row['prod'])['state']), ('pending', 'pending'))
+
+    def test_old_db_without_table_reads_empty_and_store_adds_table(self):
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute('DROP TABLE pr_verifications')
+        self.assertEqual(self.data(), {'entries': [], 'pending': 0, 'settled': 0})
+        self.assertEqual(Store(self.db, readonly=True).pr_verification_rows(), [])
+        self.assertEqual(pr_verification_data(self.dir / 'none.db', now=NOW)['entries'], [])
+        Store(self.db)
+        self.assertEqual(self.record(1)['prod']['state'], 'done')
 
 
 class DeriveTest(Base):
-    def test_missing_or_broken_file_is_empty(self):
-        empty = {'entries': [], 'pending': 0, 'settled': 0}
-        self.assertEqual(self.data(), empty)
-        for text in ('{x', '[]', '{"version":2,"records":{}}', '{"version":1,"records":[]}'):
-            pr_verification_path(self.db).write_text(text)
-            self.assertEqual(self.data(), empty)
+    def test_no_records_is_empty(self):
+        self.assertEqual(self.data(), {'entries': [], 'pending': 0, 'settled': 0})
 
     def test_bundle_by_change_merges_envs_and_orders_prs(self):
         self.record(12, env='stg', state='done', change='ISSUE-9', summary='stg ok', run_url='https://ex.com/1', items=[{'label': 'a', 'result': 'ok'}])
@@ -161,16 +185,25 @@ class DeriveTest(Base):
         self.assertEqual(sorted(keys[3:]), ['1', '2', '7'])
         self.assertEqual((data['pending'], data['settled']), (3, 3))
 
-    def test_broken_records_are_dropped(self):
-        good = self.record(1)
-        path = pr_verification_path(self.db)
-        saved = json.loads(path.read_text())
-        saved['records'].update({'a': 1, 'b': {**good, 'number': '2'}, 'c': {**good, 'merged_at': 'x'}, 'd': {**good, 'title': None},
-                                 'e': {**good, 'number': 9, 'stg': {'state': 'bogus'}, 'prod': {'state': 'pending', 'summary': 1}}})
-        path.write_text(json.dumps(saved))
+    def test_broken_rows_and_envs_are_dropped_but_siblings_kept(self):
+        self.record(1, env='stg', state='done')
+        self.record(1, env='prod', state='pending')
+        self.record(2)
+        self.sql("UPDATE pr_verifications SET stg='{broken' WHERE pr_key='nekottyo/cue#1'")
+        self.sql("UPDATE pr_verifications SET merged_at='x' WHERE pr_key='nekottyo/cue#2'")
+        self.record(3)
+        self.sql("UPDATE pr_verifications SET prod='{\"state\":\"pending\",\"summary\":1}' WHERE pr_key='nekottyo/cue#3'")
         data = self.data()
-        self.assertEqual({e['key'] for e in data['entries']}, {'nekottyo/cue#1', 'e'})
-        self.assertEqual([e for e in data['entries'] if e['key'] == 'e'][0]['stg']['state'], 'unrecorded')
+        self.assertEqual({e['key'] for e in data['entries']}, {'nekottyo/cue#1', 'nekottyo/cue#3'})
+        by_key = {e['key']: e for e in data['entries']}
+        self.assertEqual((by_key['nekottyo/cue#1']['stg']['state'], by_key['nekottyo/cue#1']['prod']['state']), ('unrecorded', 'pending'))
+        self.assertEqual(by_key['nekottyo/cue#3']['prod']['state'], 'unrecorded')
+
+    def test_summary_and_reason_both_shown_and_worst_run_first(self):
+        self.record(1, env='stg', state='done', change='C', run_url='https://ex.com/ok')
+        self.record(2, env='stg', state='failed', change='C', summary='落ちた', reason='再実行待ち', run_url='https://ex.com/ng')
+        (entry,) = self.data()['entries']
+        self.assertEqual((entry['stg']['summary'], entry['stg']['reason'], entry['stg']['run_urls']), ('落ちた', '再実行待ち', ['https://ex.com/ng', 'https://ex.com/ok']))
 
     def test_pr_status_data_returns_verification_without_snapshot(self):
         self.record(1, state='failed')
@@ -207,7 +240,7 @@ class SurfaceTest(Base):
             with self.subTest(body=body):
                 self.assertEqual(self.request('POST', '/api/pr-verification', body)[0], 400)
         self.assertEqual(self.request('POST', '/api/pr-verification', payload(), {'Origin': 'http://evil.example'})[0], 403)
-        self.assertFalse(pr_verification_path(self.db).exists())
+        self.assertIsNone(self.raw())
 
 
 class CliTest(Base):
@@ -223,7 +256,7 @@ class CliTest(Base):
         listing = json.loads(self.cli('list', '--json').stdout)
         self.assertEqual((listing['pending'], listing['entries'][0]['key']), (1, 'change:ISSUE-1'))
         text = self.cli('list').stdout
-        self.assertIn('merge 後の確認: 要対応 1 件 (失敗 0 / 残作業 1) / 確認済 0 件', text)
+        self.assertIn('merge 後の確認: 要対応 1 件 (失敗 0 / 残作業 1) / 記録上は残作業なし 0 件', text)
         self.assertIn('残作業 ISSUE-1  (PR: #1)', text)
         self.assertIn('stg: 残作業 残り (#1)', text)
         self.assertIn('prod: 記録なし', text)
@@ -249,11 +282,18 @@ class CliTest(Base):
                 result = self.cli('record', '--url', url(1), '--title', 'T', *arguments)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('error', json.loads(result.stderr))
-        self.assertFalse(pr_verification_path(self.db).exists())
+        self.assertIsNone(self.raw())
 
-    def test_list_does_not_create_file_and_main_is_importable(self):
+    def test_list_does_not_write_and_main_is_importable(self):
         self.assertEqual(main(['--db', str(self.db), 'pr-verify', 'list', '--json']), 0)
-        self.assertFalse(pr_verification_path(self.db).exists())
+        self.assertIsNone(self.raw())
+
+    def test_text_shows_summary_and_reason_and_all_run_urls(self):
+        self.cli('record', '--url', url(1), '--title', 'T', '--env', 'stg', '--state', 'none', '--summary', 'S', '--reason', 'R', '--run-url', 'https://ex.com/1')
+        self.cli('record', '--url', url(1), '--env', 'prod', '--state', 'done')
+        text = self.cli('list').stdout
+        self.assertIn('stg: 不要 S / R https://ex.com/1 (#1)', text)
+        self.assertIn('記録上は残作業なし 1 件', text)
 
 
 if __name__ == '__main__':

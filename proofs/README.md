@@ -49,6 +49,19 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 実装テストでは、SQLite の独立した接続から競合して claim したときの勝者、読み取りロックによる commit 待ちでの失効、commit 失敗時の元の行、再取得後の旧 token、古い停止報告、短い renew を照合する。モデルの時刻は commit 直後の照合時点で、応答の転送時間は含まない。関連ファイルの変更では、CI が上記と同じ証明と実装テストを実行する。
 
 
+## merge 後の確認の記録 (pr_verifications)
+
+`pr_verifications` 表 (PR 1 件につき 1 行、stg / prod の確認状況を JSON で持つ) は、置換するだけの記録で状態遷移を持たないため、Lean / Alloy のモデルは作らない。性質を列挙語ごとに分けて、対象外の理由と検査の場所を示す。
+
+| 観点 | 扱い |
+| --- | --- |
+| 状態遷移 | 持たない。`Store.record_pr_verification` は指定 env を丸ごと置換し、他の env と行の他の列は残す。env の `state` (pending / done / failed / none) 同士に許す遷移の制限は無く、モデル化する対象が無い |
+| 並行処理 | SQLite の `BEGIN IMMEDIATE` が書き込みを直列化することを前提とする (モデルの対象外)。同じ PR の stg と prod を 2 つの接続から競合して記録しても両方残ることを `tests/test_pr_verification.py` で検査する |
+| 期限 | 7 日 (`PR_VERIFY_KEEP_SECONDS`) は導出時の表示フィルタで、行も状態も変えない。`tests/test_pr_verification.py` の保持期間のテストで境界を検査する |
+| 再試行・冪等性 | 同じ入力の再実行は同一トランザクション内で保存済みの行と比べ、同一なら書かず `updated_at` も変えない。同じテストファイルで検査する |
+
+検査対象外の前提は、SQLite の直列化、時計が単調であること、記録を書く呼び手 (CLI と POST) が正しい PR と env を指すこと。claim の所有権・期限切れ・再取得とは無関係で、`ClaimLease.lean` の対象は変わらない。
+
 ## 担当を更新する条件
 
 [TaskAssignment.lean](TaskAssignment.lean) は、旧 lane・pane・machine と、指定があれば旧 run・request・kind が一致したときだけ担当を更新できることを検査する。一致後に同じ担当を指定すると、モデル上の revision も含めて行はそのままになる。担当が変わる場合も、所属と remaining は保持する。

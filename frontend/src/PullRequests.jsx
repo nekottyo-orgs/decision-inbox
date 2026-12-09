@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { dateText, safeUrl } from './DecisionDesk.jsx';
 
 // 表示の語彙は app.py の PR_*_LABELS と揃える
@@ -16,8 +16,9 @@ function age(updatedAt) {
 }
 
 function EnvText({ name, env }) {
-  const run = safeUrl(env.run_urls?.[0]);
-  return <span>{name}: {verifyWords[env.state] || env.state} {env.summary || env.reason}{run && <> <a href={run} target="_blank" rel="noopener noreferrer">{run.replace(/^https?:\/\//, '').slice(0, 60)}</a></>}{env.prs?.length > 0 && ` (${env.prs.map(url => '#' + url.split('/').pop()).join(' ')})`}</span>;
+  const runs = (env.run_urls || []).map(safeUrl).filter(Boolean);
+  const detail = [env.summary, env.reason].filter(Boolean).join(' / ');
+  return <span>{name}: {verifyWords[env.state] || env.state} {detail}{runs.map(run => <Fragment key={run}> <a href={run} target="_blank" rel="noopener noreferrer">{run.replace(/^https?:\/\//, '').slice(0, 60)}</a></Fragment>)}{env.prs?.length > 0 && ` (${env.prs.map(url => '#' + url.split('/').pop()).join(' ')})`}</span>;
 }
 
 function VerifyRow({ entry }) {
@@ -27,7 +28,7 @@ function VerifyRow({ entry }) {
     <span className="pr-title">{fresh && '更新 '}{verifyWords[entry.state]} {entry.change || entry.prs[0].title}
       {' '}(PR: {entry.prs.map(pr => <a key={pr.url} href={safeUrl(pr.url) || undefined} target="_blank" rel="noopener noreferrer"> #{pr.number}</a>)})</span>
     <span className="pr-detail"><EnvText name="stg" env={entry.stg} /> | <EnvText name="prod" env={entry.prod} />  {text}</span>
-    {items.length > 0 && <ul className="verify-items">{items.map(item => <li key={item}>{item}</li>)}</ul>}
+    {items.length > 0 && <ul className="verify-items">{items.map((item, index) => <li key={`${index} ${item}`}>{item}</li>)}</ul>}
   </li>;
 }
 
@@ -42,7 +43,7 @@ function Verification({ data, open, setOpen }) {
     <h2>merge 後の確認: 要対応 {failed + pending} 件 (失敗 {failed} / 残作業 {pending})</h2>
     <ul className="verify-list">{entries.filter(entry => entry.state !== 'settled').map(entry => <VerifyRow key={entry.key} entry={entry} />)}</ul>
     {settled.length > 0 && <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>確認済 {settled.length} 件</summary>
+      <summary>記録上は残作業なし {settled.length} 件</summary>
       <ul className="verify-list">{settled.map(entry => <VerifyRow key={entry.key} entry={entry} />)}</ul>
     </details>}
   </section>;

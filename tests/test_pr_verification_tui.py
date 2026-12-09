@@ -61,7 +61,7 @@ class VerificationTuiTests(unittest.TestCase):
     def test_heading_counts_and_settled_rows_fold_by_default(self):
         self.key('g')
         text = self.text()
-        self.assertIn('merge 後の確認: 要対応 2 件 (失敗 1 / 残作業 1) / 確認済 1 件', text)
+        self.assertIn('merge 後の確認: 要対応 2 件 (失敗 1 / 残作業 1) / 記録上は残作業なし 1 件', text)
         self.assertIn('失敗 PR 1  (PR: #1)', text)
         self.assertIn('残作業 ABC  (PR: #12 #34)', text)
         self.assertNotIn('PR 5', text)
@@ -83,6 +83,30 @@ class VerificationTuiTests(unittest.TestCase):
         self.assertIn('stg: 済 済 github.com/o/r/actions/runs/9  | prod: 残作業 prod 反映待ち  記録 2 分前', text)
         self.assertIn('stg: 失敗 smoke 失敗  | prod: 記録なし  記録 3 日前', text)
         self.assertIn('    prod 残作業 migration', text)
+
+    def test_summary_reason_and_all_run_urls_are_shown(self):
+        self.entries = [entry('o/r#7', 'settled', stg=env('none', '対象外', reason='path filter 外', run_urls=['https://x.test/a', 'https://x.test/b']), numbers=(7,))]
+        self.key('g', '\n')
+        self.assertIn('stg: 不要 対象外 / path filter 外 x.test/a x.test/b', self.text())
+
+    def test_narrow_width_splits_stg_and_prod_and_caps_items(self):
+        items = [{'label': f'i{n}', 'result': 'todo'} for n in range(10)]
+        self.entries = [entry('o/r#8', 'pending', stg=env('done', '済' * 30), prod=env('pending', '本番' * 20, items=items), numbers=(8,))]
+        self.key('g', 'j')
+        wide = [value for value, _ in pr_lines(self.desk, 300)[0]]
+        narrow = [value for value, _ in pr_lines(self.desk, 40)[0]]
+        self.assertEqual(len(narrow), len(wide) + 1)
+        self.assertTrue(any(line.startswith('  prod: ') for line in narrow))
+        text = '\n'.join(narrow)
+        self.assertIn('他 2 件', text)
+        self.assertNotIn('i8', text)
+
+    def test_group_heading_match_is_exact(self):
+        self.desk.prs = {'available': True, 'groups': [], 'verification': None}
+        self.desk.pr_url = 'group:o/r'
+        self.desk.toggle_pr_group = lambda: self.opened.append('toggled')
+        self.desk.open_pr()
+        self.assertEqual(self.opened, [])
 
     def test_items_only_for_selected_row(self):
         self.key('g')
