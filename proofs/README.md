@@ -55,11 +55,11 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 | モデル | 実装 |
 | --- | --- |
-| `record` | `Store.record_pr_verification` が `BEGIN IMMEDIATE` 内で行を読み、指定 env の JSON だけを置き換える。同じ内容なら書かず `updated_at` も変えない (前提は `BEGIN IMMEDIATE` による書き込みの直列化) |
+| `record` | `Store.record_pr_verification` が `BEGIN IMMEDIATE` 内で行を読み、指定 env の JSON だけを置き換える。指定 env の内容に加え title・change・merged_at・url も同一のときだけ書かず `updated_at` も変えない (違えば行の meta も置き換える) (前提は `BEGIN IMMEDIATE` による書き込みの直列化) |
 | `DifferentEnvsCommuteAndBothSurvive` | stg と prod の記録をどちらの順で適用しても両方残る。2 つの接続から競合して記録するテストで実装側も検査 |
 | `SameInputIsIdempotent` / `OtherEnvKept` | 同一入力の再記録は行を変えず、指定しない env は変わらない |
 
-モデルの `Content` は env の JSON と NULL (記録なし) を区別だけで表し、JSON の中身・検証・既存行の読めない値の置き換え・`change` の束ね・7 日の表示フィルタは対象外 (実装テストで検査する)。検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/PrVerification.als` を実行し (Alloy 6.2.0)、3 つの `check` に反例が無く、`run BothEnvsWritten` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。
+モデルの `Content` は env の JSON と NULL (記録なし) を、`Meta` は title・change・merged_at・url の組を、区別だけで表し、JSON の中身・検証・既存行の読めない値の置き換え・`change` の束ね・7 日の表示フィルタは対象外 (実装テストで検査する)。検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/PrVerification.als` を実行し (Alloy 6.2.0)、3 つの `check` に反例が無く、`run BothEnvsWritten` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。
 
 
 | 観点 | 扱い |

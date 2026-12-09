@@ -209,7 +209,7 @@ class DeriveTest(Base):
         (entry,) = self.data(now=NOW + 30 * DAY)['entries']
         self.assertEqual(entry['state'], 'pending')
 
-    def test_unreadable_db_file_gives_empty_and_status_200(self):
+    def test_unreadable_db_file_gives_empty_pr_status(self):
         self.db.write_bytes(b'\xff\xfe not sqlite ' * 100)
         self.assertEqual(self.data(), {'entries': [], 'pending': 0, 'settled': 0})
         self.assertEqual(pr_status_data(self.db, [], now=NOW)['verification']['entries'], [])
@@ -278,6 +278,44 @@ class UnreadableRowTest(Base):
                               capture_output=True, text=True, timeout=15, env=isolated_env(self.dir))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIsInstance(json.loads(done.stdout), dict)
+
+    def test_stored_env_without_run_url_or_with_broken_item_becomes_unreadable_pending(self):
+        self.record(1, env='stg', state='done')
+        self.record(1, env='prod', state='done')
+        self.sql("UPDATE pr_verifications SET stg=? WHERE pr_key='nekottyo/cue#1'", json.dumps({'state': 'done', 'summary': '', 'reason': '', 'items': []}))
+        self.sql("UPDATE pr_verifications SET prod=? WHERE pr_key='nekottyo/cue#1'",
+                 json.dumps({'state': 'done', 'summary': '', 'reason': '', 'run_url': None, 'items': [{'label': 'a', 'result': 'ok'}, 5]}))
+        (entry,) = self.data()['entries']
+        for env in ('stg', 'prod'):
+            self.assertEqual(entry[env]['state'], 'pending')
+            self.assertIn('記録を読めません', entry[env]['summary'])
+        # 書き込み側 (旧行の decode) も落ちず、書いた env だけ置き換わり、sibling の壊れた env は残る
+        record = self.record(1, env='prod', state='done', now=NOW + 1)
+        self.assertEqual((record['prod']['state'], record['prod']['summary']), ('done', ''))
+        self.assertIn('記録を読めません', record['stg']['summary'])
+
+    def test_existing_row_with_blank_title_or_wrong_column_types(self):
+        self.record(1, env='stg', state='done')
+        self.sql("UPDATE pr_verifications SET title='   ' WHERE pr_key='nekottyo/cue#1'")
+        with self.assertRaises(ValueError):
+            Store(self.db).record_pr_verification({k: v for k, v in payload(1, env='prod').items() if k != 'title'}, now=NOW)
+        self.assertEqual(self.record(1, env='prod')['title'], 'PR 1')
+        # 整数を入れても列の TEXT affinity で文字列になる。change は '5'、stg は JSON として object でないので読めない env
+        self.sql("UPDATE pr_verifications SET change=5, stg=7 WHERE pr_key='nekottyo/cue#1'")
+        self.assertEqual(self.raw()['change'], '5')
+        (entry,) = self.data()['entries']
+        self.assertEqual((entry['change'], entry['stg']['state']), ('5', 'pending'))
+        self.assertIn('記録を読めません', entry['stg']['summary'])
+        record = Store(self.db).record_pr_verification({k: v for k, v in payload(1, env='prod').items() if k != 'title'}, now=NOW)
+        self.assertEqual((record['change'], record['title'], record['stg']['state']), ('5', 'PR 1', 'pending'))
+
+    def test_leading_zero_pr_number_is_rejected(self):
+        for number in ('0', '01', '007'):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                Store(self.db).record_pr_verification({**payload(), 'url': f'https://github.com/nekottyo/cue/pull/{number}'}, now=NOW)
+
+    def test_merged_at_before_year_1000_round_trips(self):
+        self.assertEqual(self.record(1, merged_at='0099-01-01T00:00:00Z')['merged_at'], '0099-01-01T00:00:00Z')
 
     def test_huge_pr_number_is_rejected(self):
         for number in ('9223372036854775808', '12345678901'):

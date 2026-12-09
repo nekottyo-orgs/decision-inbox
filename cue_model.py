@@ -302,8 +302,8 @@ def validate_lease(seconds):
 
 
 # merge 後の stg/prod 確認の記録 (pr_verifications 表)。検査と、表の行の読み取りだけを持つ。保存は Store、導出は app.py
-# 番号は 10 桁まで。桁が多いと int が SQLite の INTEGER (64 bit) を超えて OverflowError になる
-PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]{1,10})')
+# 番号は先頭 0 無しの 10 桁まで (GitHub の番号は 1 以上)。桁が多いと int が SQLite の INTEGER (64 bit) を超えて OverflowError になる
+PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([1-9][0-9]{0,9})')
 PR_VERIFY_STATES = ('pending', 'done', 'failed', 'none')
 PR_VERIFY_RESULTS = ('ok', 'ng', 'todo')
 PR_VERIFY_FIELDS = ('url', 'title', 'change', 'env', 'state', 'summary', 'run_url', 'items', 'reason', 'merged_at')
@@ -327,7 +327,8 @@ def verify_time(value, name):
 
 
 def verify_stamp(moment):
-    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    # strftime の %Y は platform により年 1000 未満を 0 埋めしない (reader が拒否する)。isoformat は常に 4 桁
+    return moment.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
 def verify_env(payload):
@@ -386,13 +387,14 @@ def verify_payload(payload):
 
 
 def verify_valid_env(raw):
-    """保存済みの env は外部から壊されうる。型の合わない env は捨てる。"""
+    """保存済みの env は外部から壊されうる。キー欠落・型違い・壊れた項目が 1 つでもあれば None (呼び出し側が「読めない」pending にする)。"""
     if not (isinstance(raw, dict) and raw.get('state') in PR_VERIFY_STATES and isinstance(raw.get('summary'), str)
-            and isinstance(raw.get('reason'), str) and (raw.get('run_url') is None or isinstance(raw['run_url'], str))
+            and isinstance(raw.get('reason'), str) and 'run_url' in raw and (raw['run_url'] is None or isinstance(raw['run_url'], str))
             and isinstance(raw.get('items'), list)):
         return None
-    items = [{'label': item['label'], 'result': item['result']} for item in raw['items']
-             if isinstance(item, dict) and isinstance(item.get('label'), str) and item.get('result') in PR_VERIFY_RESULTS]
+    if not all(isinstance(item, dict) and isinstance(item.get('label'), str) and item.get('result') in PR_VERIFY_RESULTS for item in raw['items']):
+        return None
+    items = [{'label': item['label'], 'result': item['result']} for item in raw['items']]
     return {'state': raw['state'], 'summary': raw['summary'], 'run_url': raw['run_url'], 'items': items, 'reason': raw['reason']}
 
 

@@ -321,7 +321,7 @@ class Store:
         return record
 
     def pr_verification_rows(self):
-        """保存済みの record。readonly でも使え、表が無い旧 DB は空。壊れた行・env は捨てる。"""
+        """保存済みの record。readonly でも使え、表が無い旧 DB は空。壊れた行 (型・時刻) は捨て、壊れた env は捨てず「読めない」pending にする (兄弟 env と行は残す)。"""
         try:
             with self.db() as connection:
                 rows = [dict(row) for row in connection.execute('SELECT * FROM pr_verifications')]
