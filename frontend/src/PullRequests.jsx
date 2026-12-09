@@ -32,7 +32,7 @@ function VerifyRow({ entry }) {
   </li>;
 }
 
-// 要対応 (失敗・残作業) の行は常に出し、確認済は <details> に畳む。導出は app.py の pr_status_data の verification
+// 要対応 (失敗・残作業) の行は常に出し、記録上は残作業なし (settled) は <details> に畳む。導出は app.py の pr_status_data の verification
 function Verification({ data, open, setOpen }) {
   const entries = data?.verification?.entries || [];
   if (!entries.length) return null;

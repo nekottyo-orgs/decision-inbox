@@ -302,7 +302,8 @@ def validate_lease(seconds):
 
 
 # merge 後の stg/prod 確認の記録 (pr_verifications 表)。検査と、表の行の読み取りだけを持つ。保存は Store、導出は app.py
-PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
+# 番号は 10 桁まで。桁が多いと int が SQLite の INTEGER (64 bit) を超えて OverflowError になる
+PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]{1,10})')
 PR_VERIFY_STATES = ('pending', 'done', 'failed', 'none')
 PR_VERIFY_RESULTS = ('ok', 'ng', 'todo')
 PR_VERIFY_FIELDS = ('url', 'title', 'change', 'env', 'state', 'summary', 'run_url', 'items', 'reason', 'merged_at')
@@ -395,8 +396,11 @@ def verify_valid_env(raw):
     return {'state': raw['state'], 'summary': raw['summary'], 'run_url': raw['run_url'], 'items': items, 'reason': raw['reason']}
 
 
+VERIFY_BROKEN_ENV = {'state': 'pending', 'summary': '記録を読めません (DB の値が壊れています)', 'run_url': None, 'items': [], 'reason': ''}
+
+
 def verify_row_record(row):
-    """pr_verifications の行 (dict) を record にする。env の JSON が壊れていたらその env だけ捨てる。行の型が違えば None。"""
+    """pr_verifications の行 (dict) を record にする。env の JSON が壊れていたらその env を「読めない」pending にする (兄弟 env と行は残す)。行の型が違えば None。"""
     try:
         if not (all(isinstance(row.get(k), str) for k in ('repo', 'title', 'url', 'change', 'merged_at', 'updated_at')) and type(row.get('number')) is int):
             return None
@@ -405,9 +409,12 @@ def verify_row_record(row):
         return None
 
     def env(text):
-        try:
-            return verify_valid_env(json.loads(text)) if isinstance(text, str) else None
-        except (ValueError, RecursionError):
+        # NULL は記録なし。値があるのに読めないものは捨てず、要対応 (pending) として見せる (消すと残作業が見えなくなる)
+        if text is None:
             return None
+        try:
+            return verify_valid_env(json.loads(text)) or VERIFY_BROKEN_ENV
+        except (TypeError, ValueError, RecursionError):
+            return VERIFY_BROKEN_ENV
     return {'repo': row['repo'], 'number': row['number'], 'title': row['title'], 'url': row['url'], 'change': row['change'] or None,
             'merged_at': row['merged_at'], 'updated_at': row['updated_at'], 'stg': env(row.get('stg')), 'prod': env(row.get('prod'))}

@@ -1,4 +1,4 @@
-"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts) とデモ投入。"""
+"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts / pr_verifications) とデモ投入。"""
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -295,19 +295,30 @@ class Store:
             connection.execute('BEGIN IMMEDIATE')
             old = connection.execute('SELECT * FROM pr_verifications WHERE pr_key=?', (data['key'],)).fetchone()
             old = dict(old) if old else None
-            if old is None and 'title' not in data:
+            # 既存行は外部から壊されうる。読めない値は引き継がず、payload か現在時刻で置き換える
+            readable = old is not None and cue_model.verify_row_record(old) is not None
+            kept = old or {}
+            old_title = kept.get('title') if isinstance(kept.get('title'), str) and kept['title'].strip() else None
+            old_merged = kept.get('merged_at')
+            try:
+                cue_model.verify_time(old_merged, 'merged_at')
+            except ValueError:
+                old_merged = None
+            if 'title' not in data and old_title is None:
                 raise ValueError('新しい PR には title が必要です')
             row = {'pr_key': data['key'], 'repo': data['repo'], 'number': data['number'], 'url': data['url'],
-                   'title': data.get('title', (old or {}).get('title')),
-                   'change': (data['change'] or '') if 'change' in data else (old or {}).get('change', ''),
-                   'merged_at': data.get('merged_at') or (old or {}).get('merged_at') or stamp, 'updated_at': stamp,
+                   'title': data.get('title', old_title),
+                   'change': (data['change'] or '') if 'change' in data else (kept['change'] if isinstance(kept.get('change'), str) else ''),
+                   'merged_at': data.get('merged_at') or old_merged or stamp, 'updated_at': stamp,
                    'stg': (old or {}).get('stg'), 'prod': (old or {}).get('prod')}
             row[data['env_name']] = json.dumps(data['env'], ensure_ascii=False)
-            if old is None or {**old, 'updated_at': stamp} != row:
+            if not readable or {**old, 'updated_at': stamp} != row:
                 connection.execute(f"INSERT OR REPLACE INTO pr_verifications({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
             else:
                 row = old
-        return cue_model.verify_row_record(row)
+        record = cue_model.verify_row_record(row)
+        assert record is not None  # 上で検査済みの値だけで組み立てているので読める
+        return record
 
     def pr_verification_rows(self):
         """保存済みの record。readonly でも使え、表が無い旧 DB は空。壊れた行・env は捨てる。"""

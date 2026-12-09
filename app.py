@@ -391,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not (isinstance(payload['url'], str) and PR_PULL_URL.fullmatch(payload['url'])
                             and isinstance(payload['head_sha'], str) and re.fullmatch(r'[0-9a-f]{40}', payload['head_sha'])):
                         raise AppError(400, 'url は PR の URL、head_sha は 40 桁の 16 進で指定してください')
-                    status = pr_status_data(store.path, store.list())
+                    status = pr_status_data(store.path, store.list(), verification=False)
                     if status['stale']:
                         raise AppError(409, 'PR の状態が古くなっています。取得が回復してから一覧を再読込してください')
                     rows = [row for group in status['groups'] for row in group['prs']]
@@ -987,7 +987,7 @@ PR_VERIFY_KEEP_SECONDS = 7 * 86400
 PR_VERIFY_STATES = cue_model.PR_VERIFY_STATES
 # env 集約の強さ。record の無い env は unrecorded で、全体の state には影響しない
 PR_VERIFY_STRENGTH = {'failed': 3, 'pending': 2, 'done': 1, 'none': 0}
-PR_VERIFY_WORDS = {'failed': '失敗', 'pending': '残作業', 'done': '済', 'none': '不要', 'unrecorded': '記録なし', 'settled': '記録上は残作業なし'}
+PR_VERIFY_WORDS = {'failed': '失敗', 'pending': '残作業', 'done': '済', 'none': '不要', 'unrecorded': '記録なし', 'settled': '済'}
 
 
 def _verify_aggregate(rows, env_name):
@@ -1055,9 +1055,10 @@ def pr_verification_text(data):
     return '\n'.join(lines)
 
 
-def pr_status_data(db_path, decisions, *, now=None, records_root=None):
-    # snapshot が無くても verification は返す
-    return {**_pr_snapshot_data(db_path, decisions, now, records_root), 'verification': pr_verification_data(db_path, now)}
+def pr_status_data(db_path, decisions, *, now=None, records_root=None, verification=True):
+    # snapshot が無くても verification は返す。merge 依頼のように snapshot の行だけが要る経路は False で確認表の集計を省く
+    data = _pr_snapshot_data(db_path, decisions, now, records_root)
+    return {**data, 'verification': pr_verification_data(db_path, now)} if verification else data
 
 
 def _pr_snapshot_data(db_path, decisions, now, records_root):

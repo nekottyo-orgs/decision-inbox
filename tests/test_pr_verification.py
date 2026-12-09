@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -196,8 +197,35 @@ class DeriveTest(Base):
         data = self.data()
         self.assertEqual({e['key'] for e in data['entries']}, {'nekottyo/cue#1', 'nekottyo/cue#3'})
         by_key = {e['key']: e for e in data['entries']}
-        self.assertEqual((by_key['nekottyo/cue#1']['stg']['state'], by_key['nekottyo/cue#1']['prod']['state']), ('unrecorded', 'pending'))
-        self.assertEqual(by_key['nekottyo/cue#3']['prod']['state'], 'unrecorded')
+        # 壊れた env は捨てず、読めない旨の pending (要対応) にする。兄弟 env は残る
+        self.assertEqual((by_key['nekottyo/cue#1']['stg']['state'], by_key['nekottyo/cue#1']['prod']['state']), ('pending', 'pending'))
+        self.assertIn('記録を読めません', by_key['nekottyo/cue#1']['stg']['summary'])
+        self.assertEqual(by_key['nekottyo/cue#3']['prod']['state'], 'pending')
+        self.assertEqual(data['pending'], 2)
+
+    def test_broken_env_is_not_dropped_after_retention(self):
+        self.record(1, env='stg', state='done')
+        self.sql("UPDATE pr_verifications SET stg='{broken' WHERE pr_key='nekottyo/cue#1'")
+        (entry,) = self.data(now=NOW + 30 * DAY)['entries']
+        self.assertEqual(entry['state'], 'pending')
+
+    def test_unreadable_db_file_gives_empty_and_status_200(self):
+        self.db.write_bytes(b'\xff\xfe not sqlite ' * 100)
+        self.assertEqual(self.data(), {'entries': [], 'pending': 0, 'settled': 0})
+        self.assertEqual(pr_status_data(self.db, [], now=NOW)['verification']['entries'], [])
+
+    def test_get_pr_status_is_200_when_verification_rows_cannot_be_read(self):
+        # 壊れた DB ではサーバ自体が立たないので、読み取りの失敗だけを差し込む
+        server = make_server(self.db, port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        with mock.patch.object(Store, 'pr_verification_rows', side_effect=sqlite3.DatabaseError('file is not a database')):
+            connection.request('GET', '/api/pr-status')
+            response = connection.getresponse()
+            body = json.loads(response.read())
+        self.assertEqual((response.status, body['verification']['entries']), (200, []))
 
     def test_summary_and_reason_both_shown_and_worst_run_first(self):
         self.record(1, env='stg', state='done', change='C', run_url='https://ex.com/ok')
@@ -205,11 +233,57 @@ class DeriveTest(Base):
         (entry,) = self.data()['entries']
         self.assertEqual((entry['stg']['summary'], entry['stg']['reason'], entry['stg']['run_urls']), ('落ちた', '再実行待ち', ['https://ex.com/ng', 'https://ex.com/ok']))
 
+    def test_verification_can_be_skipped(self):
+        self.record(1)
+        self.assertNotIn('verification', pr_status_data(self.db, [], now=NOW, verification=False))
+
     def test_pr_status_data_returns_verification_without_snapshot(self):
         self.record(1, state='failed')
         data = pr_status_data(self.db, [], now=NOW)
         self.assertFalse(data['available'])
         self.assertEqual((data['verification']['pending'], data['verification']['entries'][0]['state']), (1, 'failed'))
+
+
+class UnreadableRowTest(Base):
+    def broken_merged_at(self):
+        self.record(1, env='stg', state='done', merged_at='2026-01-01T00:00:00Z')
+        self.sql("UPDATE pr_verifications SET merged_at='x' WHERE pr_key='nekottyo/cue#1'")
+
+    def test_record_replaces_unreadable_merged_at_and_returns_record(self):
+        self.broken_merged_at()
+        record = self.record(1, env='prod', state='pending')
+        self.assertIsNotNone(record)
+        self.assertEqual((record['merged_at'], record['stg']['state'], record['prod']['state']), ('2027-01-15T08:00:00Z', 'done', 'pending'))
+        self.broken_merged_at()
+        self.assertEqual(self.record(1, env='prod', state='pending', merged_at='2026-02-03T00:00:00Z')['merged_at'], '2026-02-03T00:00:00Z')
+
+    def test_unreadable_row_is_repaired_even_when_same_input(self):
+        self.record(1, env='prod', state='pending')
+        self.sql("UPDATE pr_verifications SET updated_at='x' WHERE pr_key='nekottyo/cue#1'")
+        self.assertIsNotNone(self.record(1, env='prod', state='pending', now=NOW + 5))
+
+    def test_post_and_cli_never_return_null_for_unreadable_row(self):
+        self.broken_merged_at()
+        server = make_server(self.db, port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/api/pr-verification', json.dumps(payload(1, env='prod', state='pending')).encode(), {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIsInstance(json.loads(response.read()), dict)
+        self.broken_merged_at()
+        done = subprocess.run([sys.executable, '-B', str(ROOT / 'app.py'), '--db', str(self.db), 'pr-verify', 'record', '--url', url(1), '--env', 'prod', '--state', 'pending'],
+                              capture_output=True, text=True, timeout=15, env=isolated_env(self.dir))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIsInstance(json.loads(done.stdout), dict)
+
+    def test_huge_pr_number_is_rejected(self):
+        for number in ('9223372036854775808', '12345678901'):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                Store(self.db).record_pr_verification({**payload(), 'url': f'https://github.com/nekottyo/cue/pull/{number}'}, now=NOW)
+        self.assertEqual(Store(self.db).record_pr_verification({**payload(), 'url': url(9999999999)}, now=NOW)['number'], 9999999999)
 
 
 class SurfaceTest(Base):
@@ -239,6 +313,7 @@ class SurfaceTest(Base):
         for body in (payload(state='bogus'), payload(run_url='http://x'), {**payload(), 'title': None}, {'url': 'x'}, [], {**payload(), 'extra': 1}):
             with self.subTest(body=body):
                 self.assertEqual(self.request('POST', '/api/pr-verification', body)[0], 400)
+        self.assertEqual(self.request('POST', '/api/pr-verification', {**payload(), 'url': url(9223372036854775808)})[0], 400)
         self.assertEqual(self.request('POST', '/api/pr-verification', payload(), {'Origin': 'http://evil.example'})[0], 403)
         self.assertIsNone(self.raw())
 
@@ -283,6 +358,11 @@ class CliTest(Base):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('error', json.loads(result.stderr))
         self.assertIsNone(self.raw())
+
+    def test_huge_pr_number_exits_2(self):
+        result = self.cli('record', '--url', url(9223372036854775808), '--title', 'T', '--env', 'stg', '--state', 'done')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('error', json.loads(result.stderr))
 
     def test_list_does_not_write_and_main_is_importable(self):
         self.assertEqual(main(['--db', str(self.db), 'pr-verify', 'list', '--json']), 0)

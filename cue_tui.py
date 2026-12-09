@@ -278,7 +278,7 @@ class Desk:
         self.merge_request = merge_request
         self.prs, self.pr_url, self.pr_message, self.merge_requested = {'available': False, 'reason': '', 'groups': []}, None, '', set()
         self.pr_toggled = {}
-        # merge 後の確認区画: 確認済の行の開閉 (既定は畳む) と、経過時間の基準 (テストで差し替える)
+        # merge 後の確認区画: 記録上は残作業なし (settled) の行の開閉 (既定は畳む) と、経過時間の基準 (テストで差し替える)
         self.verify_open, self.pr_now = False, time.time
         self.pr_scroll = 0
         self.files_root = default_files_root() if files_root is None else files_root
@@ -389,7 +389,7 @@ class Desk:
         return [row for group in self.prs.get('groups', []) for row in group['prs']]
 
     def verify_entries(self):
-        # 失敗・残作業は常に出し、確認済は見出しを開いたときだけ出す
+        # 失敗・残作業は常に出し、記録上は残作業なし (settled) は見出しを開いたときだけ出す
         entries = (self.prs.get('verification') or {}).get('entries') or []
         return [entry for entry in entries if self.verify_open or entry['state'] != 'settled']
 
