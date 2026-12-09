@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.27](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.26...v0.0.27) - 2026-12-09
+
+- fix(sessions): session 終了で閉じる行を行 ID で指定する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/137
+- 既存リリース再利用時に余分なファイルを拒否する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/136
+
 ## [v0.0.26](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.25...v0.0.26) - 2026-12-08
 
 - Board Thread の alive を effect 単位にして画面の上書き競合を修正 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/133
