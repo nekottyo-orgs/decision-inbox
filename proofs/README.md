@@ -64,7 +64,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 | 観点 | 扱い |
 | --- | --- |
-| 状態遷移 | 持たない (上のモデルは置換の性質だけを扱う)。`Store.record_pr_verification` は指定 env を丸ごと置換し、他の env と行の他の列は残す。env の `state` (pending / done / failed / none) 同士に許す遷移の制限は無く、モデル化する対象が無い |
+| 状態遷移 | 持たない (上のモデルは置換の性質だけを扱う)。`Store.record_pr_verification` は指定 env を丸ごと置換し、他の env と、指定の無い title・change・merged_at は残す (url は常に置き換える)。env の `state` (pending / done / failed / none) 同士に許す遷移の制限は無く、モデル化する対象が無い |
 | 並行処理 | SQLite の `BEGIN IMMEDIATE` が書き込みを直列化することを前提とする (モデルの対象外)。同じ PR の stg と prod を 2 つの接続から競合して記録しても両方残ることを `tests/test_pr_verification.py` で検査する |
 | 期限 | 7 日 (`PR_VERIFY_KEEP_SECONDS`) は導出時の表示フィルタで、行も状態も変えない。`tests/test_pr_verification.py` の保持期間のテストで境界を検査する |
 | 再試行・冪等性 | 同じ入力の再実行は同一トランザクション内で保存済みの行と比べ、同一なら書かず `updated_at` も変えない。上のモデルと、同じテストファイルの実装テストで検査する |

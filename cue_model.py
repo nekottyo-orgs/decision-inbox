@@ -315,6 +315,11 @@ def verify_text(value, limit, name):
     return ''.join(ch if ch.isprintable() else ' ' for ch in value)[:limit].strip()
 
 
+def verify_clean(value, limit):
+    # 保存済みの値が書き込み側 verify_text を通しても変わらないか。孤立 surrogate・制御文字は変わるので false (json.dumps(...).encode() が落ちる元)
+    return isinstance(value, str) and verify_text(value, limit, '') == value
+
+
 def verify_time(value, name):
     try:
         moment = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else None
@@ -388,11 +393,12 @@ def verify_payload(payload):
 
 def verify_valid_env(raw):
     """保存済みの env は外部から壊されうる。キー欠落・型違い・壊れた項目が 1 つでもあれば None (呼び出し側が「読めない」pending にする)。"""
-    if not (isinstance(raw, dict) and raw.get('state') in PR_VERIFY_STATES and isinstance(raw.get('summary'), str)
-            and isinstance(raw.get('reason'), str) and 'run_url' in raw and (raw['run_url'] is None or isinstance(raw['run_url'], str))
+    if not (isinstance(raw, dict) and raw.get('state') in PR_VERIFY_STATES and verify_clean(raw.get('summary'), 400)
+            and verify_clean(raw.get('reason'), 400) and 'run_url' in raw
+            and (raw['run_url'] is None or (isinstance(raw['run_url'], str) and raw['run_url'].isprintable()))
             and isinstance(raw.get('items'), list)):
         return None
-    if not all(isinstance(item, dict) and isinstance(item.get('label'), str) and item.get('result') in PR_VERIFY_RESULTS for item in raw['items']):
+    if not all(isinstance(item, dict) and verify_clean(item.get('label'), 200) and item.get('result') in PR_VERIFY_RESULTS for item in raw['items']):
         return None
     items = [{'label': item['label'], 'result': item['result']} for item in raw['items']]
     return {'state': raw['state'], 'summary': raw['summary'], 'run_url': raw['run_url'], 'items': items, 'reason': raw['reason']}
@@ -405,6 +411,10 @@ def verify_row_record(row):
     """pr_verifications の行 (dict) を record にする。env の JSON が壊れていたらその env を「読めない」pending にする (兄弟 env と行は残す)。行の型が違えば None。"""
     try:
         if not (all(isinstance(row.get(k), str) for k in ('repo', 'title', 'url', 'change', 'merged_at', 'updated_at')) and type(row.get('number')) is int):
+            return None
+        # 通すと変わる文字列 (孤立 surrogate・制御文字など) の行は壊れた行として捨てる。repo / url は書き込み側で切らないので長さは自身
+        if not (verify_clean(row['title'], 200) and verify_clean(row['change'], 200)
+                and verify_clean(row['repo'], len(row['repo'])) and verify_clean(row['url'], len(row['url']))):
             return None
         verify_time(row['merged_at'], 'merged_at'), verify_time(row['updated_at'], 'updated_at')
     except (ValueError, TypeError, AttributeError):

@@ -72,6 +72,24 @@ class RecordTest(Base):
         again = self.record(1, env='stg', state='failed', now=NOW + 9)
         self.assertEqual((again['stg']['summary'], again['stg']['run_url'], again['prod']['state']), ('', None, 'pending'))
 
+    def test_meta_only_change_replaces_row_and_advances_updated_at(self):
+        first = self.record(1, change='C', merged_at='2026-01-01T00:00:00Z')
+        for step, (field, value) in enumerate((('title', 'new title'), ('change', 'D'), ('merged_at', '2026-02-02T00:00:00Z')), 1):
+            with self.subTest(field=field):
+                first_now = NOW + 10 * step
+                again = self.record(1, now=first_now, **{field: value})
+                self.assertEqual(again[field], value)
+                self.assertGreater(again['updated_at'], first['updated_at'])
+                first = again
+        upper = Store(self.db).record_pr_verification({**payload(1, change='D', merged_at='2026-02-02T00:00:00Z', title='new title'), 'url': url(1, 'Nekottyo/Cue')}, now=NOW + 20)
+        self.assertEqual(upper['url'], url(1, 'Nekottyo/Cue'))
+
+    def test_fully_identical_record_leaves_row_unchanged(self):
+        self.record(1, change='C', merged_at='2026-01-01T00:00:00Z')
+        before = self.raw()
+        self.record(1, change='C', merged_at='2026-01-01T00:00:00Z', now=NOW + 99)
+        self.assertEqual(self.raw(), before)
+
     def test_idempotent_keeps_updated_at_when_unchanged(self):
         first = self.record(1, state='done', summary='x')
         before = self.raw()
@@ -186,7 +204,7 @@ class DeriveTest(Base):
         self.assertEqual(sorted(keys[3:]), ['1', '2', '7'])
         self.assertEqual((data['pending'], data['settled']), (3, 3))
 
-    def test_broken_rows_and_envs_are_dropped_but_siblings_kept(self):
+    def test_broken_rows_are_dropped_and_broken_envs_become_pending_keeping_siblings(self):
         self.record(1, env='stg', state='done')
         self.record(1, env='prod', state='pending')
         self.record(2)
@@ -308,6 +326,36 @@ class UnreadableRowTest(Base):
         self.assertIn('記録を読めません', entry['stg']['summary'])
         record = Store(self.db).record_pr_verification({k: v for k, v in payload(1, env='prod').items() if k != 'title'}, now=NOW)
         self.assertEqual((record['change'], record['title'], record['stg']['state']), ('5', 'PR 1', 'pending'))
+
+    def test_surrogate_env_becomes_unreadable_pending_and_json_encodes(self):
+        self.record(1, env='stg', state='done', summary='ok')
+        self.record(1, env='prod', state='done', summary='ok')
+        self.sql("UPDATE pr_verifications SET stg=? WHERE pr_key='nekottyo/cue#1'",
+                 json.dumps({'state': 'done', 'summary': chr(0xd800), 'reason': '', 'run_url': None, 'items': []}))
+        (entry,) = self.data()['entries']
+        self.assertEqual((entry['stg']['state'], entry['prod']['state'], entry['prod']['summary']), ('pending', 'done', 'ok'))
+        self.assertIn('記録を読めません', entry['stg']['summary'])
+        json.dumps(self.data(), ensure_ascii=False).encode()
+        # POST 経路: sibling (prod) を更新しても 200 で encode でき、stg は読めない pending のまま
+        server = make_server(self.db, port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/api/pr-verification', json.dumps(payload(1, env='prod', state='pending')).encode(), {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        body = json.loads(response.read())
+        self.assertEqual((response.status, body['stg']['state'], body['prod']['state']), (200, 'pending', 'pending'))
+        self.assertIn('記録を読めません', body['stg']['summary'])
+        json.dumps(body, ensure_ascii=False).encode()
+
+    def test_row_with_control_char_string_column_is_dropped(self):
+        self.record(1)
+        self.record(2)
+        self.sql("UPDATE pr_verifications SET title=? WHERE pr_key='nekottyo/cue#1'", 'a' + chr(7))
+        data = self.data()
+        self.assertEqual([e['key'] for e in data['entries']], ['nekottyo/cue#2'])
+        json.dumps(data, ensure_ascii=False).encode()
 
     def test_leading_zero_pr_number_is_rejected(self):
         for number in ('0', '01', '007'):
