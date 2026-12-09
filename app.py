@@ -399,6 +399,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not row or not row['mergeable'] or row['head_sha'] != payload['head_sha']:
                         raise AppError(409, 'この PR は今は merge 可の状態ではありません。一覧を再読込してください')
                     return self.json_response(200, {'run_id': request_merge(row['url'], row['head_sha'])})
+                if path == '/api/pr-verification':
+                    try:
+                        return self.json_response(200, record_pr_verification(store.path, payload))
+                    except ValueError as error:
+                        raise AppError(400, str(error)) from None
                 if path == '/api/decisions':
                     return self.json_response(201, store.add(payload))
                 identifier = task_path_id(path, '/posts')
@@ -978,7 +983,235 @@ def _pr_item(raw):
         return None
 
 
+PR_VERIFY_KEEP_SECONDS = 7 * 86400
+PR_VERIFY_STATES = ('pending', 'done', 'failed', 'none')
+PR_VERIFY_RESULTS = ('ok', 'ng', 'todo')
+# env 集約の強さ。record の無い env は unrecorded で、全体の state には影響しない
+PR_VERIFY_STRENGTH = {'failed': 3, 'pending': 2, 'done': 1, 'none': 0}
+PR_VERIFY_WORDS = {'failed': '失敗', 'pending': '残作業', 'done': '済', 'none': '不要', 'unrecorded': '記録なし', 'settled': '済'}
+PR_VERIFY_FIELDS = ('url', 'title', 'change', 'env', 'state', 'summary', 'run_url', 'items', 'reason', 'merged_at')
+PR_VERIFY_RUN_URL = re.compile(r'https://[^\s]+')
+
+
+def pr_verification_path(db_path):
+    """merge 後の stg/prod 確認の記録。pr-status.json と同じ実体ディレクトリに置く。書くのは Cue 自身だけ。"""
+    return pr_snapshot_path(db_path).parent / 'pr-verification.json'
+
+
+def _verify_text(value, limit, name):
+    if not isinstance(value, str):
+        raise ValueError(f'{name} は文字列で指定してください')
+    return ''.join(ch if ch.isprintable() else ' ' for ch in value)[:limit].strip()
+
+
+def _verify_time(value, name):
+    try:
+        moment = datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else None
+        if moment is None:
+            raise ValueError
+        # タイムゾーン無しは UTC とみなす
+        return (moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(f'{name} は ISO 8601 の日時で指定してください') from None
+
+
+def _verify_stamp(moment):
+    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _verify_env(payload):
+    state = payload.get('state')
+    if state not in PR_VERIFY_STATES:
+        raise ValueError('state は ' + ' / '.join(PR_VERIFY_STATES) + ' のどれかで指定してください')
+    run_url = payload.get('run_url')
+    if run_url is not None:
+        if not (isinstance(run_url, str) and len(run_url) <= 2000 and PR_VERIFY_RUN_URL.fullmatch(run_url) and run_url.isprintable()):
+            raise ValueError('run_url は https の URL で指定してください')
+    items = payload.get('items', [])
+    if not isinstance(items, list) or len(items) > 20:
+        raise ValueError('items は 20 件までの配列で指定してください')
+    clean_items = []
+    for item in items:
+        if not (isinstance(item, dict) and set(item) == {'label', 'result'} and item['result'] in PR_VERIFY_RESULTS):
+            raise ValueError('items は {label, result: ' + '|'.join(PR_VERIFY_RESULTS) + '} の配列で指定してください')
+        label = _verify_text(item['label'], 200, 'label')
+        if not label:
+            raise ValueError('label は空にできません')
+        clean_items.append({'label': label, 'result': item['result']})
+    reason = _verify_text(payload.get('reason', ''), 400, 'reason')
+    if state == 'none' and not reason:
+        raise ValueError('state が none のときは reason (確かめることが無い理由) が必要です')
+    return {'state': state, 'summary': _verify_text(payload.get('summary', ''), 400, 'summary'), 'run_url': run_url,
+            'items': clean_items, 'reason': reason}
+
+
+@contextmanager
+def _verify_lock(path):
+    with open(path.parent / (path.name + '.lock'), 'a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _verify_load(path):
+    """読めない・形が違うときは None。呼び手が空として扱う。"""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data['records'] if isinstance(data, dict) and data.get('version') == 1 and isinstance(data.get('records'), dict) else None
+
+
+def record_pr_verification(db_path, payload, now=None):
+    """PR の指定 env の確認状況を丸ごと置換して保存し、保存後の record を返す (CLI と POST 共用)。
+    入力が不正なら ValueError。同じ内容の再実行では updated_at も変えない。"""
+    if not isinstance(payload, dict):
+        raise ValueError('body は object で指定してください')
+    unknown = sorted(set(payload) - set(PR_VERIFY_FIELDS))
+    if unknown:
+        raise ValueError('未知の項目です: ' + ', '.join(unknown)[:200])
+    found = PR_PULL_URL.fullmatch(payload['url']) if isinstance(payload.get('url'), str) else None
+    if not found:
+        raise ValueError('url は PR の URL (https://github.com/owner/name/pull/N) で指定してください')
+    env_name = payload.get('env')
+    if env_name not in ('stg', 'prod'):
+        raise ValueError('env は stg か prod で指定してください')
+    env = _verify_env(payload)
+    change = _verify_text(payload['change'], 200, 'change') or None if payload.get('change') is not None else None
+    stamp = _verify_stamp(datetime.fromtimestamp(time.time() if now is None else now, timezone.utc))
+    merged_at = _verify_stamp(_verify_time(payload['merged_at'], 'merged_at')) if 'merged_at' in payload else None
+    key = '/'.join(found.groups()[:2]).lower() + '#' + found[3]
+    path = pr_verification_path(db_path)
+    with _verify_lock(path):
+        records = _verify_load(path)
+        if records is None:
+            if path.exists():
+                # 壊れたファイルは上書きで失わず、退避してから新しく書く
+                os.replace(path, path.with_name(path.name + '.broken'))
+            records = {}
+        old = records.get(key) if isinstance(records.get(key), dict) else None
+        if old is None and not payload.get('title'):
+            raise ValueError('新しい PR には title が必要です')
+        record = {'repo': f'{found[1]}/{found[2]}', 'number': int(found[3]),
+                  'title': _verify_text(payload['title'], 200, 'title') if payload.get('title') else old['title'],
+                  'url': payload['url'],
+                  'change': (change if 'change' in payload else old.get('change')) if old else change,
+                  'merged_at': merged_at or (old or {}).get('merged_at') or stamp,
+                  'updated_at': stamp, 'stg': (old or {}).get('stg'), 'prod': (old or {}).get('prod')}
+        record[env_name] = env
+        if old and {**old, 'updated_at': stamp} == record:
+            return old
+        records[key] = record
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.pr-verification.')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump({'version': 1, 'records': records}, handle, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+    return record
+
+
+def _verify_valid_env(raw):
+    """保存ファイルは外部入力。型の合わない env は捨てる。"""
+    if not (isinstance(raw, dict) and raw.get('state') in PR_VERIFY_STATES and isinstance(raw.get('summary'), str)
+            and isinstance(raw.get('reason'), str) and (raw.get('run_url') is None or isinstance(raw['run_url'], str))
+            and isinstance(raw.get('items'), list)):
+        return None
+    items = [{'label': item['label'], 'result': item['result']} for item in raw['items']
+             if isinstance(item, dict) and isinstance(item.get('label'), str) and item.get('result') in PR_VERIFY_RESULTS]
+    return {'state': raw['state'], 'summary': raw['summary'], 'run_url': raw['run_url'], 'items': items, 'reason': raw['reason']}
+
+
+def _verify_valid_record(raw):
+    try:
+        if not (isinstance(raw, dict) and all(isinstance(raw.get(k), str) for k in ('repo', 'title', 'url', 'merged_at', 'updated_at'))
+                and type(raw.get('number')) is int and (raw.get('change') is None or isinstance(raw['change'], str))):
+            return None
+        _verify_time(raw['merged_at'], 'merged_at'), _verify_time(raw['updated_at'], 'updated_at')
+        return {**{k: raw[k] for k in ('repo', 'title', 'url', 'change', 'merged_at', 'updated_at', 'number')},
+                'stg': _verify_valid_env(raw.get('stg')), 'prod': _verify_valid_env(raw.get('prod'))}
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _verify_aggregate(rows, env_name):
+    having = [(row, row[env_name]) for row in rows if row[env_name]]
+    if not having:
+        return {'state': 'unrecorded', 'prs': [], 'summary': '', 'run_urls': [], 'items': [], 'reason': ''}
+    run_urls = []
+    for _row, env in having:
+        if env['run_url'] and env['run_url'] not in run_urls:
+            run_urls.append(env['run_url'])
+    return {'state': max((env['state'] for _row, env in having), key=PR_VERIFY_STRENGTH.get),
+            'prs': [row['url'] for row, _env in having],
+            'summary': ' / '.join(env['summary'] for _row, env in having if env['summary']),
+            'run_urls': run_urls, 'items': [item for _row, env in having for item in env['items']],
+            'reason': ' / '.join(env['reason'] for _row, env in having if env['reason'])}
+
+
+def pr_verification_data(db_path, now=None):
+    """保存済みの記録から表示用の entry を導く。GitHub へは問い合わせない。"""
+    empty = {'entries': [], 'pending': 0, 'settled': 0}
+    try:
+        records = _verify_load(pr_verification_path(db_path))
+    except (OSError, ValueError):
+        records = None
+    if not records:
+        return empty
+    clock = time.time() if now is None else now
+    bundles = {}
+    for key, raw in records.items():
+        record = _verify_valid_record(raw)
+        if record:
+            bundles.setdefault(f"change:{record['change']}" if record['change'] else key, []).append(record)
+    entries = []
+    for key, rows in bundles.items():
+        rows.sort(key=lambda row: (row['number'], row['repo']))
+        stg, prod = _verify_aggregate(rows, 'stg'), _verify_aggregate(rows, 'prod')
+        states = {stg['state'], prod['state']}
+        state = 'failed' if 'failed' in states else 'pending' if 'pending' in states else 'settled'
+        updated = max(row['updated_at'] for row in rows)
+        if state == 'settled' and clock - _verify_time(updated, 'updated_at').timestamp() > PR_VERIFY_KEEP_SECONDS:
+            continue
+        entries.append({'key': key, 'change': rows[0]['change'],
+                        'prs': [{'number': row['number'], 'title': row['title'], 'url': row['url'], 'repo': row['repo']} for row in rows],
+                        'stg': stg, 'prod': prod, 'state': state, 'updated_at': updated,
+                        'merged_at': min(row['merged_at'] for row in rows)})
+    # failed, pending, settled の順。同順位内は merged_at 降順、同時刻は key 昇順
+    entries.sort(key=lambda entry: entry['key'])
+    entries.sort(key=lambda entry: entry['merged_at'], reverse=True)
+    entries.sort(key=lambda entry: ('failed', 'pending', 'settled').index(entry['state']))
+    open_count = sum(entry['state'] != 'settled' for entry in entries)
+    return {'entries': entries, 'pending': open_count, 'settled': len(entries) - open_count}
+
+
+def pr_verification_text(data):
+    if not data['entries']:
+        return 'merge 後の確認の記録はありません'
+    failed = sum(entry['state'] == 'failed' for entry in data['entries'])
+    lines = [f"merge 後の確認: 要対応 {data['pending']} 件 (失敗 {failed} / 残作業 {data['pending'] - failed}) / 確認済 {data['settled']} 件"]
+    for entry in data['entries']:
+        title = entry['change'] or entry['prs'][0]['title']
+        lines.append(f"{PR_VERIFY_WORDS[entry['state']]} {title}  (PR: {' '.join('#' + str(pr['number']) for pr in entry['prs'])})")
+        sides = []
+        for name in ('stg', 'prod'):
+            env = entry[name]
+            detail = ' '.join(part for part in (env['summary'] or env['reason'], *env['run_urls']) if part)
+            numbers = ' '.join('#' + url.rsplit('/', 1)[-1] for url in env['prs'])
+            sides.append(f"{name}: {PR_VERIFY_WORDS[env['state']]}" + (f' {detail}' if detail else '') + (f' ({numbers})' if numbers else ''))
+        lines.append('  ' + '  | '.join(sides))
+    return '\n'.join(lines)
+
+
 def pr_status_data(db_path, decisions, *, now=None, records_root=None):
+    # snapshot が無くても verification は返す
+    return {**_pr_snapshot_data(db_path, decisions, now, records_root), 'verification': pr_verification_data(db_path, now)}
+
+
+def _pr_snapshot_data(db_path, decisions, now, records_root):
     """表示のたびに GitHub へ問い合わせない。保存済みの snapshot とローカルの記録・判断から導出する。"""
     empty = {'available': False, 'reason': '', 'fetched_at': None, 'age_seconds': None, 'stale': False, 'complete': True, 'groups': []}
     try:
@@ -1028,8 +1261,9 @@ def pr_row_text(row):
 
 
 def pr_status_text(data):
+    tail = ['', pr_verification_text(data['verification'])] if data.get('verification', {}).get('entries') else []
     if not data['available']:
-        return data['reason']
+        return '\n'.join([data['reason'], *tail])
     lines = [f"取得 {data['fetched_at']} ({data['age_seconds'] // 60} 分前)"]
     if data['stale']:
         lines.append('[警告] 取得が止まっている可能性があります')
@@ -1039,7 +1273,7 @@ def pr_status_text(data):
         lines += ['', group['repo'], *(f'  {pr_row_text(row)}' for row in group['prs'])]
     if not data['groups']:
         lines.append('open の PR はありません')
-    return '\n'.join(lines)
+    return '\n'.join(lines + tail)
 
 
 def request_merge(url, head_sha, *, run_inbox_bin=None, timeout=10):
@@ -5514,6 +5748,21 @@ def main(argv=None):
             sub.add_argument('--req', help='msg の req: ヘッダの依頼 id (task id)')
     pr_status = commands.add_parser('pr-status', help='自分の open PR の状態を repo ごとに出す (保存済みの snapshot を読む。GitHub へは問い合わせない)')
     pr_status.add_argument('--json', action='store_true', help='JSON で出力する')
+    pr_verify = commands.add_parser('pr-verify', help='merge 後の stg/prod 確認状況を記録・表示する')
+    pr_verify_commands = pr_verify.add_subparsers(dest='pr_verify_command', required=True)
+    pr_verify_record = pr_verify_commands.add_parser('record', help='PR の stg か prod の確認状況を置き換えて保存し、保存後の record を JSON で出す')
+    pr_verify_record.add_argument('--url', required=True, help='PR の URL')
+    pr_verify_record.add_argument('--title')
+    pr_verify_record.add_argument('--change', help='束ねる変更のキー (issue / PR の URL か短い文字列)')
+    pr_verify_record.add_argument('--env', required=True, help='stg / prod')
+    pr_verify_record.add_argument('--state', required=True, help=' / '.join(PR_VERIFY_STATES))
+    pr_verify_record.add_argument('--summary')
+    pr_verify_record.add_argument('--run-url')
+    pr_verify_record.add_argument('--item', action='append', default=[], help="'ラベル=ok|ng|todo' (複数可)")
+    pr_verify_record.add_argument('--reason', help='state が none のとき必須')
+    pr_verify_record.add_argument('--merged-at', help='ISO 8601')
+    pr_verify_list = pr_verify_commands.add_parser('list', help='保存済みの記録から導いた確認状況を出す (読み取りのみ)')
+    pr_verify_list.add_argument('--json', action='store_true', help='JSON で出力する')
     check = commands.add_parser('check', help='定期監視 check の実行と状態確認を行う')
     check_commands = check.add_subparsers(dest='check_command', required=True)
     check_tick = check_commands.add_parser('tick', help='due な check を実行し、タスク登録と run-inbox 通知を行う')
@@ -5597,7 +5846,24 @@ def main(argv=None):
                 except KeyboardInterrupt:
                     pass
             return 0
-        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status'))
+        if args.command == 'pr-verify' and args.pr_verify_command == 'record':
+            payload = {'url': args.url, 'env': args.env, 'state': args.state}
+            for name, value in (('title', args.title), ('change', args.change), ('summary', args.summary), ('run_url', args.run_url),
+                                ('reason', args.reason), ('merged_at', args.merged_at)):
+                if value is not None:
+                    payload[name] = value
+            try:
+                payload['items'] = [{'label': label, 'result': result} for label, _sep, result in (item.rpartition('=') for item in args.item)]
+                print(json.dumps(record_pr_verification(args.db, payload), ensure_ascii=False))
+            except ValueError as error:
+                print(json.dumps({'error': str(error)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+            return 0
+        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status', 'pr-verify'))
+        if args.command == 'pr-verify':
+            data = pr_verification_data(args.db)
+            print(json.dumps(data, ensure_ascii=False) if args.json else pr_verification_text(data))
+            return 0
         if args.command == 'pr-status':
             data = pr_status_data(args.db, store.list())
             print(json.dumps(data, ensure_ascii=False) if args.json else pr_status_text(data))
