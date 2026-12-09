@@ -35,15 +35,18 @@ def configuration():
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
-    if arguments not in (['open'], ['tui']):
-        print('Usage: cue_plugin.py open|tui', file=sys.stderr)
+    if arguments not in (['open'], ['tui'], ['open-prs'], ['tui-prs']):
+        print('Usage: cue_plugin.py open|tui|open-prs|tui-prs', file=sys.stderr)
         return 2
     try:
         config = configuration()
-        if arguments == ['open']:
+        if arguments[0].startswith('open'):
             herdr = os.environ.get('HERDR_BIN_PATH') or 'herdr'
-            return subprocess.run([herdr, 'plugin', 'pane', 'open', '--plugin', 'nekottyo.cue', '--entrypoint', 'desk'], check=False).returncode
+            entrypoint = 'prs' if arguments == ['open-prs'] else 'desk'
+            return subprocess.run([herdr, 'plugin', 'pane', 'open', '--plugin', 'nekottyo.cue', '--entrypoint', entrypoint], check=False).returncode
         command = [sys.executable, '-B', str(ROOT / 'app.py'), 'tui']
+        if arguments == ['tui-prs']:
+            command.append('--prs')
         if config.get('web_url'):
             command.extend(['--web-url', config['web_url']])
         os.execv(sys.executable, command)

@@ -163,6 +163,17 @@
 .task-decision { display: inline; }
 .task-decision-state { margin-right: 6px; padding: 0 5px; border: 1px solid var(--desk-line); border-radius: 4px; font-size: 10px; }
 .task-decision-missing { color: var(--desk-muted); }
+.pr-summary { margin: 0 0 12px; font-size: 12px; color: var(--desk-muted); }
+.pr-warn { color: #ffc0aa; }
+.pr-list { outline-offset: 4px; }
+.pr-list h2 { margin: 16px 0 8px; font-size: 13px; font-weight: 700; }
+.pr-group { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.pr-row { display: grid; gap: 2px; margin-bottom: 8px; padding: 10px 14px; border: 1px solid var(--desk-line); border-radius: 6px; background: var(--desk-surface); cursor: pointer; }
+.pr-row.selected { border-color: var(--desk-accent); box-shadow: inset 3px 0 var(--desk-accent); }
+.pr-title { font-weight: 700; }
+.pr-detail { font-size: 12px; color: var(--desk-muted); }
+.pr-merge { justify-self: start; margin-top: 6px; padding: 4px 12px; border: 1px solid var(--desk-line); border-radius: 6px; background: var(--desk-inset); color: var(--desk-text); font: inherit; font-size: 12px; cursor: pointer; }
+.pr-merge:disabled { opacity: .5; cursor: not-allowed; }
 .task-empty { margin: 0; color: var(--desk-muted); font-size: 12px; }
 @media (max-width: 960px) { .task-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 720px) {

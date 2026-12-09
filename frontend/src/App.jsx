@@ -2,6 +2,7 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import Board from './Board.jsx';
 import DecisionDesk from './DecisionDesk.jsx';
 import TaskBoard from './TaskBoard.jsx';
+import PullRequests from './PullRequests.jsx';
 
 // lease_until は heartbeat のたびに伸びるので、変更の検出から外す (通知が出続けるため)
 const signature = value => JSON.stringify(value, (key, inner) => key === 'lease_until' ? undefined : inner);
@@ -30,12 +31,16 @@ export default function App() {
     cases: [], view: 'pending', priority: 'all', selectedItem: null,
     draft: emptyDraft(), loading: true, saving: false, demo: false,
     notice: '', error: '', errorKind: '',
-    screen: ['tasks', 'board'].includes(new URLSearchParams(window.location.search).get('view'))
+    screen: ['tasks', 'board', 'prs'].includes(new URLSearchParams(window.location.search).get('view'))
       ? new URLSearchParams(window.location.search).get('view') : 'decisions',
     lanes: [], taskChanges: {}, tasksLoading: true, taskError: '',
     board: null, boardLoading: true, boardError: '',
     checks: [], checksLoading: true, checksError: '',
+    prs: null, prsLoading: true, prsError: '',
   });
+  // PR タブの merge 依頼済みと group の開閉は、他タブへ切り替えても残す
+  const [prRequested, setPrRequested] = useState(() => new Set());
+  const [prToggled, setPrToggled] = useState({});
   const current = useRef(state);
   current.current = state;
   const drafts = useRef(new Map());
@@ -154,6 +159,15 @@ export default function App() {
         if (active) setState(previous => ({...previous, checksLoading: false,
           checksError: 'check の設定を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
       }
+      // PR の状態は保存済みの snapshot。失敗でも他の表示を止めない
+      try {
+        const data = await api('/api/pr-status');
+        if (!active) return;
+        setState(previous => ({...previous, prs: data, prsLoading: false, prsError: ''}));
+      } catch {
+        if (active) setState(previous => ({...previous, prsLoading: false,
+          prsError: 'PR の状態を読み込めませんでした。表示中の内容は保持しています。自動で再試行します。'}));
+      }
     }
     refresh();
     const timer = setInterval(refresh, 5000);
@@ -167,6 +181,10 @@ export default function App() {
       selectedItem: previous.cases.find(item => item.id === id) || null,
       draft: drafts.current.get(id) || emptyDraft(), error: '', errorKind: '',
     }));
+  }
+
+  async function requestMerge(url, headSha) {
+    return api('/api/pr-merge-request', {url, head_sha: headSha});
   }
 
   function changeScreen(screen) {
@@ -290,7 +308,10 @@ export default function App() {
     detailRef={detailRef} onViewChange={changeView} onPriorityChange={changePriority} onSelect={select}
     onDraftChange={changeDraft} onSubmit={submit} onDefer={defer}
     onUndo={() => revise('undo')} onRetry={() => revise('retry')}
-    screen={state.screen} onScreenChange={changeScreen} taskError={state.taskError}
+    screen={state.screen} onScreenChange={changeScreen} prCount={state.prs?.available ? state.prs.groups.flatMap(group => group.prs).filter(row => row.mergeable).length : 0}
+    prView={<PullRequests data={state.prs} loading={state.prsLoading} error={state.prsError} onMergeRequest={requestMerge}
+      requested={prRequested} setRequested={setPrRequested} toggled={prToggled} setToggled={setPrToggled} />}
+    taskError={state.taskError}
     waitingTasks={state.lanes.filter(lane => ['human_decision', 'human_action'].includes(lane.id)).reduce((sum, lane) => sum + lane.tasks.length, 0)}
     board={<TaskBoard lanes={state.lanes} changes={state.taskChanges} loading={state.tasksLoading} onOpenDecision={openDecision} />}
     boardUnread={state.board?.unread || null}
