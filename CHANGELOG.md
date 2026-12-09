@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.28](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.27...v0.0.28) - 2026-12-09
+
+- feat(pr-status): 自分の open PR の状態一覧を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/139
+- feat(pr-status): merge 後の stg/prod 確認状況を記録して表示する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/141
+
 ## [v0.0.27](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.26...v0.0.27) - 2026-12-09
 
 - fix(sessions): session 終了で閉じる行を行 ID で指定する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/137
