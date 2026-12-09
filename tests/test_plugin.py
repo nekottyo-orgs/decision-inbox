@@ -68,13 +68,13 @@ class PluginTests(unittest.TestCase):
         self.config.write_text(json.dumps({'web_url': 'http://127.0.0.1:56366/'}))
         with patch.object(plugin.os, 'execv') as execute:
             plugin.main(['tui'])
-        execute.assert_called_once_with(sys.executable, [sys.executable, str(ROOT / 'app.py'), 'tui', '--web-url', 'http://127.0.0.1:56366/'])
+        execute.assert_called_once_with(sys.executable, [sys.executable, '-B', str(ROOT / 'app.py'), 'tui', '--web-url', 'http://127.0.0.1:56366/'])
 
     def test_missing_config_has_no_port_guess(self):
         self.assertEqual(plugin.configuration(), {})
         with patch.object(plugin.os, 'execv') as execute:
             plugin.main(['tui'])
-        execute.assert_called_once_with(sys.executable, [sys.executable, str(ROOT / 'app.py'), 'tui'])
+        execute.assert_called_once_with(sys.executable, [sys.executable, '-B', str(ROOT / 'app.py'), 'tui'])
 
     def test_invalid_configuration_never_starts_command(self):
         values = ['{broken', '{"web_url":"http://localhost/","web_url":"http://localhost/"}', '{"unknown":1}', '{"web_url":"https://example.com/"}', 'x' * 4097]

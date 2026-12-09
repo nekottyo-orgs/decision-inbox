@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 from threading import Thread
+import tomllib
 import unittest
 
 from test_app import request_payload
@@ -88,6 +89,9 @@ else:
 if sys.argv[1] == 'print':
     script = ('/tmp/unrelated/app.py' if os.getenv('CUE_TEST_WRONG_SERVICE')
               else str(root / 'cue/current/app.py'))
+    bytecode = os.environ.get('CUE_TEST_BYTECODE_ENV', '1')
+    if bytecode != 'absent':
+        print('PYTHONDONTWRITEBYTECODE => ' + bytecode)
     print('program = ' + sys.executable)
     print('state = running')
     print('pid = ' + (root / 'service-pid').read_text())
@@ -249,6 +253,130 @@ print(f'n127.0.0.1:{port}')
         self.assertIn('Unexpected archive entry', result.stderr)
         self.assert_preserved()
         self.assertFalse((self.root / 'extra').exists())
+
+    def make_existing_release(self, extras=()):
+        candidate = self.root / 'releases' / ('a' * 40)
+        for name in FILES:
+            target = candidate / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((self.payload / name).read_bytes())
+        (candidate / 'app.py').chmod(0o755)
+        (candidate / 'cue-core-adapter').chmod(0o755)
+        for name in extras:
+            target = candidate / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('unexpected', encoding='utf-8')
+        return candidate
+
+    def test_existing_release_with_matching_files_is_reused(self):
+        self.make_existing_release()
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current.resolve().name, 'a' * 40)
+
+    def test_missing_bytecode_env_fails_closed_and_preserves_current_and_db(self):
+        for value in ('absent', '0'):
+            with self.subTest(value=value):
+                self.env['CUE_TEST_BYTECODE_ENV'] = value
+                result = self.update()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('PYTHONDONTWRITEBYTECODE', result.stderr)
+                self.assert_preserved()
+                self.assertFalse((self.temp / 'changes').exists())
+                self.assertFalse((self.temp / 'restarts').exists())
+                del self.env['CUE_TEST_BYTECODE_ENV']
+
+    def test_running_existing_release_without_pycache_is_reused_as_already_active(self):
+        candidate = self.make_existing_release()
+        self.current.unlink()
+        self.current.symlink_to(f'releases/{candidate.name}')
+        (self.temp / 'plugin').write_text(str(candidate / 'herdr-plugin'))
+        port = self.start_web()
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Already active', result.stdout)
+        self.assertEqual(os.readlink(self.current), f'releases/{candidate.name}')
+        self.assertEqual(self.db.read_bytes(), self.baseline)
+        self.assertFalse((self.temp / 'restarts').exists())
+
+    def test_cli_and_plugin_without_dash_b_write_no_bytecode_and_are_reused(self):
+        candidate = self.make_existing_release()
+        self.current.unlink()
+        self.current.symlink_to(f'releases/{candidate.name}')
+        (self.temp / 'plugin').write_text(str(candidate / 'herdr-plugin'))
+
+        # 通常の CLI (current/app.py への symlink 先) を -B なしで実行する。
+        listed = subprocess.run(
+            [sys.executable, candidate / 'app.py', '--db', self.db, 'list'],
+            check=False, text=True, capture_output=True)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+
+        # Herdr プラグインも -B なしで起動し、app の import 経路を通す。
+        plugin = subprocess.run(
+            [sys.executable, candidate / 'herdr-plugin/cue_plugin.py'],
+            check=False, text=True, capture_output=True)
+        self.assertEqual(plugin.returncode, 2)
+        self.assertIn('Usage:', plugin.stderr)
+
+        self.assertEqual(list(candidate.rglob('__pycache__')), [])
+        self.assertEqual(list(candidate.rglob('*.pyc')), [])
+
+        # 起動経路側の二重化として、プラグイン定義の両 command に -B がある。
+        manifest = tomllib.loads((candidate / 'herdr-plugin/herdr-plugin.toml').read_text(encoding='utf-8'))
+        commands = [action['command'] for action in manifest['actions']]
+        commands.extend(pane['command'] for pane in manifest['panes'])
+        for command in commands:
+            self.assertEqual(command[:3], ['python3', '-B', 'cue_plugin.py'], command)
+
+        result = self.update(self.start_web())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Already active', result.stdout)
+        self.assertEqual(os.readlink(self.current), f'releases/{candidate.name}')
+        self.assertEqual(self.db.read_bytes(), self.baseline)
+        self.assertFalse((self.temp / 'restarts').exists())
+
+    def test_existing_release_with_extra_file_is_rejected(self):
+        self.make_existing_release(extras=('notes.txt',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_extra_file_in_subdirectory_is_rejected(self):
+        self.make_existing_release(extras=('frontend/dist/extra.js',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_hidden_extra_file_is_rejected(self):
+        self.make_existing_release(extras=('.hidden',))
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_unexpected_symlink_is_rejected(self):
+        candidate = self.make_existing_release()
+        (candidate / 'notes.txt').symlink_to(self.payload / 'app.py')
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_existing_release_with_empty_directory_is_rejected(self):
+        candidate = self.make_existing_release()
+        (candidate / 'empty').mkdir()
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs from the verified archive', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
 
     def test_incompatible_candidate_keeps_current_and_preserves_backup(self):
         (self.payload / 'app.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
