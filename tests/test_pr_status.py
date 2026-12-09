@@ -127,6 +127,17 @@ class BlockerTests(unittest.TestCase):
     def test_unknown_self_review_does_not_block(self):
         self.assertEqual(blockers_of('unknown'), [])
 
+    def test_out_of_contract_values_block_merge(self):
+        cases = [(dict(conflict='unknown'), 'conflict 不明'), (dict(conflict='maybe'), 'conflict 不明'),
+                 (dict(checks='WEIRD'), 'CI 不明'), (dict(checks=''), 'CI 不明'),
+                 (dict(review_decision='WEIRD'), 'review 状態不明'), (dict(review_decision=''), 'review 状態不明')]
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                self.assertEqual(blockers_of(**changes), [expected])
+        for checks in ('SUCCESS', 'NONE'):
+            for decision in ('APPROVED', 'NONE'):
+                self.assertEqual(blockers_of(checks=checks, review_decision=decision), [])
+
     def test_merge_state_raw_value_only_when_nothing_else_explains_it(self):
         self.assertEqual(blockers_of(merge_state_status='BLOCKED'), ['mergeStateStatus BLOCKED'])
         self.assertEqual(blockers_of(merge_state_status='BEHIND'), ['mergeStateStatus BEHIND'])
@@ -208,6 +219,11 @@ class StatusDataTests(TempCase):
         self.assertEqual([rows[n]['self_review'] for n in (1, 2, 3, 4)], ['current', 'stale', 'none', 'unknown'])
         self.assertTrue(rows[1]['mergeable'])
         self.assertFalse(rows[2]['mergeable'])
+
+    def test_future_fetched_at_beyond_skew_is_stale(self):
+        self.snapshot([pr(1)])
+        self.assertFalse(pr_status_data(self.db, [], now=NOW - 300, records_root=self.records)['stale'])
+        self.assertTrue(pr_status_data(self.db, [], now=NOW - 301, records_root=self.records)['stale'])
 
     def test_stale_and_incomplete(self):
         self.snapshot([pr(1)], complete=False)
@@ -339,6 +355,11 @@ class HTTPTests(TempCase):
         write_record(self.records, 'nekottyo/cue', 1, head(1))
         self.snapshot([pr(1), pr(2)])
 
+    def snapshot(self, prs, **fields):
+        # POST の stale 判定は実時計を使うので、既定の fetched_at も実時計にする
+        fields.setdefault('fetched_at', int(time.time()))
+        super().snapshot(prs, **fields)
+
     def request(self, method, path, payload=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=5)
         try:
@@ -389,6 +410,13 @@ class HTTPTests(TempCase):
             with self.subTest(payload=payload):
                 self.assertEqual(self.request('POST', '/api/pr-merge-request', payload)[0], 409)
         self.assertEqual(self.request('POST', '/api/pr-merge-request', {'url': pr(1)['url']})[0], 400)
+        self.assertFalse(self.log.exists())
+        # 対照: 同じ snapshot で正しい依頼は通る (上の 409 が stale 起因ではない)
+        self.assertEqual(self.request('POST', '/api/pr-merge-request', {'url': pr(1)['url'], 'head_sha': head(1)})[0], 200)
+
+    def test_merge_request_is_refused_for_a_future_snapshot(self):
+        self.snapshot([pr(1)], fetched_at=int(time.time()) + 3600)
+        self.assertEqual(self.request('POST', '/api/pr-merge-request', {'url': pr(1)['url'], 'head_sha': head(1)})[0], 409)
         self.assertFalse(self.log.exists())
 
 

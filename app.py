@@ -907,13 +907,20 @@ def pr_blockers(pr, self_review, waiting_decision):
         out.append('draft')
     if pr['conflict'] == 'yes':
         out.append('conflict')
+    elif pr['conflict'] != 'no':
+        out.append('conflict 不明')
+    # 契約外の値は通さない: 許可リスト以外は blocker にする
     if pr['checks'] in ('FAILURE', 'ERROR'):
         out.append('CI 失敗')
     elif pr['checks'] in ('PENDING', 'EXPECTED'):
         out.append('CI 実行中')
+    elif pr['checks'] not in ('SUCCESS', 'NONE'):
+        out.append('CI 不明')
     if pr['priority'] not in PR_PRIORITIES:
         out.append('priority 不明')
     pending = pr['priority'] in PR_BLOCKING_PRIORITIES
+    if pr['review_decision'] not in ('APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED', 'NONE'):
+        out.append('review 状態不明')
     if not pr['is_draft']:
         if pr['review_decision'] == 'CHANGES_REQUESTED':
             out.append('CHANGES_REQUESTED' if pending else '再 review 待ち')
@@ -994,9 +1001,10 @@ def _pr_status_derived(snapshot, fetched, decisions, now, records_root):
         item = _pr_item(raw)
         if item:
             groups.setdefault(item['repo'], []).append(_pr_row(item, root, waiting))
-    age = max(0, int((time.time() if now is None else now) - fetched))
+    elapsed = int((time.time() if now is None else now) - fetched)
+    age = max(0, elapsed)
     return {'available': True, 'reason': '', 'fetched_at': datetime.fromtimestamp(fetched, timezone.utc).isoformat(timespec='seconds'),
-            'age_seconds': age, 'stale': age > PR_STATUS_STALE_SECONDS, 'complete': snapshot.get('complete') is not False,
+            'age_seconds': age, 'stale': age > PR_STATUS_STALE_SECONDS or elapsed < -300, 'complete': snapshot.get('complete') is not False,
             'groups': [{'repo': repo, 'prs': sorted(rows, key=lambda row: row['number']), 'total': len(rows),
                         'mergeable': sum(row['mergeable'] for row in rows), 'collapsed': repo.split('/')[0] in collapsed}
                        for repo, rows in sorted(groups.items())]}
