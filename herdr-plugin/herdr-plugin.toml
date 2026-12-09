@@ -10,6 +10,11 @@ id = "open"
 title = "Cue: 判断する"
 command = ["python3", "-B", "cue_plugin.py", "open"]
 
+[[actions]]
+id = "open-prs"
+title = "Cue: 自分の PR"
+command = ["python3", "-B", "cue_plugin.py", "open-prs"]
+
 [[panes]]
 id = "desk"
 title = "Cue"
@@ -17,3 +22,11 @@ placement = "popup"
 width = "90%"
 height = "90%"
 command = ["python3", "-B", "cue_plugin.py", "tui"]
+
+[[panes]]
+id = "prs"
+title = "Cue: 自分の PR"
+placement = "popup"
+width = "90%"
+height = "90%"
+command = ["python3", "-B", "cue_plugin.py", "tui-prs"]

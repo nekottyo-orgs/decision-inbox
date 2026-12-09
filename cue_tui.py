@@ -14,7 +14,7 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import webbrowser
 
-from app import LANES, AppError, decision_text, files_root as default_files_root
+from app import LANES, AppError, decision_text, files_root as default_files_root, pr_row_text, pr_status_data, request_merge
 
 PRIORITIES = {'urgent': 'すぐ判断', 'normal': '通常', 'later': 'あとでよい'}
 STATUSES = {'pending': '処理待ち', 'processing': '対応中', 'completed': '完了', 'blocked': '承認・条件待ち', 'failed': '失敗'}
@@ -271,8 +271,13 @@ NO_TMUX_NOTE = '。tmux が無いため端末は切り替えていません'
 
 
 class Desk:
-    def __init__(self, store, web_url=None, focus=focus_pane, popup=False, files_root=None):
+    def __init__(self, store, web_url=None, focus=focus_pane, popup=False, files_root=None, pr_status=None, merge_request=request_merge):
         self.store, self.web_url = store, web_url
+        # PR 一覧は g で開いたときに保存済みの snapshot から読む (GitHub へは問い合わせない)
+        self.pr_status = pr_status or (lambda: pr_status_data(self.store.path, self.store.list()))
+        self.merge_request = merge_request
+        self.prs, self.pr_url, self.pr_message, self.merge_requested = {'available': False, 'reason': '', 'groups': []}, None, '', set()
+        self.pr_scroll = 0
         self.files_root = default_files_root() if files_root is None else files_root
         self.focus, self.popup = focus, popup
         self.items, self.item, self.drafts = [], None, {}
@@ -376,6 +381,60 @@ class Desk:
             return False
         ok, self.task_message = self.focus(tasks[self.task_index]['pane'])
         return ok and self.popup and not self.task_message.endswith(NO_TMUX_NOTE)
+
+    def pr_rows(self):
+        return [row for group in self.prs.get('groups', []) for row in group['prs']]
+
+    def load_prs(self):
+        try:
+            self.prs = self.pr_status()
+        except Exception as error:
+            self.prs = {'available': False, 'reason': f'PR の状態を読めません: {error}', 'groups': []}
+        urls = [row['url'] for row in self.pr_rows()]
+        if self.pr_url not in urls:
+            self.pr_url = urls[0] if urls else None
+
+    def move_pr(self, direction):
+        self.pr_message = ''
+        urls = [row['url'] for row in self.pr_rows()]
+        if urls:
+            index = urls.index(self.pr_url) if self.pr_url in urls else 0
+            self.pr_url = urls[max(0, min(index + direction, len(urls) - 1))]
+
+    def selected_pr(self):
+        return next((row for row in self.pr_rows() if row['url'] == self.pr_url), None)
+
+    def open_pr(self):
+        row = self.selected_pr()
+        if row:
+            self.open_url(row['url'])
+            self.pr_message = self.notice
+
+    def ask_merge(self):
+        row = self.selected_pr()
+        if not row:
+            return
+        if not row['mergeable']:
+            self.pr_message = '止めているもの: ' + ' / '.join(row['blockers'])
+        elif not row['head_sha']:
+            self.pr_message = 'head SHA が不明のため merge を依頼できません'
+        elif (row['url'], row['head_sha']) in self.merge_requested:
+            self.pr_message = 'この head の merge は依頼済みです'
+        else:
+            self.mode = 'merge'
+
+    def send_merge(self):
+        self.mode = 'prs'
+        row = self.selected_pr()
+        if not row:
+            return
+        try:
+            run_id = self.merge_request(row['url'], row['head_sha'])
+        except Exception as error:
+            self.pr_message = f'merge を依頼できません: {error}'
+            return
+        self.merge_requested.add((row['url'], row['head_sha']))
+        self.pr_message = f'窓口 {run_id} へ merge を依頼しました。実行は窓口が条件を確かめて行います'
 
     def select(self, item=None, *, keep_scroll=False):
         self.item = item if item is not None else next(iter(self.visible()), None)
@@ -628,6 +687,29 @@ def task_lines(desk, columns):
     return lines, selected
 
 
+def pr_lines(desk):
+    data = desk.prs
+    if not data['available']:
+        return [(data['reason'], curses.A_BOLD)], None
+    rows = desk.pr_rows()
+    fetched = datetime.fromisoformat(data['fetched_at']).astimezone().strftime('%m-%d %H:%M')
+    heading = f"{len(rows)} 件 / merge 可 {sum(row['mergeable'] for row in rows)} 件 / 取得 {fetched} ({data['age_seconds'] // 60} 分前)"
+    heading += ' [取得が止まっている可能性]' if data['stale'] else ''
+    heading += '' if data['complete'] else ' [一部のみ]'
+    lines, selected = [(heading, curses.A_BOLD)], None
+    for group in data['groups']:
+        lines.append((group['repo'], curses.A_BOLD))
+        for row in group['prs']:
+            start = len(lines)
+            first, second = pr_row_text(row).split('\n')
+            mark = '>' if row['url'] == desk.pr_url else ' '
+            requested = ' [merge 依頼済み]' if (row['url'], row['head_sha']) in desk.merge_requested else ''
+            lines += [(f"{mark} {first}{requested}", 0), (second, 0)]
+            if row['url'] == desk.pr_url:
+                selected = (start, len(lines) - 1)
+    return lines, selected
+
+
 def draw(screen, desk):
     screen.erase()
     rows, columns = screen.getmaxyx()
@@ -683,7 +765,7 @@ def draw(screen, desk):
         put(3 + offset, start, value, attribute, body_width)
     message = desk.load_error or desk.notice
     put(rows - 4, 1, message, curses.A_BOLD)
-    put(rows - 3, 1, '↑↓ 選択  Enter 確定  ←→ 案件  m メモ  PgUp/PgDn スクロール')
+    put(rows - 3, 1, '↑↓ 選択  Enter 確定  ←→ 案件  m メモ  PgUp/PgDn スクロール  g 自分の PR')
     put(rows - 2, 1, 'Esc 閉じる  Tab 待ち/済み  u 取消  t 再処理  f 優先度  w Web  o リンク  b task  ? ヘルプ')
     if desk.mode:
         screen.erase()
@@ -708,6 +790,26 @@ def draw(screen, desk):
                 put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if desk.task_scroll + offset == selected else attribute)
             put(rows - 2, 2, desk.task_message, curses.A_BOLD)
             put(rows - 1, 2, '↑↓ 選択 / Enter 担当 pane へ移る / d 完了の開閉 / b で戻る')
+        elif desk.mode in ('prs', 'merge'):
+            lines, selected = pr_lines(desk)
+            put(0, 2, '自分の PR  ' + lines[0][0], curses.A_BOLD)
+            lines = lines[1:]
+            visible = max(1, rows - 3)
+            if selected is not None:
+                first, last = selected[0] - 1, selected[1] - 1
+                desk.pr_scroll = min(max(desk.pr_scroll, last + 1 - visible), first)
+                selected = first
+            desk.pr_scroll = min(max(0, desk.pr_scroll), max(0, len(lines) - visible))
+            for offset, (value, attribute) in enumerate(lines[desk.pr_scroll:desk.pr_scroll + visible]):
+                # 2 行 1 組の PR 全体を反転させる (色に頼らない)
+                inside = selected is not None and selected <= desk.pr_scroll + offset <= selected + 1
+                put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
+            row = desk.selected_pr()
+            if desk.mode == 'merge' and row:
+                put(rows - 2, 2, f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)", curses.A_BOLD)
+            else:
+                put(rows - 2, 2, desk.pr_message, curses.A_BOLD)
+            put(rows - 1, 2, '↑↓ / j k 選択 / Enter・o ブラウザで開く / M merge 依頼 / r 再読込 / b 戻る')
         elif desk.mode == 'links':
             put(1, 2, '関連リンク・ファイルを開く', curses.A_BOLD)
             visible = max(1, (rows - 5) // 2)
@@ -716,7 +818,7 @@ def draw(screen, desk):
                 put(3 + offset * 2, 2, label, curses.A_REVERSE if desk.menu_index == first + offset else 0)
             put(rows - 2, 2, '↑↓で選択、Enter で開く、Esc で閉じる')
         else:
-            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
+            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'g: 自分の PR 一覧。↑↓ で選択、Enter / o でブラウザ、M で merge を窓口へ依頼 (確認あり)、r で再読込', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
             for index, line in enumerate(help_lines):
                 put(index + 1, 2, line, curses.A_BOLD if index == 0 else 0)
     screen.noutrefresh()
@@ -741,6 +843,24 @@ def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_
                 desk.toggle_done()
             elif key == 'r':
                 desk.refresh()
+        elif desk.mode == 'merge':
+            if key == 'y':
+                desk.send_merge()
+            else:
+                desk.mode, desk.pr_message = 'prs', '取り消しました'
+        elif desk.mode == 'prs':
+            if key in ('b', 'q', '?'):
+                desk.mode = None
+            elif key in (curses.KEY_UP, 'k'):
+                desk.move_pr(-1)
+            elif key in (curses.KEY_DOWN, 'j'):
+                desk.move_pr(1)
+            elif key in ('\n', '\r', curses.KEY_ENTER, 'o'):
+                desk.open_pr()
+            elif key == 'M':
+                desk.ask_merge()
+            elif key == 'r':
+                desk.load_prs()
         elif desk.mode == 'help':
             if key in ('\n', '\r', curses.KEY_ENTER, '?', 'q'):
                 desk.mode = None
@@ -807,6 +927,9 @@ def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_
         desk.refresh()
         desk.mode, desk.task_scroll, desk.task_message, desk.done_open = 'tasks', 0, '', False
         desk.sync_task()
+    elif key == 'g':
+        desk.mode, desk.pr_scroll, desk.pr_message = 'prs', 0, ''
+        desk.load_prs()
     elif key == 'm':
         if desk.item and desk.item['answer'] is None:
             try:
@@ -819,7 +942,7 @@ def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_
     return True
 
 
-def run(store, *, web_url=None, files_root=None):
+def run(store, *, web_url=None, files_root=None, prs=False):
     locale.setlocale(locale.LC_ALL, '')
 
     def interactive(screen):
@@ -832,6 +955,9 @@ def run(store, *, web_url=None, files_root=None):
         screen.timeout(1000)
         desk = Desk(store, web_url, popup=bool(os.environ.get('HERDR_PLUGIN_ENTRYPOINT_ID')), files_root=files_root)
         desk.heading_styles = heading_styles()
+        if prs:
+            desk.mode = 'prs'
+            desk.load_prs()
         next_refresh = time.monotonic() + 1
 
         def outside(function, value):

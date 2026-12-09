@@ -55,6 +55,8 @@ herdr plugin link /absolute/path/to/decision-inbox/herdr-plugin
 herdr plugin action invoke nekottyo.cue.open
 ```
 
+最初から自分の PR 一覧の画面で開くときは `herdr plugin action invoke nekottyo.cue.open-prs` を使います (TUI では `g` でも開けます。詳細は API.md の「自分の PR の状態」)。
+
 `herdr plugin config-dir nekottyo.cue` が示すディレクトリに `config.json` を置くと、popup から Web を開く URL を指定できます。未設定なら固定ポートを推測しません。
 
 ```json

@@ -355,6 +355,9 @@ class Handler(BaseHTTPRequestHandler):
                     # Board の check 一覧。checks.toml の正は tick が checks へ写し、
                     # 直近の実行は check_runs から読む。読み取り専用で設定は変えない。
                     return self.json_response(200, check_list_data(store.path))
+                if path == '/api/pr-status':
+                    # 保存済みの snapshot を読むだけで、GitHub へは問い合わせない。
+                    return self.json_response(200, pr_status_data(store.path, store.list()))
                 identifier = task_path_id(path, '/thread')
                 if identifier is not None:
                     return self.json_response(200, store.thread(unquote(identifier)))
@@ -382,6 +385,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == 'POST':
                 payload = self.body()
+                if path == '/api/pr-merge-request':
+                    # 画面の表示は古い可能性があるので、依頼の直前に snapshot から導き直して確かめる
+                    object_fields(payload, ('url', 'head_sha'))
+                    rows = [row for group in pr_status_data(store.path, store.list())['groups'] for row in group['prs']]
+                    row = next((row for row in rows if row['url'] == payload['url']), None)
+                    if not row or not row['mergeable'] or row['head_sha'] != payload['head_sha']:
+                        raise AppError(409, 'この PR は今は merge 可の状態ではありません。一覧を再読込してください')
+                    return self.json_response(200, {'run_id': request_merge(row['url'], row['head_sha'])})
                 if path == '/api/decisions':
                     return self.json_response(201, store.add(payload))
                 identifier = task_path_id(path, '/posts')
@@ -823,6 +834,186 @@ def default_run_inbox_bin():
         return override
     candidate = Path.home() / '.claude' / 'skills' / 'herdr-orchestrate' / 'scripts' / 'run-inbox.sh'
     return str(candidate) if candidate.exists() else 'run-inbox.sh'
+
+
+PR_STATUS_VERSION = 1
+# check の間隔 (300 秒) の 3 周分。これを超えたら取得が止まっている可能性を表示で伝える。
+PR_STATUS_STALE_SECONDS = 900
+PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
+PR_BLOCKING_PRIORITIES = ('P1-changes', 'P2-comment', 'P3-nit')
+# ADR-375: AI が merge してよい owner。それ以外は人が merge する。
+PR_AI_MERGE_OWNERS = ('nekottyo', 'nekottyo-orgs')
+PR_SELF_REVIEW_LABELS = {'current': '済 (現 head)', 'stale': '古い head', 'none': '記録なし', 'unknown': '不明'}
+PR_REVIEW_LABELS = {'APPROVED': '承認済', 'CHANGES_REQUESTED': '変更要求', 'REVIEW_REQUIRED': 'レビュー待ち', 'NONE': 'なし'}
+PR_CI_LABELS = {'SUCCESS': '成功', 'FAILURE': '失敗', 'ERROR': '失敗', 'PENDING': '実行中', 'EXPECTED': '実行中', 'NONE': 'なし'}
+
+
+def pr_snapshot_path(db_path):
+    """check-my-pr-reviews.sh が各周で書く、自分の open PR の状態。DB と同じ実体ディレクトリに置く。"""
+    return _resolve_check_db_path(db_path).parent / 'pr-status.json'
+
+
+def review_records_root():
+    override = os.environ.get('CUE_REVIEW_RECORDS')
+    return Path(override) if override else Path.home() / '.claude' / 'skills' / 'review-repo' / 'repos'
+
+
+def review_record_head(repo, number, root):
+    """review-repo の記録の head_sha。frontmatter の行頭だけを採る (rounds 配下の字下げ行は過去 round)。"""
+    name = repo.rsplit('/', 1)[-1]
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or name in ('.', '..'):
+        return None
+    try:
+        with (root / name / 'reviews' / f'pr-{number}.md').open(encoding='utf-8') as handle:
+            lines = handle.read(65536).splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines or lines[0].rstrip() != '---':
+        return None
+    meta = {}
+    for line in lines[1:]:
+        if line.rstrip() == '---':
+            break
+        found = re.fullmatch(r'(repo|pr|head_sha):[ \t]*(.*?)[ \t]*', line)
+        if found:
+            meta.setdefault(found[1], found[2].strip('"\''))
+    else:
+        return None
+    if meta.get('repo') != name or meta.get('pr') != str(number):
+        return None
+    return meta.get('head_sha') or None
+
+
+def pr_blockers(pr, self_review, waiting_decision):
+    """止めているものを規則で導く。priority / conflict / checks は provider が判定済みの値を使う。"""
+    out = []
+    if pr['is_draft']:
+        out.append('draft')
+    if pr['conflict'] == 'yes':
+        out.append('conflict')
+    if pr['checks'] in ('FAILURE', 'ERROR'):
+        out.append('CI 失敗')
+    elif pr['checks'] in ('PENDING', 'EXPECTED'):
+        out.append('CI 実行中')
+    pending = pr['priority'] in PR_BLOCKING_PRIORITIES
+    if not pr['is_draft']:
+        if pr['review_decision'] == 'CHANGES_REQUESTED':
+            out.append('CHANGES_REQUESTED' if pending else '再 review 待ち')
+        elif pending:
+            out.append('未対応レビュー')
+        elif pr['review_decision'] == 'REVIEW_REQUIRED':
+            out.append('review 待ち')
+    if self_review == 'stale':
+        out.append('self review が古い')
+    elif self_review == 'none':
+        out.append('self review 記録なし')
+    if waiting_decision:
+        out.append('Cue の未回答判断')
+    state = pr['merge_state_status']
+    if not out and state not in ('CLEAN', 'HAS_HOOKS', 'UNSTABLE'):
+        out.append(f'mergeStateStatus {state}')
+    return out
+
+
+def _pr_row(item, root, waiting_urls):
+    head = item.get('head_sha')
+    recorded = review_record_head(item['repo'], item['number'], root)
+    self_review = 'unknown' if not head else 'none' if recorded is None else 'current' if recorded == head else 'stale'
+    blockers = pr_blockers(item, self_review, item['url'] in waiting_urls)
+    return {'number': item['number'], 'title': item['title'], 'url': item['url'], 'draft': item['is_draft'],
+            'review_decision': item['review_decision'], 'checks': item['checks'], 'conflict': item['conflict'],
+            'head_sha': head, 'self_review': self_review, 'blockers': blockers, 'mergeable': not blockers}
+
+
+def _pr_item(raw):
+    """snapshot は外部入力。使う項目の型が合わない PR は捨てる。"""
+    try:
+        strings = ('repo', 'title', 'url', 'review_decision', 'checks', 'conflict', 'merge_state_status', 'priority')
+        if not (isinstance(raw, dict) and all(isinstance(raw.get(key), str) for key in strings)
+                and type(raw.get('number')) is int and type(raw.get('is_draft')) is bool):
+            return None
+        found = PR_PULL_URL.fullmatch(raw['url'])
+        if not found or f'{found[1]}/{found[2]}' != raw['repo'] or int(found[3]) != raw['number']:
+            return None
+        head = raw.get('head_sha')
+        return {**{key: raw[key] for key in (*strings, 'number', 'is_draft')},
+                'title': re.sub(r'[\x00-\x1f\x7f]', ' ', raw['title']),
+                'head_sha': head if isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}', head) else None}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def pr_status_data(db_path, decisions, *, now=None, records_root=None):
+    """表示のたびに GitHub へ問い合わせない。保存済みの snapshot とローカルの記録・判断から導出する。"""
+    empty = {'available': False, 'reason': '', 'fetched_at': None, 'age_seconds': None, 'stale': False, 'complete': True, 'groups': []}
+    try:
+        snapshot = json.loads(pr_snapshot_path(db_path).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {**empty, 'reason': 'PR の snapshot がまだありません (my-pr-reviews の check が書きます)'}
+    except (OSError, ValueError):
+        return {**empty, 'reason': 'PR の snapshot を読めません'}
+    if not isinstance(snapshot, dict):
+        return {**empty, 'reason': 'PR の snapshot の形式が想定と違います'}
+    fetched = snapshot.get('fetched_at')
+    if snapshot.get('version') != PR_STATUS_VERSION or type(fetched) is not int or not isinstance(snapshot.get('prs'), list):
+        return {**empty, 'reason': 'PR の snapshot の形式が想定と違います'}
+    waiting = {found[0] for item in decisions if item['answer'] is None
+               for link in item.get('links', []) for found in [PR_PULL_URL.search(link['url'])] if found}
+    root = records_root if records_root is not None else review_records_root()
+    groups = {}
+    for raw in snapshot['prs']:
+        item = _pr_item(raw)
+        if item:
+            groups.setdefault(item['repo'], []).append(_pr_row(item, root, waiting))
+    age = max(0, int((time.time() if now is None else now) - fetched))
+    return {'available': True, 'reason': '', 'fetched_at': datetime.fromtimestamp(fetched, timezone.utc).isoformat(timespec='seconds'),
+            'age_seconds': age, 'stale': age > PR_STATUS_STALE_SECONDS, 'complete': snapshot.get('complete') is not False,
+            'groups': [{'repo': repo, 'prs': sorted(rows, key=lambda row: row['number'])} for repo, rows in sorted(groups.items())]}
+
+
+def pr_row_text(row):
+    state = 'draft' if row['draft'] else 'open'
+    stop = ' / '.join(row['blockers']) if row['blockers'] else 'merge 可'
+    return (f"#{row['number']} {row['title']}\n"
+            f"    {state} / review {PR_REVIEW_LABELS.get(row['review_decision'], row['review_decision'])}"
+            f" / CI {PR_CI_LABELS.get(row['checks'], row['checks'])} / self review {PR_SELF_REVIEW_LABELS[row['self_review']]}"
+            f" / 止めているもの: {stop}")
+
+
+def pr_status_text(data):
+    if not data['available']:
+        return data['reason']
+    lines = [f"取得 {data['fetched_at']} ({data['age_seconds'] // 60} 分前)"]
+    if data['stale']:
+        lines.append('[警告] 取得が止まっている可能性があります')
+    if not data['complete']:
+        lines.append('[警告] 取得上限のため一部の PR だけを表示しています')
+    for group in data['groups']:
+        lines += ['', group['repo'], *(f'  {pr_row_text(row)}' for row in group['prs'])]
+    if not data['groups']:
+        lines.append('open の PR はありません')
+    return '\n'.join(lines)
+
+
+def request_merge(url, head_sha, *, run_inbox_bin=None, timeout=10):
+    """merge は実行せず、窓口の run-inbox へ依頼を 1 件送る。受けた側が条件を確かめて扱う。"""
+    found = PR_PULL_URL.fullmatch(url or '')
+    if not found or not re.fullmatch(r'[0-9a-f]{40}', head_sha or ''):
+        raise AppError(400, 'merge 依頼には PR の URL と 40 桁の head SHA が必要です')
+    binary = run_inbox_bin or default_run_inbox_bin()
+    env = os.environ.copy()
+    # 起動した pane ではなく Cue からの依頼として送る (wake と同じ)
+    env.pop('HERDR_PANE_ID', None)
+    rc, out, err, timed_out = _run_subprocess_bounded([binary, 'active'], env=env, timeout=timeout, kill_grace=0.2)
+    run_id = out.decode('utf-8', errors='replace').strip().splitlines()[:1]
+    if timed_out or rc != 0 or not run_id or not run_id[0].strip():
+        raise AppError(502, '窓口の run を特定できません')
+    handling = 'ADR-375 の条件を確かめて AI が merge' if found[1] in PR_AI_MERGE_OWNERS else '人の merge 待ちの印を付けるだけ (AI は merge しない)'
+    message = f'[info] merge-request: {url} head={head_sha} 扱い={handling}'
+    rc, _out, err, timed_out = _run_subprocess_bounded([binary, 'send', '--run', run_id[0].strip(), message], env=env, timeout=timeout, kill_grace=0.2)
+    if timed_out or rc != 0:
+        raise AppError(502, f"merge 依頼を送れません: {err.decode('utf-8', errors='replace').strip()[:200]}")
+    return run_id[0].strip()
 
 
 @contextmanager
@@ -5125,6 +5316,7 @@ def main(argv=None):
     tui = commands.add_parser('tui', help='判断を端末で確認して回答する')
     tui.add_argument('--web-url', default=os.environ.get('CUE_WEB_URL') or None)
     tui.add_argument('--files-root', action='append', help='serve と同じ')
+    tui.add_argument('--prs', action='store_true', help='自分の PR 一覧の画面から始める')
     claim = commands.add_parser('claim')
     claim.add_argument('--worker', required=True)
     claim.add_argument('--lease-seconds', type=int, default=300)
@@ -5273,6 +5465,8 @@ def main(argv=None):
             sub.add_argument('--state', required=True, help=' / '.join(MSG_STATES))
             sub.add_argument('--wait', help='state が held のときだけ。decision=ID / pr=URL / msg=名前')
             sub.add_argument('--req', help='msg の req: ヘッダの依頼 id (task id)')
+    pr_status = commands.add_parser('pr-status', help='自分の open PR の状態を repo ごとに出す (保存済みの snapshot を読む。GitHub へは問い合わせない)')
+    pr_status.add_argument('--json', action='store_true', help='JSON で出力する')
     check = commands.add_parser('check', help='定期監視 check の実行と状態確認を行う')
     check_commands = check.add_subparsers(dest='check_command', required=True)
     check_tick = check_commands.add_parser('tick', help='due な check を実行し、タスク登録と run-inbox 通知を行う')
@@ -5345,7 +5539,7 @@ def main(argv=None):
                 from cue_tui import run
             except ImportError:
                 raise AppError(400, 'この環境では TUI を利用できません') from None
-            return run(Store(args.db), web_url=web_url, files_root=files_root(args.files_root))
+            return run(Store(args.db), web_url=web_url, files_root=files_root(args.files_root), prs=args.prs)
         if args.command == 'serve':
             if not 0 <= args.port <= 65535:
                 raise AppError(400, 'port は 0〜65535 を指定してください')
@@ -5356,7 +5550,11 @@ def main(argv=None):
                 except KeyboardInterrupt:
                     pass
             return 0
-        store = Store(args.db, readonly=args.command in ('watch', 'backup'))
+        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status'))
+        if args.command == 'pr-status':
+            data = pr_status_data(args.db, store.list())
+            print(json.dumps(data, ensure_ascii=False) if args.json else pr_status_text(data))
+            return 0
         if args.command == 'run':
             if args.run_command == 'open':
                 result = store.open_run({'run_id': args.run_id, 'role': args.role, 'pane': args.pane, 'socket': args.socket})

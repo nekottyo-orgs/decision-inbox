@@ -34,7 +34,7 @@ class TUICommandTests(unittest.TestCase):
 
     def test_tui_receives_shared_store_without_loading_herdr(self):
         calls = []
-        module = types.SimpleNamespace(run=lambda store, web_url=None, files_root=None: calls.append((store.path, store.list(), web_url)) or 0)
+        module = types.SimpleNamespace(run=lambda store, web_url=None, files_root=None, prs=False: calls.append((store.path, store.list(), web_url)) or 0)
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'tui.sqlite3'
             with patch.dict(sys.modules, {'cue_tui': module}), patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True):
@@ -69,6 +69,14 @@ class PluginTests(unittest.TestCase):
         with patch.object(plugin.os, 'execv') as execute:
             plugin.main(['tui'])
         execute.assert_called_once_with(sys.executable, [sys.executable, '-B', str(ROOT / 'app.py'), 'tui', '--web-url', 'http://127.0.0.1:56366/'])
+
+    def test_prs_entrypoints_open_the_prs_pane_and_start_the_tui_on_it(self):
+        with patch.object(plugin.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(plugin.main(['open-prs']), 0)
+            run.assert_called_once_with(['/tmp/herdr with spaces', 'plugin', 'pane', 'open', '--plugin', 'nekottyo.cue', '--entrypoint', 'prs'], check=False)
+        with patch.object(plugin.os, 'execv') as execute:
+            plugin.main(['tui-prs'])
+        execute.assert_called_once_with(sys.executable, [sys.executable, '-B', str(ROOT / 'app.py'), 'tui', '--prs'])
 
     def test_missing_config_has_no_port_guess(self):
         self.assertEqual(plugin.configuration(), {})

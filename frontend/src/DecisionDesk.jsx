@@ -92,7 +92,7 @@ function RecordedAnswer({ item, saving, onUndo, onRetry }) {
 export default function DecisionDesk({
   items, counts, selectedItem, view, priority, draft, loading, saving, demo, notice, error,
   detailRef, onViewChange, onPriorityChange, onSelect, onDraftChange, onSubmit, onDefer, onUndo, onRetry,
-  screen, onScreenChange, board, waitingTasks, taskError, boardView, boardUnread,
+  screen, onScreenChange, board, waitingTasks, taskError, boardView, boardUnread, prView, prCount,
 }) {
   const item = selectedItem;
   const links = item?.links.filter(link => safeUrl(link.url)) || [];
@@ -107,6 +107,7 @@ export default function DecisionDesk({
         <button type="button" id="screen-decisions" aria-current={screen === 'decisions' ? 'page' : undefined} disabled={saving} onClick={() => onScreenChange('decisions')}>判断<span className="tab-count">{counts.pending}</span></button>
         <button type="button" id="screen-tasks" aria-current={screen === 'tasks' ? 'page' : undefined} disabled={saving} onClick={() => onScreenChange('tasks')}>task<span className="tab-count" title="人の判断待ちと人の操作待ちの件数">人待ち {waitingTasks}</span></button>
         <button type="button" id="screen-board" aria-current={screen === 'board' ? 'page' : undefined} disabled={saving} onClick={() => onScreenChange('board')}>board<span className="tab-count" title="未受領の配送試行と未回答の判断待ちの件数">未読 {boardUnread ? boardUnread.posts + boardUnread.decisions : 0}</span></button>
+        <button type="button" id="screen-prs" aria-current={screen === 'prs' ? 'page' : undefined} disabled={saving} onClick={() => onScreenChange('prs')}>PR<span className="tab-count" title="merge できる PR の件数">merge 可 {prCount}</span></button>
       </nav>
       <span id="mode-label"><Badge label={demo ? 'ローカルデモ' : 'ローカル'} variant="neutral" /></span>
     </header>
@@ -114,7 +115,10 @@ export default function DecisionDesk({
       <p id="mode-notice" className="mode-notice">{demo ? 'デモ専用の一時データです。実際の依頼や処理キューとは分離されています。' : '判断はこの端末に保存されます。回答後の処理は、依頼元が引き受けます。'}</p>
       <div id="notice" className="desk-notice" role="status" aria-live="polite" aria-atomic="true">{notice}</div>
       <div id="error" className="desk-error" role="alert" hidden={!error}>{error}</div>
-      {screen === 'board' ? <>
+      {screen === 'prs' ? <>
+        {prView}
+        <footer className="desk-footer">PR の状態は check-my-pr-reviews が保存した snapshot の表示です (GitHub へは問い合わせません)。merge は Cue では実行せず、窓口への依頼だけを送ります。</footer>
+      </> : screen === 'board' ? <>
         {boardView}
         <footer className="desk-footer">所属記録・msg・配送試行はこの端末の DB の表示です。依頼 thread への投稿は配送試行として記録され、分類は文脈から自動で付きます。worker 操作 (claim / complete) はこの画面にありません。</footer>
       </> : screen === 'tasks' ? <>

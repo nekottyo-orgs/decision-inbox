@@ -77,6 +77,19 @@ Web の board 画面が使う読み取りと、依頼 thread への投稿 (配�
 
 `POST /api/decisions/{id}/undo`、body `{"decided_at":"一覧で取得した値"}` で未着手の回答を撤回し、依頼全体を `answer:null` で返す。`can_undo:true` は pending かつ一度も claim されていない状態。処理開始済み・古い回答・他画面で撤回済みなら `409`。元の回答とメモは DB の `answer_history` に保持し、履歴の削除 API は提供しない。
 
+## 自分の PR の状態
+
+自分の open PR の一覧を、保存済みの snapshot から導いて出す読み取り専用の経路。表示のたびに GitHub へは問い合わせない。snapshot は別経路 (`~/.agents` の `check-my-pr-reviews.sh`) が周期ごとに書き、保存場所は DB と同じ実体ディレクトリの `pr-status.json` (DB の symlink は解いた先)。DB・`PRAGMA user_version`・proofs は変えず、状態遷移を持たない導出だけなので形式検証の対象外。
+
+snapshot の契約は `{"version":1,"fetched_at":epoch 秒,"me":"login","complete":真偽値,"prs":[{"repo":"owner/name","number":N,"title":"...","url":"https://github.com/owner/name/pull/N","is_draft":真偽値,"review_decision":"APPROVED|CHANGES_REQUESTED|REVIEW_REQUIRED|NONE","merge_state_status":"文字列","conflict":"yes|no|unknown","checks":"SUCCESS|FAILURE|ERROR|PENDING|EXPECTED|NONE","priority":"P1-changes|P2-comment|P3-nit|P4-merge|P4-rereview|P4-wait|P5-draft","head_sha":"40 桁 hex または null","updated_at":"文字列"}]}`。snapshot は外部入力として扱い、使う項目の型が違う PR と、`url` が `repo` / `number` と食い違う PR は捨てる。
+
+- `GET /api/pr-status` → `{"available":真偽値,"reason":"使えない理由","fetched_at":"UTC ISO 8601","age_seconds":N,"stale":真偽値,"complete":真偽値,"groups":[{"repo":"owner/name","prs":[行...]}]}`。repo 名の順、PR は number 昇順。`stale` は取得から 900 秒 (check の間隔の 3 周分) を超えたとき、`complete` が false なら snapshot が一部の PR だけ。snapshot が無い・読めない・`version` や形が違うときは `available:false` と `reason` を `200` で返す。行は `{"number","title","url","draft","review_decision","checks","conflict","head_sha","self_review":"current|stale|none|unknown","blockers":["止めているもの"],"mergeable":真偽値}`
+- `self_review` は review-repo の記録 (`<CUE_REVIEW_RECORDS>/<repo 名>/reviews/pr-<N>.md`、既定は `~/.claude/skills/review-repo/repos`) の frontmatter の `head_sha` と snapshot の `head_sha` の一致で決める。`repo` と `pr` が一致しない記録、frontmatter の無い旧記録、repo 名が `..` などを含むときは記録なし。`current` は現 head で済、`stale` は古い head、`none` は記録なし、`unknown` は snapshot に head が無い
+- `blockers` は規則で導く。draft、conflict、CI 失敗 / 実行中、変更要求 (未対応なら `CHANGES_REQUESTED`、対応済みで再 review 待ちなら `再 review 待ち`)、未対応レビュー、review 待ち、self review が古い / 記録なし、PR の URL を links に持つ Cue の未回答判断、それ以外で `merge_state_status` が `CLEAN` / `HAS_HOOKS` / `UNSTABLE` でないときの生値。空なら `mergeable:true`
+- `POST /api/pr-merge-request`、body `{"url":"PR の URL","head_sha":"40 桁 hex"}` → `{"run_id":"窓口の run"}`。Cue は merge を実行せず、窓口の run-inbox (`CUE_RUN_INBOX_BIN`、既定は check と同じ) へ `[info] merge-request: <url> head=<sha> 扱い=...` を 1 件送るだけで、条件の確認は受けた側が行う。owner が `nekottyo` / `nekottyo-orgs` なら ADR-375 の条件を確かめて AI が merge、それ以外は人の merge 待ちの印だけで AI は merge しない。依頼の直前に snapshot から導き直し、その PR が見つからない・merge 可でない・head が違うときは `409`、項目の不足や形式違いは `400`、窓口を特定できない・送れないときは `502`
+- CLI `pr-status [--json]` は同じ内容を repo ごとの文章または JSON で出す (DB は読み取り専用で開く)
+- TUI は `g` で一覧 (herdr plugin の action `nekottyo.cue.open-prs` は最初からこの画面で開く)。`↑↓` / `j k` で選択、`Enter` / `o` で選択行をブラウザで開く、`M` で merge を窓口へ依頼 (確認あり。`y` だけが依頼し、他のキーは取り消し。merge 可でない行と同じ head の再依頼は断る)、`r` で再読込、`b` / `q` / `?` で戻る。Web は上部の「PR」(`/?view=prs`) で、一覧の上でも `↑↓` で選択、`Enter` またはリンクのクリックで別タブに開き、「merge を窓口へ依頼」は確認ダイアログの後に送る。Web は 5 秒ごとに読み直す
+
 ## 回答済みの処理
 
 - `POST /api/claim`、body `{"worker":"front-desk","lease_seconds":300,"key_prefix":"任意"}` → `{"decision":依頼全体,"token":"秘密の claim token","worker":"front-desk","expires_at":"UTC ISO 8601"}`。対象がなければ `{"decision":null}`
