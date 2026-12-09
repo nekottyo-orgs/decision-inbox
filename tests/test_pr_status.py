@@ -245,6 +245,15 @@ class StatusDataTests(TempCase):
         self.assertEqual(self.data(store.list())['groups'][0]['prs'][0]['blockers'], [])
 
 
+    def test_link_url_case_difference_still_blocks(self):
+        store = Store(self.db)
+        link = {'url': 'https://GitHub.com/Nekottyo/Cue/pull/1/files#x', 'label': 'PR', 'kind': 'pr'}
+        store.add(request_payload(links=[link]))
+        write_record(self.records, 'nekottyo/cue', 1, head(1))
+        self.snapshot([pr(1)])
+        self.assertIn('Cue の未回答判断', self.data(store.list())['groups'][0]['prs'][0]['blockers'])
+
+
 class ReadOnlyTests(TempCase):
     def dump(self):
         with contextlib.closing(sqlite3.connect(self.db)) as connection:

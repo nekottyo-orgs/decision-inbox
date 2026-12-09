@@ -848,6 +848,14 @@ PR_STATUS_STALE_SECONDS = 900
 # 初期表示で畳む owner。変えるのはここだけ (環境変数 CUE_PR_COLLAPSED_OWNERS にカンマ区切りで渡せば置き換わる。空なら畳まない)
 PR_COLLAPSED_OWNERS = ('nekottyo', 'nekottyo-orgs')
 PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
+# Cue の link は大文字小文字違いの URL もありうるので、照合だけは case-insensitive にする (検証用の PR_PULL_URL は厳密のまま)
+PR_LINK_URL = re.compile(PR_PULL_URL.pattern, re.I)
+
+
+def pr_key(found):
+    return tuple(part.lower() for part in found.groups())
+
+
 PR_BLOCKING_PRIORITIES = ('P1-changes', 'P2-comment', 'P3-nit')
 # API.md の契約の 7 値。外の値は blocker にして merge 可にしない (許可リスト)
 PR_PRIORITIES = (*PR_BLOCKING_PRIORITIES, 'P4-merge', 'P4-rereview', 'P4-wait', 'P5-draft')
@@ -945,7 +953,7 @@ def _pr_row(item, root, waiting_urls):
     # 記録の head_sha は短縮形 (7 桁以上) のことがあるので前置一致で比べる
     recorded = review_record_head(item['repo'], item['number'], root)
     self_review = 'unknown' if not head else 'none' if recorded is None else 'current' if len(recorded) >= 7 and head.startswith(recorded.lower()) else 'stale'
-    blockers = pr_blockers(item, self_review, item['url'] in waiting_urls)
+    blockers = pr_blockers(item, self_review, pr_key(PR_PULL_URL.fullmatch(item['url'])) in waiting_urls)
     return {'number': item['number'], 'title': item['title'], 'url': item['url'], 'draft': item['is_draft'],
             'review_decision': item['review_decision'], 'checks': item['checks'], 'conflict': item['conflict'],
             'head_sha': head, 'self_review': self_review, 'blockers': blockers, 'mergeable': not blockers}
@@ -992,8 +1000,8 @@ def pr_status_data(db_path, decisions, *, now=None, records_root=None):
 
 
 def _pr_status_derived(snapshot, fetched, decisions, now, records_root):
-    waiting = {found[0] for item in decisions if item['answer'] is None
-               for link in item.get('links', []) for found in [PR_PULL_URL.search(link['url'])] if found}
+    waiting = {pr_key(found) for item in decisions if item['answer'] is None
+               for link in item.get('links', []) for found in [PR_LINK_URL.match(link['url'])] if found}
     root = records_root if records_root is not None else review_records_root()
     collapsed = pr_collapsed_owners()
     groups = {}
