@@ -13,8 +13,18 @@ export default function PullRequests({ data, loading, error, onMergeRequest }) {
   const [requested, setRequested] = useState(() => new Set());
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const rows = data?.groups.flatMap(group => group.prs) || [];
+  // 初期は API の group.collapsed (app.py の PR_COLLAPSED_OWNERS)。人が開閉した repo だけ上書きする
+  const [toggled, setToggled] = useState({});
+  const groups = data?.groups || [];
+  const expanded = group => toggled[group.repo] ?? !group.collapsed;
+  const rows = groups.flatMap(group => expanded(group) ? group.prs : []);
+  const groupOf = row => groups.find(group => group.prs.includes(row));
   const current = rows.find(row => row.url === selected) || rows[0] || null;
+
+  function toggle(group, open = !expanded(group)) {
+    setToggled(previous => ({ ...previous, [group.repo]: open }));
+    if (!open && current && groupOf(current) === group) setSelected(null);
+  }
 
   const idOf = row => `pr-${rows.indexOf(row)}`;
 
@@ -54,25 +64,30 @@ export default function PullRequests({ data, loading, error, onMergeRequest }) {
     if (event.target !== event.currentTarget) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); move(1); }
     else if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); }
+    else if (event.key === 'ArrowLeft' && current) { event.preventDefault(); toggle(groupOf(current), false); }
     else if (event.key === 'Enter' && current) { event.preventDefault(); open(current); }
   }
 
   if (!data) return <p className="task-empty">{error || (loading ? 'PR を読み込んでいます。' : '')}</p>;
   if (!data.available) return <p className="task-empty" id="pr-unavailable">{data.reason}</p>;
-  const mergeable = rows.filter(row => row.mergeable).length;
+  const total = data.groups.reduce((sum, group) => sum + group.total, 0);
+  const mergeable = data.groups.reduce((sum, group) => sum + group.mergeable, 0);
   return <div id="pr-board" className="pr-board">
     <p className="pr-summary">
-      {rows.length} 件 / merge 可 {mergeable} 件 / 取得 <time dateTime={data.fetched_at}>{dateText(data.fetched_at)}</time> ({Math.floor(data.age_seconds / 60)} 分前)
+      {total} 件 / merge 可 {mergeable} 件 / 取得 <time dateTime={data.fetched_at}>{dateText(data.fetched_at)}</time> ({Math.floor(data.age_seconds / 60)} 分前)
       {data.stale && <strong className="pr-warn"> [取得が止まっている可能性]</strong>}
       {!data.complete && <strong className="pr-warn"> [一部のみ]</strong>}
     </p>
     <div id="pr-notice" className="desk-notice" role="status" aria-live="polite" aria-atomic="true">{message}</div>
     {!rows.length && <p className="task-empty">open の PR はありません。</p>}
-    <div className="pr-list" tabIndex={0} role="listbox" aria-label="自分の PR 一覧 (上下キーで選択、Enter でブラウザで開く)"
+    <div className="pr-list" tabIndex={0} role="listbox" aria-label="自分の PR 一覧 (上下キーで選択、Enter でブラウザで開く、左キーで group を畳む)"
       aria-activedescendant={current ? idOf(current) : undefined} onKeyDown={onKeyDown}>
-      {data.groups.map(group => <section key={group.repo} aria-label={group.repo}>
-        <h2>{group.repo}</h2>
-        {group.prs.map(row => {
+      {groups.map(group => <section key={group.repo} aria-label={group.repo}>
+        <h2><button type="button" className="pr-group" aria-expanded={expanded(group)} onClick={() => toggle(group)}>
+          {expanded(group) ? '▾' : '▸'} {group.repo}
+          {!expanded(group) && ` (${group.total} 件 / merge 可 ${group.mergeable} / ブロッカーあり ${group.total - group.mergeable})`}
+        </button></h2>
+        {(expanded(group) ? group.prs : []).map(row => {
           const active = row === current;
           const done = requested.has(mergeKey(row));
           return <div key={row.url} id={idOf(row)} role="option" aria-selected={active} data-pr={row.url}

@@ -167,6 +167,7 @@
 .pr-warn { color: #ffc0aa; }
 .pr-list { outline-offset: 4px; }
 .pr-list h2 { margin: 16px 0 8px; font-size: 13px; font-weight: 700; }
+.pr-group { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .pr-row { display: grid; gap: 2px; margin-bottom: 8px; padding: 10px 14px; border: 1px solid var(--desk-line); border-radius: 6px; background: var(--desk-surface); cursor: pointer; }
 .pr-row.selected { border-color: var(--desk-accent); box-shadow: inset 3px 0 var(--desk-accent); }
 .pr-title { font-weight: 700; }

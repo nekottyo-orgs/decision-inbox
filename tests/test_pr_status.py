@@ -358,6 +358,10 @@ class TuiTests(TempCase):
         write_record(self.records, 'nekottyo/cue', 1, head(1))
         write_record(self.records, 'assuredjp/x', 3, head(3))
         self.snapshot([pr(1), pr(2), pr(3, repo='assuredjp/x')])
+        # 既存の選択操作の検証は nekottyo 系も開いた状態で行う (畳む挙動は CollapseTests)
+        patcher = patch.dict(os.environ, {'CUE_PR_COLLAPSED_OWNERS': ''})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.requests = []
         self.desk = Desk(self.store, pr_status=lambda: self.data(), merge_request=self.merge)
         self.failure = None
@@ -375,6 +379,8 @@ class TuiTests(TempCase):
     def test_g_lists_rows_and_arrows_select(self):
         self.key('g')
         self.assertEqual(self.desk.mode, 'prs')
+        self.assertEqual(self.desk.pr_url, 'group:assuredjp/x')
+        self.key('j')
         self.assertEqual(self.desk.pr_url, pr(3, repo='assuredjp/x')['url'])
         lines, selected = pr_lines(self.desk)
         self.assertIn('3 件', lines[0][0])
@@ -382,7 +388,7 @@ class TuiTests(TempCase):
         text = '\n'.join(value for value, _ in lines)
         self.assertIn('> #3 PR 3', text)
         self.assertIn('止めているもの: merge 可', text)
-        self.key(curses.KEY_DOWN)
+        self.key(curses.KEY_DOWN, curses.KEY_DOWN)
         self.assertEqual(self.desk.pr_url, pr(1)['url'])
         self.key('j', 'j', 'j')
         self.assertEqual(self.desk.pr_url, pr(2)['url'])
@@ -390,7 +396,7 @@ class TuiTests(TempCase):
         self.assertEqual(self.desk.pr_url, pr(3, repo='assuredjp/x')['url'])
 
     def test_enter_and_o_open_the_selected_url(self):
-        self.key('g', 'j')
+        self.key('g', 'j', 'j', 'j')
         for key in ('\n', 'o'):
             with patch('cue_tui.webbrowser.open', return_value=True) as opened:
                 self.key(key)
@@ -398,14 +404,14 @@ class TuiTests(TempCase):
         self.assertEqual(self.desk.pr_message, 'ブラウザで開きました')
 
     def test_merge_refused_when_blocked_keeps_the_mode(self):
-        self.key('g', 'j', 'j', 'M')
+        self.key('g', 'j', 'j', 'j', 'j', 'M')
         self.assertEqual(self.desk.mode, 'prs')
         self.assertIn('止めているもの', self.desk.pr_message)
         self.assertIn('self review 記録なし', self.desk.pr_message)
         self.assertEqual(self.requests, [])
 
     def test_merge_confirm_sends_once_and_marks_requested(self):
-        self.key('g', 'j', 'M')
+        self.key('g', 'j', 'j', 'j', 'M')
         self.assertEqual(self.desk.mode, 'merge')
         self.assertEqual(self.requests, [])
         self.key('y')
@@ -420,14 +426,14 @@ class TuiTests(TempCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_any_other_key_cancels_the_confirmation(self):
-        self.key('g', 'j', 'M', 'n')
+        self.key('g', 'j', 'j', 'j', 'M', 'n')
         self.assertEqual((self.desk.mode, self.requests), ('prs', []))
         self.key('M', '\n')
         self.assertEqual((self.desk.mode, self.requests), ('prs', []))
 
     def test_merge_request_failure_is_shown_not_raised(self):
         self.failure = AppError(502, '窓口の run を特定できません')
-        self.key('g', 'j', 'M', 'y')
+        self.key('g', 'j', 'j', 'j', 'M', 'y')
         self.assertEqual(self.desk.mode, 'prs')
         self.assertIn('窓口の run を特定できません', self.desk.pr_message)
         self.assertEqual(self.desk.merge_requested, set())
@@ -457,13 +463,13 @@ class TuiTests(TempCase):
         self.assertFalse(handle_key(self.desk, '\x1b'))
 
     def test_r_reloads_and_selection_survives_when_the_row_remains(self):
-        self.key('g', 'j')
+        self.key('g', 'j', 'j', 'j')
         self.snapshot([pr(1), pr(3, repo='assuredjp/x')])
         self.key('r')
         self.assertEqual(self.desk.pr_url, pr(1)['url'])
         self.snapshot([pr(3, repo='assuredjp/x')])
         self.key('r')
-        self.assertEqual(self.desk.pr_url, pr(3, repo='assuredjp/x')['url'])
+        self.assertEqual(self.desk.pr_url, 'group:assuredjp/x')
 
     def test_help_and_footer_mention_g(self):
         screen = Screen(24, 100)
@@ -474,7 +480,7 @@ class TuiTests(TempCase):
         self.assertTrue(any(line.startswith('g: 自分の PR 一覧') for line in screen.output))
 
     def test_draw_on_prs_merge_and_small_terminals(self):
-        self.key('g', 'j')
+        self.key('g', 'j', 'j', 'j')
         for rows, columns in ((24, 80), (10, 32), (9, 31), (5, 20), (40, 200)):
             drawn(Screen(rows, columns), self.desk)
         screen = Screen(24, 100)
@@ -486,12 +492,103 @@ class TuiTests(TempCase):
     def test_scroll_follows_the_selection(self):
         self.snapshot([pr(number) for number in range(1, 30)])
         self.key('g')
-        for _ in range(25):
+        for _ in range(26):
             self.key('j')
         screen = Screen(12, 80)
         drawn(screen, self.desk)
         self.assertGreater(self.desk.pr_scroll, 0)
         self.assertTrue(any('> #26' in line for line in screen.output))
+
+
+class CollapsedDataTests(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.snapshot([pr(1), pr(2), pr(3, repo='nekottyo-orgs/y'), pr(4, repo='assuredjp/x'), pr(5, repo='assuredjp/x')])
+        write_record(self.records, 'nekottyo/cue', 1, head(1))
+        write_record(self.records, 'assuredjp/x', 4, head(4))
+
+    def groups(self, env=None):
+        with patch.dict(os.environ):
+            os.environ.pop('CUE_PR_COLLAPSED_OWNERS', None)
+            if env is not None:
+                os.environ['CUE_PR_COLLAPSED_OWNERS'] = env
+            return {group['repo']: group for group in self.data()['groups']}
+
+    def test_default_collapses_nekottyo_owners_with_counts(self):
+        groups = self.groups()
+        self.assertEqual({repo: group['collapsed'] for repo, group in groups.items()},
+                         {'assuredjp/x': False, 'nekottyo-orgs/y': True, 'nekottyo/cue': True})
+        self.assertEqual((groups['nekottyo/cue']['total'], groups['nekottyo/cue']['mergeable']), (2, 1))
+        self.assertEqual((groups['assuredjp/x']['total'], groups['assuredjp/x']['mergeable']), (2, 1))
+        self.assertEqual((groups['nekottyo-orgs/y']['total'], groups['nekottyo-orgs/y']['mergeable']), (1, 0))
+
+    def test_env_replaces_the_default_and_empty_collapses_nothing(self):
+        self.assertEqual({repo for repo, group in self.groups('assuredjp').items() if group['collapsed']}, {'assuredjp/x'})
+        self.assertEqual({repo for repo, group in self.groups(' nekottyo , assuredjp ').items() if group['collapsed']}, {'nekottyo/cue', 'assuredjp/x'})
+        self.assertFalse(any(group['collapsed'] for group in self.groups('').values()))
+
+
+class CollapseTests(TempCase):
+    def setUp(self):
+        super().setUp()
+        write_record(self.records, 'nekottyo/cue', 1, head(1))
+        self.snapshot([pr(1), pr(2), pr(3, repo='assuredjp/x')])
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop('CUE_PR_COLLAPSED_OWNERS', None)
+        self.desk = Desk(Store(self.db), pr_status=lambda: self.data())
+        self.heading = 'group:nekottyo/cue'
+
+    def key(self, *keys):
+        for key in keys:
+            handle_key(self.desk, key)
+
+    def text(self):
+        return '\n'.join(value for value, _ in pr_lines(self.desk)[0])
+
+    def test_collapsed_prs_are_not_selectable_but_the_heading_is(self):
+        self.key('g', 'j', 'j', 'j', 'j')
+        self.assertEqual(self.desk.pr_url, self.heading)
+        self.assertNotIn(pr(1)['url'], self.desk.pr_keys())
+        self.assertNotIn('#1 PR 1', self.text())
+
+    def test_collapsed_heading_shows_counts_and_expanded_group_is_unchanged(self):
+        self.key('g')
+        text = self.text()
+        self.assertIn('▸ nekottyo/cue (2 件 / merge 可 1 / ブロッカーあり 1)', text)
+        self.assertIn('▾ assuredjp/x', text)
+        self.assertNotIn('assuredjp/x (', text)
+        self.assertIn('#3 PR 3', text)
+
+    def test_enter_on_the_heading_toggles_without_opening_a_browser(self):
+        self.key('g', 'j', 'j')
+        with patch('cue_tui.webbrowser.open') as opened:
+            self.key('\n')
+            self.assertEqual(self.desk.pr_url, self.heading)
+            self.assertIn('▾ nekottyo/cue', self.text())
+            self.assertIn('#1 PR 1', self.text())
+            self.key('j')
+            self.assertEqual(self.desk.pr_url, pr(1)['url'])
+            self.key('k', '\n')
+            self.assertNotIn('#1 PR 1', self.text())
+        opened.assert_not_called()
+
+    def test_c_collapses_the_group_of_the_selected_pr_and_moves_to_its_heading(self):
+        self.key('g', 'j')
+        self.assertEqual(self.desk.pr_url, pr(3, repo='assuredjp/x')['url'])
+        self.key('c')
+        self.assertEqual(self.desk.pr_url, 'group:assuredjp/x')
+        self.assertNotIn('#3 PR 3', self.text())
+        self.key('c')
+        self.assertIn('#3 PR 3', self.text())
+
+    def test_r_keeps_the_manual_toggle(self):
+        self.key('g', 'j', 'j', '\n', 'r')
+        self.assertEqual(self.desk.pr_url, self.heading)
+        self.assertIn('#1 PR 1', self.text())
+        self.key('r')
+        self.assertIn('▾ nekottyo/cue', self.text())
 
 
 if __name__ == '__main__':

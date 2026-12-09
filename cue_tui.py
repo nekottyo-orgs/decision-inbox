@@ -277,6 +277,7 @@ class Desk:
         self.pr_status = pr_status or (lambda: pr_status_data(self.store.path, self.store.list()))
         self.merge_request = merge_request
         self.prs, self.pr_url, self.pr_message, self.merge_requested = {'available': False, 'reason': '', 'groups': []}, None, '', set()
+        self.pr_toggled = {}
         self.pr_scroll = 0
         self.files_root = default_files_root() if files_root is None else files_root
         self.focus, self.popup = focus, popup
@@ -385,18 +386,34 @@ class Desk:
     def pr_rows(self):
         return [row for group in self.prs.get('groups', []) for row in group['prs']]
 
+    def pr_expanded(self, group):
+        # 初期表示は API の collapsed (app.py の PR_COLLAPSED_OWNERS)。人が開閉した group だけ上書きする
+        return self.pr_toggled.get(group['repo'], not group['collapsed'])
+
+    def pr_keys(self):
+        # 選べるのは group の見出しと、開いている group の PR (見出しは 'group:<repo>')
+        return [key for group in self.prs.get('groups', []) for key in
+                [f"group:{group['repo']}", *([row['url'] for row in group['prs']] if self.pr_expanded(group) else [])]]
+
+    def toggle_pr_group(self):
+        group = next((group for group in self.prs.get('groups', []) if self.pr_url == f"group:{group['repo']}"
+                      or any(row['url'] == self.pr_url for row in group['prs'])), None)
+        if group:
+            self.pr_toggled[group['repo']] = not self.pr_expanded(group)
+            self.pr_url = f"group:{group['repo']}"
+
     def load_prs(self):
         try:
             self.prs = self.pr_status()
         except Exception as error:
             self.prs = {'available': False, 'reason': f'PR の状態を読めません: {error}', 'groups': []}
-        urls = [row['url'] for row in self.pr_rows()]
+        urls = self.pr_keys()
         if self.pr_url not in urls:
             self.pr_url = urls[0] if urls else None
 
     def move_pr(self, direction):
         self.pr_message = ''
-        urls = [row['url'] for row in self.pr_rows()]
+        urls = self.pr_keys()
         if urls:
             index = urls.index(self.pr_url) if self.pr_url in urls else 0
             self.pr_url = urls[max(0, min(index + direction, len(urls) - 1))]
@@ -406,7 +423,9 @@ class Desk:
 
     def open_pr(self):
         row = self.selected_pr()
-        if row:
+        if self.pr_url and self.pr_url.startswith('group:'):
+            self.toggle_pr_group()
+        elif row:
             self.open_url(row['url'])
             self.pr_message = self.notice
 
@@ -698,8 +717,15 @@ def pr_lines(desk):
     heading += '' if data['complete'] else ' [一部のみ]'
     lines, selected = [(heading, curses.A_BOLD)], None
     for group in data['groups']:
-        lines.append((group['repo'], curses.A_BOLD))
-        for row in group['prs']:
+        expanded = desk.pr_expanded(group)
+        key = f"group:{group['repo']}"
+        title = f"{'>' if desk.pr_url == key else ' '} {'▾' if expanded else '▸'} {group['repo']}"
+        if not expanded:
+            title += f" ({group['total']} 件 / merge 可 {group['mergeable']} / ブロッカーあり {group['total'] - group['mergeable']})"
+        lines.append((title, curses.A_BOLD))
+        if desk.pr_url == key:
+            selected = (len(lines) - 1, len(lines) - 1)
+        for row in group['prs'] if expanded else []:
             start = len(lines)
             first, second = pr_row_text(row).split('\n')
             mark = '>' if row['url'] == desk.pr_url else ' '
@@ -798,18 +824,18 @@ def draw(screen, desk):
             if selected is not None:
                 first, last = selected[0] - 1, selected[1] - 1
                 desk.pr_scroll = min(max(desk.pr_scroll, last + 1 - visible), first)
-                selected = first
+                selected = (first, last)
             desk.pr_scroll = min(max(0, desk.pr_scroll), max(0, len(lines) - visible))
             for offset, (value, attribute) in enumerate(lines[desk.pr_scroll:desk.pr_scroll + visible]):
-                # 2 行 1 組の PR 全体を反転させる (色に頼らない)
-                inside = selected is not None and selected <= desk.pr_scroll + offset <= selected + 1
+                # 見出しまたは 2 行 1 組の PR 全体を反転させる (色に頼らない)
+                inside = selected is not None and selected[0] <= desk.pr_scroll + offset <= selected[1]
                 put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
             row = desk.selected_pr()
             if desk.mode == 'merge' and row:
                 put(rows - 2, 2, f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)", curses.A_BOLD)
             else:
                 put(rows - 2, 2, desk.pr_message, curses.A_BOLD)
-            put(rows - 1, 2, '↑↓ / j k 選択 / Enter・o ブラウザで開く / M merge 依頼 / r 再読込 / b 戻る')
+            put(rows - 1, 2, '↑↓ / j k 選択 / Enter・o ブラウザで開く (見出しは開閉) / c 開閉 / M merge 依頼 / r 再読込 / b 戻る')
         elif desk.mode == 'links':
             put(1, 2, '関連リンク・ファイルを開く', curses.A_BOLD)
             visible = max(1, (rows - 5) // 2)
@@ -818,7 +844,7 @@ def draw(screen, desk):
                 put(3 + offset * 2, 2, label, curses.A_REVERSE if desk.menu_index == first + offset else 0)
             put(rows - 2, 2, '↑↓で選択、Enter で開く、Esc で閉じる')
         else:
-            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'g: 自分の PR 一覧。↑↓ で選択、Enter / o でブラウザ、M で merge を窓口へ依頼 (確認あり)、r で再読込', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
+            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'g: 自分の PR 一覧。↑↓ で選択、Enter / o でブラウザ (見出しは開閉)、c で group の開閉、M で merge を窓口へ依頼 (確認あり)、r で再読込', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
             for index, line in enumerate(help_lines):
                 put(index + 1, 2, line, curses.A_BOLD if index == 0 else 0)
     screen.noutrefresh()
@@ -857,6 +883,8 @@ def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_
                 desk.move_pr(1)
             elif key in ('\n', '\r', curses.KEY_ENTER, 'o'):
                 desk.open_pr()
+            elif key == 'c':
+                desk.toggle_pr_group()
             elif key == 'M':
                 desk.ask_merge()
             elif key == 'r':

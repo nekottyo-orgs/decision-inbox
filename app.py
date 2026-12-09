@@ -839,6 +839,8 @@ def default_run_inbox_bin():
 PR_STATUS_VERSION = 1
 # check の間隔 (300 秒) の 3 周分。これを超えたら取得が止まっている可能性を表示で伝える。
 PR_STATUS_STALE_SECONDS = 900
+# 初期表示で畳む owner。変えるのはここだけ (環境変数 CUE_PR_COLLAPSED_OWNERS にカンマ区切りで渡せば置き換わる。空なら畳まない)
+PR_COLLAPSED_OWNERS = ('nekottyo', 'nekottyo-orgs')
 PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
 PR_BLOCKING_PRIORITIES = ('P1-changes', 'P2-comment', 'P3-nit')
 # ADR-375: AI が merge してよい owner。それ以外は人が merge する。
@@ -851,6 +853,11 @@ PR_CI_LABELS = {'SUCCESS': '成功', 'FAILURE': '失敗', 'ERROR': '失敗', 'PE
 def pr_snapshot_path(db_path):
     """check-my-pr-reviews.sh が各周で書く、自分の open PR の状態。DB と同じ実体ディレクトリに置く。"""
     return _resolve_check_db_path(db_path).parent / 'pr-status.json'
+
+
+def pr_collapsed_owners():
+    override = os.environ.get('CUE_PR_COLLAPSED_OWNERS')
+    return PR_COLLAPSED_OWNERS if override is None else tuple(part.strip() for part in override.split(',') if part.strip())
 
 
 def review_records_root():
@@ -960,6 +967,7 @@ def pr_status_data(db_path, decisions, *, now=None, records_root=None):
     waiting = {found[0] for item in decisions if item['answer'] is None
                for link in item.get('links', []) for found in [PR_PULL_URL.search(link['url'])] if found}
     root = records_root if records_root is not None else review_records_root()
+    collapsed = pr_collapsed_owners()
     groups = {}
     for raw in snapshot['prs']:
         item = _pr_item(raw)
@@ -968,7 +976,9 @@ def pr_status_data(db_path, decisions, *, now=None, records_root=None):
     age = max(0, int((time.time() if now is None else now) - fetched))
     return {'available': True, 'reason': '', 'fetched_at': datetime.fromtimestamp(fetched, timezone.utc).isoformat(timespec='seconds'),
             'age_seconds': age, 'stale': age > PR_STATUS_STALE_SECONDS, 'complete': snapshot.get('complete') is not False,
-            'groups': [{'repo': repo, 'prs': sorted(rows, key=lambda row: row['number'])} for repo, rows in sorted(groups.items())]}
+            'groups': [{'repo': repo, 'prs': sorted(rows, key=lambda row: row['number']), 'total': len(rows),
+                        'mergeable': sum(row['mergeable'] for row in rows), 'collapsed': repo.split('/')[0] in collapsed}
+                       for repo, rows in sorted(groups.items())]}
 
 
 def pr_row_text(row):
