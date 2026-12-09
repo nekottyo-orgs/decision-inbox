@@ -298,7 +298,9 @@ class Store:
             # 既存行は外部から壊されうる。読めない値は引き継がず、payload か現在時刻で置き換える
             readable = old is not None and cue_model.verify_row_record(old) is not None
             kept = old or {}
-            old_title = kept.get('title') if isinstance(kept.get('title'), str) and kept['title'].strip() else None
+            # title / change も verify_row_record と同じ基準 (verify_clean) で読めるものだけ引き継ぐ
+            old_title = kept['title'] if cue_model.verify_clean(kept.get('title'), 200) and kept['title'] else None
+            old_change = kept['change'] if cue_model.verify_clean(kept.get('change'), 200) else ''
             old_merged = kept.get('merged_at')
             try:
                 cue_model.verify_time(old_merged, 'merged_at')
@@ -308,7 +310,7 @@ class Store:
                 raise ValueError('新しい PR には title が必要です')
             row = {'pr_key': data['key'], 'repo': data['repo'], 'number': data['number'], 'url': data['url'],
                    'title': data.get('title', old_title),
-                   'change': (data['change'] or '') if 'change' in data else (kept['change'] if isinstance(kept.get('change'), str) else ''),
+                   'change': (data['change'] or '') if 'change' in data else old_change,
                    'merged_at': data.get('merged_at') or old_merged or stamp, 'updated_at': stamp,
                    'stg': (old or {}).get('stg'), 'prod': (old or {}).get('prod')}
             row[data['env_name']] = json.dumps(data['env'], ensure_ascii=False)

@@ -73,16 +73,16 @@ class RecordTest(Base):
         self.assertEqual((again['stg']['summary'], again['stg']['run_url'], again['prod']['state']), ('', None, 'pending'))
 
     def test_meta_only_change_replaces_row_and_advances_updated_at(self):
-        first = self.record(1, change='C', merged_at='2026-01-01T00:00:00Z')
-        for step, (field, value) in enumerate((('title', 'new title'), ('change', 'D'), ('merged_at', '2026-02-02T00:00:00Z')), 1):
+        # 保存済みと違うのは各段の 1 項目だけ (payload() の既定 title に引きずられない)
+        base = payload(1, title='T', change='C', merged_at='2026-01-01T00:00:00Z')
+        steps = (('title', 'new title'), ('change', 'D'), ('merged_at', '2026-02-02T00:00:00Z'), ('url', url(1, 'Nekottyo/Cue')))
+        for step, (field, value) in enumerate(steps, 1):
             with self.subTest(field=field):
-                first_now = NOW + 10 * step
-                again = self.record(1, now=first_now, **{field: value})
+                self.sql('DELETE FROM pr_verifications')
+                first = Store(self.db).record_pr_verification(base, now=NOW)
+                again = Store(self.db).record_pr_verification({**base, field: value}, now=NOW + 10 * step)
                 self.assertEqual(again[field], value)
                 self.assertGreater(again['updated_at'], first['updated_at'])
-                first = again
-        upper = Store(self.db).record_pr_verification({**payload(1, change='D', merged_at='2026-02-02T00:00:00Z', title='new title'), 'url': url(1, 'Nekottyo/Cue')}, now=NOW + 20)
-        self.assertEqual(upper['url'], url(1, 'Nekottyo/Cue'))
 
     def test_fully_identical_record_leaves_row_unchanged(self):
         self.record(1, change='C', merged_at='2026-01-01T00:00:00Z')
@@ -349,6 +349,39 @@ class UnreadableRowTest(Base):
         self.assertIn('記録を読めません', body['stg']['summary'])
         json.dumps(body, ensure_ascii=False).encode()
 
+    def test_unreadable_old_title_and_change_are_not_carried_over(self):
+        no_title = {k: v for k, v in payload(1, env='prod').items() if k != 'title'}
+        for column, value in (('title', 'a' + chr(7)), ('title', 't' * 201), ('title', ' PR 1'), ('title', 'PR 1 '), ('change', 'a' + chr(7)), ('change', 'c' * 201)):
+            with self.subTest(column=column, value=value[:6]):
+                self.sql('DELETE FROM pr_verifications')
+                self.record(1, env='stg', state='done', change='C')
+                self.sql(f"UPDATE pr_verifications SET {column}=? WHERE pr_key='nekottyo/cue#1'", value)
+                if column == 'title':
+                    with self.assertRaises(ValueError):
+                        Store(self.db).record_pr_verification(no_title, now=NOW)
+                    self.assertEqual(Store(self.db).record_pr_verification(payload(1, env='prod'), now=NOW)['title'], 'PR 1')
+                else:
+                    self.assertEqual(Store(self.db).record_pr_verification(no_title, now=NOW)['change'], None)
+                    self.assertEqual(self.raw()['change'], '')
+
+    def test_dirty_row_strings_and_env_strings_are_unreadable(self):
+        for column, value in (('change', 'a' + chr(7)), ('repo', 'nekottyo/cu' + chr(7)), ('url', url(1) + chr(7))):
+            with self.subTest(column=column):
+                self.sql('DELETE FROM pr_verifications')
+                self.record(1, env='stg', state='done', change='C')
+                self.sql(f"UPDATE pr_verifications SET {column}=? WHERE pr_key='nekottyo/cue#1'", value)
+                self.assertEqual(self.data()['entries'], [])
+        good = {'state': 'done', 'summary': '', 'reason': '', 'run_url': None, 'items': []}
+        for name, env in (('reason', {**good, 'reason': 'a' + chr(7)}), ('label', {**good, 'items': [{'label': 'a' + chr(7), 'result': 'ok'}]}),
+                          ('run_url', {**good, 'run_url': 'https://example.com/' + chr(7)})):
+            with self.subTest(env=name):
+                self.sql('DELETE FROM pr_verifications')
+                self.record(1, env='prod', state='done')
+                self.sql("UPDATE pr_verifications SET stg=? WHERE pr_key='nekottyo/cue#1'", json.dumps(env))
+                (entry,) = self.data()['entries']
+                self.assertEqual((entry['stg']['state'], entry['prod']['state']), ('pending', 'done'))
+                self.assertIn('記録を読めません', entry['stg']['summary'])
+
     def test_row_with_control_char_string_column_is_dropped(self):
         self.record(1)
         self.record(2)
@@ -394,6 +427,13 @@ class SurfaceTest(Base):
         self.assertEqual((status, record['prod']['state']), (200, 'pending'))
         status, data = self.request('GET', '/api/pr-status')
         self.assertEqual((status, data['available'], data['verification']['pending']), (200, False, 1))
+
+    def test_post_without_title_on_unreadable_old_title_is_400(self):
+        self.record(1)
+        self.sql("UPDATE pr_verifications SET title=? WHERE pr_key='nekottyo/cue#1'", 'a' + chr(7))
+        no_title = {k: v for k, v in payload(1).items() if k != 'title'}
+        self.assertEqual(self.request('POST', '/api/pr-verification', no_title)[0], 400)
+        self.assertEqual(self.request('POST', '/api/pr-verification', payload(1))[0], 200)
 
     def test_post_rejects_bad_input_with_400(self):
         for body in (payload(state='bogus'), payload(run_url='http://x'), {**payload(), 'title': None}, {'url': 'x'}, [], {**payload(), 'extra': 1}):
