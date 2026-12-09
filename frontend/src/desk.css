@@ -173,6 +173,12 @@
 .pr-title { font-weight: 700; }
 .pr-detail { font-size: 12px; color: var(--desk-muted); }
 .pr-merge { justify-self: start; margin-top: 6px; padding: 4px 12px; border: 1px solid var(--desk-line); border-radius: 6px; background: var(--desk-inset); color: var(--desk-text); font: inherit; font-size: 12px; cursor: pointer; }
+.pr-verification { margin-bottom: 16px; }
+.pr-verification h2 { margin: 0 0 8px; font-size: 13px; font-weight: 700; }
+.pr-verification summary { margin: 8px 0; font-size: 12px; cursor: pointer; }
+.verify-list, .verify-items { margin: 0; padding: 0; list-style: none; }
+.verify-items { font-size: 12px; color: var(--desk-muted); }
+.verify-row { cursor: default; }
 .pr-merge:disabled { opacity: .5; cursor: not-allowed; }
 .task-empty { margin: 0; color: var(--desk-muted); font-size: 12px; }
 @media (max-width: 960px) { .task-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

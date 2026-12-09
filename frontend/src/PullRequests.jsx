@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { dateText, safeUrl } from './DecisionDesk.jsx';
 
 // 表示の語彙は app.py の PR_*_LABELS と揃える
@@ -6,13 +6,54 @@ const reviewLabels = { APPROVED: '承認済', CHANGES_REQUESTED: '変更要求',
 const ciLabels = { SUCCESS: '成功', FAILURE: '失敗', ERROR: '失敗', PENDING: '実行中', EXPECTED: '実行中', NONE: 'なし' };
 const selfReviewLabels = { current: '済 (現 head)', stale: '古い head', none: '記録なし', unknown: '不明' };
 const mergeKey = row => `${row.url} ${row.head_sha}`;
+const verifyWords = { failed: '失敗', pending: '残作業', settled: '済', done: '済', none: '不要', unrecorded: '記録なし', ok: '済', ng: '失敗', todo: '残作業' };
+
+function age(updatedAt) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(updatedAt)) / 60000));
+  if (Number.isNaN(minutes)) return { text: '', fresh: false };
+  const text = minutes >= 1440 ? `${Math.floor(minutes / 1440)} 日前` : minutes >= 60 ? `${Math.floor(minutes / 60)} 時間前` : `${minutes} 分前`;
+  return { text: `記録 ${text}`, fresh: minutes <= 10 };
+}
+
+function EnvText({ name, env }) {
+  const runs = (env.run_urls || []).map(safeUrl).filter(Boolean);
+  const detail = [env.summary, env.reason].filter(Boolean).join(' / ');
+  return <span>{name}: {verifyWords[env.state] || env.state} {detail}{runs.map(run => <Fragment key={run}> <a href={run} target="_blank" rel="noopener noreferrer">{run.replace(/^https?:\/\//, '').slice(0, 60)}</a></Fragment>)}{env.prs?.length > 0 && ` (${env.prs.map(url => '#' + url.split('/').pop()).join(' ')})`}</span>;
+}
+
+function VerifyRow({ entry }) {
+  const { text, fresh } = age(entry.updated_at);
+  const items = ['stg', 'prod'].flatMap(name => (entry[name].items || []).map(item => `${name} ${verifyWords[item.result] || item.result} ${item.label}`));
+  return <li className="pr-row verify-row" data-verify={entry.key}>
+    <span className="pr-title">{fresh && '更新 '}{verifyWords[entry.state]} {entry.change || entry.prs[0].title}
+      {' '}(PR: {entry.prs.map(pr => <a key={pr.url} href={safeUrl(pr.url) || undefined} target="_blank" rel="noopener noreferrer"> #{pr.number}</a>)})</span>
+    <span className="pr-detail"><EnvText name="stg" env={entry.stg} /> | <EnvText name="prod" env={entry.prod} />  {text}</span>
+    {items.length > 0 && <ul className="verify-items">{items.map((item, index) => <li key={`${index} ${item}`}>{item}</li>)}</ul>}
+  </li>;
+}
+
+// 要対応 (失敗・残作業) の行は常に出し、記録上は残作業なし (settled) は <details> に畳む。導出は app.py の pr_status_data の verification
+function Verification({ data, open, setOpen }) {
+  const entries = data?.verification?.entries || [];
+  if (!entries.length) return null;
+  const failed = entries.filter(entry => entry.state === 'failed').length;
+  const pending = entries.filter(entry => entry.state === 'pending').length;
+  const settled = entries.filter(entry => entry.state === 'settled');
+  return <section id="pr-verification" className="pr-verification" aria-label="merge 後の確認">
+    <h2>merge 後の確認: 要対応 {failed + pending} 件 (失敗 {failed} / 残作業 {pending})</h2>
+    <ul className="verify-list">{entries.filter(entry => entry.state !== 'settled').map(entry => <VerifyRow key={entry.key} entry={entry} />)}</ul>
+    {settled.length > 0 && <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>記録上は残作業なし {settled.length} 件</summary>
+      <ul className="verify-list">{settled.map(entry => <VerifyRow key={entry.key} entry={entry} />)}</ul>
+    </details>}
+  </section>;
+}
 
 // 状態は保存済みの snapshot の読み取りだけ (GitHub へは問い合わせない)。merge は実行せず、窓口へ依頼を送る
-export default function PullRequests({ data, loading, error, onMergeRequest, requested, setRequested, toggled, setToggled }) {
-  const [selected, setSelected] = useState(null);
+export default function PullRequests({ data, loading, error, onMergeRequest, requested, setRequested, toggled, setToggled, verifyOpen, setVerifyOpen, selected, setSelected }) {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  // requested / toggled は他タブへ切り替えても残すため App が持つ。初期は API の group.collapsed (app.py の PR_COLLAPSED_OWNERS)で、人が開閉した repo だけ上書きする
+  // requested / toggled / selected は他タブへ切り替えても残すため App が持つ。初期は API の group.collapsed (app.py の PR_COLLAPSED_OWNERS)で、人が開閉した repo だけ上書きする
   const groups = data?.groups || [];
   const expanded = group => toggled[group.repo] ?? !group.collapsed;
   const rows = groups.flatMap(group => expanded(group) ? group.prs : []);
@@ -68,12 +109,14 @@ export default function PullRequests({ data, loading, error, onMergeRequest, req
 
   if (!data) return <p className="task-empty">{error || (loading ? 'PR を読み込んでいます。' : '')}</p>;
   if (!data.available) return <>
+    <Verification data={data} open={verifyOpen} setOpen={setVerifyOpen} />
     <p className="task-empty" id="pr-unavailable">{data.reason}</p>
     {error && <p className="board-post-error" role="alert">{error}</p>}
   </>;
   const total = data.groups.reduce((sum, group) => sum + group.total, 0);
   const mergeable = data.groups.reduce((sum, group) => sum + group.mergeable, 0);
   return <div id="pr-board" className="pr-board">
+    <Verification data={data} open={verifyOpen} setOpen={setVerifyOpen} />
     <p className="pr-summary">
       {total} 件 / merge 可 {mergeable} 件 / 取得 <time dateTime={data.fetched_at}>{dateText(data.fetched_at)}</time> ({Math.floor(data.age_seconds / 60)} 分前)
       {data.stale && <strong className="pr-warn"> [取得が止まっている可能性]</strong>}

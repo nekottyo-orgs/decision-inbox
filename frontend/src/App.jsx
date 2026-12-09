@@ -41,6 +41,8 @@ export default function App() {
   // PR タブの merge 依頼済みと group の開閉は、他タブへ切り替えても残す
   const [prRequested, setPrRequested] = useState(() => new Set());
   const [prToggled, setPrToggled] = useState({});
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const [prSelected, setPrSelected] = useState(null);
   const current = useRef(state);
   current.current = state;
   const drafts = useRef(new Map());
@@ -310,7 +312,7 @@ export default function App() {
     onUndo={() => revise('undo')} onRetry={() => revise('retry')}
     screen={state.screen} onScreenChange={changeScreen} prCount={state.prs?.available ? state.prs.groups.flatMap(group => group.prs).filter(row => row.mergeable).length : 0}
     prView={<PullRequests data={state.prs} loading={state.prsLoading} error={state.prsError} onMergeRequest={requestMerge}
-      requested={prRequested} setRequested={setPrRequested} toggled={prToggled} setToggled={setPrToggled} />}
+      requested={prRequested} setRequested={setPrRequested} toggled={prToggled} setToggled={setPrToggled} verifyOpen={verifyOpen} setVerifyOpen={setVerifyOpen} selected={prSelected} setSelected={setPrSelected} />}
     taskError={state.taskError}
     waitingTasks={state.lanes.filter(lane => ['human_decision', 'human_action'].includes(lane.id)).reduce((sum, lane) => sum + lane.tasks.length, 0)}
     board={<TaskBoard lanes={state.lanes} changes={state.taskChanges} loading={state.tasksLoading} onOpenDecision={openDecision} />}

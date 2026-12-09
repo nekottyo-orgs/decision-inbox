@@ -1,4 +1,4 @@
-"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts) とデモ投入。"""
+"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts / pr_verifications) とデモ投入。"""
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -278,8 +278,60 @@ class Store:
                 created_at TEXT NOT NULL, received_at TEXT, received_by TEXT NOT NULL DEFAULT '')''')
             connection.execute('CREATE INDEX IF NOT EXISTS posts_task ON posts(task_id, id)')
             connection.execute("CREATE INDEX IF NOT EXISTS posts_unreceived ON posts(state) WHERE state='unreceived'")
+            # pr_verifications も IF NOT EXISTS で足すだけ (理由は tasks / runs と同じ)。merge 後の stg/prod 確認の記録で、
+            # 書き手は Cue 自身だけ。env は JSON 文字列 (NULL = 記録なし)、change の空文字 = 束ねない。旧 release に戻すとこの表は読まれない
+            connection.execute('''CREATE TABLE IF NOT EXISTS pr_verifications (
+                pr_key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+                change TEXT NOT NULL DEFAULT '', merged_at TEXT NOT NULL, updated_at TEXT NOT NULL, stg TEXT, prod TEXT)''')
             if version != 2:
                 connection.execute('PRAGMA user_version=2')
+
+    def record_pr_verification(self, payload, now=None):
+        """PR の指定 env の確認状況を丸ごと置換して保存し、保存後の record を返す。入力が不正なら ValueError。
+        他の env は残し、内容が同一なら書かず updated_at も変えない。"""
+        data = cue_model.verify_payload(payload)
+        stamp = cue_model.verify_stamp(datetime.fromtimestamp(time.time() if now is None else now, timezone.utc))
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            old = connection.execute('SELECT * FROM pr_verifications WHERE pr_key=?', (data['key'],)).fetchone()
+            old = dict(old) if old else None
+            # 既存行は外部から壊されうる。読めない値は引き継がず、payload か現在時刻で置き換える
+            readable = old is not None and cue_model.verify_row_record(old) is not None
+            kept = old or {}
+            # title / change も verify_row_record と同じ基準 (verify_clean) で読めるものだけ引き継ぐ
+            old_title = kept['title'] if cue_model.verify_clean(kept.get('title'), 200) and kept['title'] else None
+            old_change = kept['change'] if cue_model.verify_clean(kept.get('change'), 200) else ''
+            old_merged = kept.get('merged_at')
+            try:
+                cue_model.verify_time(old_merged, 'merged_at')
+            except ValueError:
+                old_merged = None
+            if 'title' not in data and old_title is None:
+                raise ValueError('新しい PR には title が必要です')
+            row = {'pr_key': data['key'], 'repo': data['repo'], 'number': data['number'], 'url': data['url'],
+                   'title': data.get('title', old_title),
+                   'change': (data['change'] or '') if 'change' in data else old_change,
+                   'merged_at': data.get('merged_at') or old_merged or stamp, 'updated_at': stamp,
+                   'stg': (old or {}).get('stg'), 'prod': (old or {}).get('prod')}
+            row[data['env_name']] = json.dumps(data['env'], ensure_ascii=False)
+            if not readable or {**old, 'updated_at': stamp} != row:
+                connection.execute(f"INSERT OR REPLACE INTO pr_verifications({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+            else:
+                row = old
+        record = cue_model.verify_row_record(row)
+        assert record is not None  # 上で検査済みの値だけで組み立てているので読める
+        return record
+
+    def pr_verification_rows(self):
+        """保存済みの record。readonly でも使え、表が無い旧 DB は空。壊れた行 (型・時刻) は捨て、壊れた env は捨てず「読めない」pending にする (兄弟 env と行は残す)。"""
+        try:
+            with self.db() as connection:
+                rows = [dict(row) for row in connection.execute('SELECT * FROM pr_verifications')]
+        except sqlite3.OperationalError as error:
+            if 'no such table' in str(error):
+                return []
+            raise
+        return [record for record in map(cue_model.verify_row_record, rows) if record]
 
     @contextmanager
     def db(self):

@@ -391,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not (isinstance(payload['url'], str) and PR_PULL_URL.fullmatch(payload['url'])
                             and isinstance(payload['head_sha'], str) and re.fullmatch(r'[0-9a-f]{40}', payload['head_sha'])):
                         raise AppError(400, 'url は PR の URL、head_sha は 40 桁の 16 進で指定してください')
-                    status = pr_status_data(store.path, store.list())
+                    status = pr_status_data(store.path, store.list(), verification=False)
                     if status['stale']:
                         raise AppError(409, 'PR の状態が古くなっています。取得が回復してから一覧を再読込してください')
                     rows = [row for group in status['groups'] for row in group['prs']]
@@ -399,6 +399,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not row or not row['mergeable'] or row['head_sha'] != payload['head_sha']:
                         raise AppError(409, 'この PR は今は merge 可の状態ではありません。一覧を再読込してください')
                     return self.json_response(200, {'run_id': request_merge(row['url'], row['head_sha'])})
+                if path == '/api/pr-verification':
+                    try:
+                        return self.json_response(200, store.record_pr_verification(payload))
+                    except ValueError as error:
+                        raise AppError(400, str(error)) from None
                 if path == '/api/decisions':
                     return self.json_response(201, store.add(payload))
                 identifier = task_path_id(path, '/posts')
@@ -847,7 +852,7 @@ PR_STATUS_VERSION = 1
 PR_STATUS_STALE_SECONDS = 900
 # 初期表示で畳む owner。変えるのはここだけ (環境変数 CUE_PR_COLLAPSED_OWNERS にカンマ区切りで渡せば置き換わる。空なら畳まない)
 PR_COLLAPSED_OWNERS = ('nekottyo', 'nekottyo-orgs')
-PR_PULL_URL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/([0-9]+)')
+PR_PULL_URL = cue_model.PR_PULL_URL
 # Cue の link は大文字小文字違いの URL もありうるので、照合だけは case-insensitive にする (検証用の PR_PULL_URL は厳密のまま)
 PR_LINK_URL = re.compile(PR_PULL_URL.pattern, re.I)
 
@@ -978,7 +983,85 @@ def _pr_item(raw):
         return None
 
 
-def pr_status_data(db_path, decisions, *, now=None, records_root=None):
+PR_VERIFY_KEEP_SECONDS = 7 * 86400
+PR_VERIFY_STATES = cue_model.PR_VERIFY_STATES
+# env 集約の強さ。record の無い env は unrecorded で、全体の state には影響しない
+PR_VERIFY_STRENGTH = {'failed': 3, 'pending': 2, 'done': 1, 'none': 0}
+PR_VERIFY_WORDS = {'failed': '失敗', 'pending': '残作業', 'done': '済', 'none': '不要', 'unrecorded': '記録なし', 'settled': '済'}
+
+
+def _verify_aggregate(rows, env_name):
+    having = [(row, row[env_name]) for row in rows if row[env_name]]
+    if not having:
+        return {'state': 'unrecorded', 'prs': [], 'summary': '', 'run_urls': [], 'items': [], 'reason': ''}
+    run_urls = []
+    # 出せない幅でも見えるよう、最悪 state の PR の run を先頭にする (sorted は安定なので同順位は PR 番号順のまま)
+    for _row, env in sorted(having, key=lambda pair: -PR_VERIFY_STRENGTH[pair[1]['state']]):
+        if env['run_url'] and env['run_url'] not in run_urls:
+            run_urls.append(env['run_url'])
+    return {'state': max((env['state'] for _row, env in having), key=PR_VERIFY_STRENGTH.get),
+            'prs': [row['url'] for row, _env in having],
+            'summary': ' / '.join(env['summary'] for _row, env in having if env['summary']),
+            'run_urls': run_urls, 'items': [item for _row, env in having for item in env['items']],
+            'reason': ' / '.join(env['reason'] for _row, env in having if env['reason'])}
+
+
+def pr_verification_data(db_path, now=None):
+    """pr_verifications 表の記録から表示用の entry を導く。GitHub へは問い合わせない。DB が無い・開けないときは空。"""
+    try:
+        records = Store(db_path, readonly=True).pr_verification_rows()
+    except (sqlite3.Error, OSError):
+        records = []
+    clock = time.time() if now is None else now
+    bundles = {}
+    for record in records:
+        bundles.setdefault(f"change:{record['change']}" if record['change'] else f"{record['repo'].lower()}#{record['number']}", []).append(record)
+    entries = []
+    for key, rows in bundles.items():
+        rows.sort(key=lambda row: (row['number'], row['repo']))
+        stg, prod = _verify_aggregate(rows, 'stg'), _verify_aggregate(rows, 'prod')
+        states = {stg['state'], prod['state']}
+        state = 'failed' if 'failed' in states else 'pending' if 'pending' in states else 'settled'
+        updated = max(row['updated_at'] for row in rows)
+        if state == 'settled' and clock - cue_model.verify_time(updated, 'updated_at').timestamp() > PR_VERIFY_KEEP_SECONDS:
+            continue
+        entries.append({'key': key, 'change': rows[0]['change'],
+                        'prs': [{'number': row['number'], 'title': row['title'], 'url': row['url'], 'repo': row['repo']} for row in rows],
+                        'stg': stg, 'prod': prod, 'state': state, 'updated_at': updated,
+                        'merged_at': min(row['merged_at'] for row in rows)})
+    # failed, pending, settled の順。同順位内は merged_at 降順、同時刻は key 昇順
+    entries.sort(key=lambda entry: entry['key'])
+    entries.sort(key=lambda entry: entry['merged_at'], reverse=True)
+    entries.sort(key=lambda entry: ('failed', 'pending', 'settled').index(entry['state']))
+    open_count = sum(entry['state'] != 'settled' for entry in entries)
+    return {'entries': entries, 'pending': open_count, 'settled': len(entries) - open_count}
+
+
+def pr_verification_text(data):
+    if not data['entries']:
+        return 'merge 後の確認の記録はありません'
+    failed = sum(entry['state'] == 'failed' for entry in data['entries'])
+    lines = [f"merge 後の確認: 要対応 {data['pending']} 件 (失敗 {failed} / 残作業 {data['pending'] - failed}) / 記録上は残作業なし {data['settled']} 件"]
+    for entry in data['entries']:
+        title = entry['change'] or entry['prs'][0]['title']
+        lines.append(f"{PR_VERIFY_WORDS[entry['state']]} {title}  (PR: {' '.join('#' + str(pr['number']) for pr in entry['prs'])})")
+        sides = []
+        for name in ('stg', 'prod'):
+            env = entry[name]
+            detail = ' '.join(part for part in (' / '.join(text for text in (env['summary'], env['reason']) if text), *env['run_urls']) if part)
+            numbers = ' '.join('#' + url.rsplit('/', 1)[-1] for url in env['prs'])
+            sides.append(f"{name}: {PR_VERIFY_WORDS[env['state']]}" + (f' {detail}' if detail else '') + (f' ({numbers})' if numbers else ''))
+        lines.append('  ' + '  | '.join(sides))
+    return '\n'.join(lines)
+
+
+def pr_status_data(db_path, decisions, *, now=None, records_root=None, verification=True):
+    # snapshot が無くても verification は返す。merge 依頼のように snapshot の行だけが要る経路は False で確認表の集計を省く
+    data = _pr_snapshot_data(db_path, decisions, now, records_root)
+    return {**data, 'verification': pr_verification_data(db_path, now)} if verification else data
+
+
+def _pr_snapshot_data(db_path, decisions, now, records_root):
     """表示のたびに GitHub へ問い合わせない。保存済みの snapshot とローカルの記録・判断から導出する。"""
     empty = {'available': False, 'reason': '', 'fetched_at': None, 'age_seconds': None, 'stale': False, 'complete': True, 'groups': []}
     try:
@@ -1028,8 +1111,9 @@ def pr_row_text(row):
 
 
 def pr_status_text(data):
+    tail = ['', pr_verification_text(data['verification'])] if data.get('verification', {}).get('entries') else []
     if not data['available']:
-        return data['reason']
+        return '\n'.join([data['reason'], *tail])
     lines = [f"取得 {data['fetched_at']} ({data['age_seconds'] // 60} 分前)"]
     if data['stale']:
         lines.append('[警告] 取得が止まっている可能性があります')
@@ -1039,7 +1123,7 @@ def pr_status_text(data):
         lines += ['', group['repo'], *(f'  {pr_row_text(row)}' for row in group['prs'])]
     if not data['groups']:
         lines.append('open の PR はありません')
-    return '\n'.join(lines)
+    return '\n'.join(lines + tail)
 
 
 def request_merge(url, head_sha, *, run_inbox_bin=None, timeout=10):
@@ -5514,6 +5598,21 @@ def main(argv=None):
             sub.add_argument('--req', help='msg の req: ヘッダの依頼 id (task id)')
     pr_status = commands.add_parser('pr-status', help='自分の open PR の状態を repo ごとに出す (保存済みの snapshot を読む。GitHub へは問い合わせない)')
     pr_status.add_argument('--json', action='store_true', help='JSON で出力する')
+    pr_verify = commands.add_parser('pr-verify', help='merge 後の stg/prod 確認状況を記録・表示する')
+    pr_verify_commands = pr_verify.add_subparsers(dest='pr_verify_command', required=True)
+    pr_verify_record = pr_verify_commands.add_parser('record', help='PR の stg か prod の確認状況を置き換えて保存し、保存後の record を JSON で出す')
+    pr_verify_record.add_argument('--url', required=True, help='PR の URL')
+    pr_verify_record.add_argument('--title')
+    pr_verify_record.add_argument('--change', help='束ねる変更のキー (issue / PR の URL か短い文字列)')
+    pr_verify_record.add_argument('--env', required=True, help='stg / prod')
+    pr_verify_record.add_argument('--state', required=True, help=' / '.join(PR_VERIFY_STATES))
+    pr_verify_record.add_argument('--summary')
+    pr_verify_record.add_argument('--run-url')
+    pr_verify_record.add_argument('--item', action='append', default=[], help="'ラベル=ok|ng|todo' (複数可)")
+    pr_verify_record.add_argument('--reason', help='state が none のとき必須')
+    pr_verify_record.add_argument('--merged-at', help='ISO 8601')
+    pr_verify_list = pr_verify_commands.add_parser('list', help='保存済みの記録から導いた確認状況を出す (読み取りのみ)')
+    pr_verify_list.add_argument('--json', action='store_true', help='JSON で出力する')
     check = commands.add_parser('check', help='定期監視 check の実行と状態確認を行う')
     check_commands = check.add_subparsers(dest='check_command', required=True)
     check_tick = check_commands.add_parser('tick', help='due な check を実行し、タスク登録と run-inbox 通知を行う')
@@ -5597,7 +5696,24 @@ def main(argv=None):
                 except KeyboardInterrupt:
                     pass
             return 0
-        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status'))
+        if args.command == 'pr-verify' and args.pr_verify_command == 'record':
+            payload = {'url': args.url, 'env': args.env, 'state': args.state}
+            for name, value in (('title', args.title), ('change', args.change), ('summary', args.summary), ('run_url', args.run_url),
+                                ('reason', args.reason), ('merged_at', args.merged_at)):
+                if value is not None:
+                    payload[name] = value
+            try:
+                payload['items'] = [{'label': label, 'result': result} for label, _sep, result in (item.rpartition('=') for item in args.item)]
+                print(json.dumps(Store(args.db).record_pr_verification(payload), ensure_ascii=False))
+            except ValueError as error:
+                print(json.dumps({'error': str(error)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+            return 0
+        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status', 'pr-verify'))
+        if args.command == 'pr-verify':
+            data = pr_verification_data(args.db)
+            print(json.dumps(data, ensure_ascii=False) if args.json else pr_verification_text(data))
+            return 0
         if args.command == 'pr-status':
             data = pr_status_data(args.db, store.list())
             print(json.dumps(data, ensure_ascii=False) if args.json else pr_status_text(data))
@@ -5705,7 +5821,7 @@ def main(argv=None):
     except (AppError, CoreAdapterError, sqlite3.Error, OSError) as error:
         message = str(error) if isinstance(error, (AppError, CoreAdapterError)) else 'データの読み書きに失敗しました'
         print(json.dumps({'error': message}, ensure_ascii=False), file=sys.stderr)
-        # 競合 (reconcile-lane の比較条件の不一致) だけ 3 にし、task 無しなどの 1 と呼び手が分けられるようにする (2 は argparse)
+        # 競合 (reconcile-lane の比較条件の不一致) だけ 3 にし、task 無しなどの 1 と呼び手が分けられるようにする (2 は argparse と pr-verify の入力不正)
         return 3 if isinstance(error, LaneConflict) else 1
 
 

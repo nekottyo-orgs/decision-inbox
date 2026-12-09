@@ -49,6 +49,28 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 実装テストでは、SQLite の独立した接続から競合して claim したときの勝者、読み取りロックによる commit 待ちでの失効、commit 失敗時の元の行、再取得後の旧 token、古い停止報告、短い renew を照合する。モデルの時刻は commit 直後の照合時点で、応答の転送時間は含まない。関連ファイルの変更では、CI が上記と同じ証明と実装テストを実行する。
 
 
+## merge 後の確認の記録 (pr_verifications)
+
+`pr_verifications` 表 (PR 1 件につき 1 行、stg / prod の確認状況を JSON で持つ) は、置換するだけの記録で状態遷移を持たない。有限の順序違いで確かめられる「異なる env の記録は順序によらず両方残り、同一入力の再記録は行を変えない」だけを [PrVerification.als](PrVerification.als) の最小の Alloy モデルで検査する。他の観点は列挙語ごとに対象外の理由と検査の場所を示す。
+
+| モデル | 実装 |
+| --- | --- |
+| `record` | `Store.record_pr_verification` が `BEGIN IMMEDIATE` 内で行を読み、指定 env の JSON だけを置き換える。指定 env の内容に加え title・change・merged_at・url も同一のときだけ書かず `updated_at` も変えない (違えば行の meta も置き換える) (前提は `BEGIN IMMEDIATE` による書き込みの直列化) |
+| `DifferentEnvsCommuteAndBothSurvive` | stg と prod の記録をどちらの順で適用しても両方残る。2 つの接続から競合して記録するテストで実装側も検査 |
+| `SameInputIsIdempotent` / `OtherEnvKept` | 同一入力の再記録は行を変えず、指定しない env は変わらない |
+
+モデルの `Content` は env の JSON と NULL (記録なし) を、`Meta` は title・change・merged_at・url の組を、区別だけで表し、JSON の中身・検証・既存行の読めない値の置き換え・`change` の束ね・7 日の表示フィルタは対象外 (実装テストで検査する)。検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/PrVerification.als` を実行し (Alloy 6.2.0)、3 つの `check` に反例が無く、`run BothEnvsWritten` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。
+
+
+| 観点 | 扱い |
+| --- | --- |
+| 状態遷移 | 持たない (上のモデルは置換の性質だけを扱う)。`Store.record_pr_verification` は指定 env を丸ごと置換し、他の env と、指定の無い title・change・merged_at は残す (url は常に置き換える)。env の `state` (pending / done / failed / none) 同士に許す遷移の制限は無く、モデル化する対象が無い |
+| 並行処理 | SQLite の `BEGIN IMMEDIATE` が書き込みを直列化することを前提とする (モデルの対象外)。同じ PR の stg と prod を 2 つの接続から競合して記録しても両方残ることを `tests/test_pr_verification.py` で検査する |
+| 期限 | 7 日 (`PR_VERIFY_KEEP_SECONDS`) は導出時の表示フィルタで、行も状態も変えない。`tests/test_pr_verification.py` の保持期間のテストで境界を検査する |
+| 再試行・冪等性 | 同じ入力の再実行は同一トランザクション内で保存済みの行と比べ、同一なら書かず `updated_at` も変えない。上のモデルと、同じテストファイルの実装テストで検査する |
+
+検査対象外の前提は、SQLite の直列化、時計が単調であること、記録を書く呼び手 (CLI と POST) が正しい PR と env を指すこと。claim の所有権・期限切れ・再取得とは無関係で、`ClaimLease.lean` の対象は変わらない。
+
 ## 担当を更新する条件
 
 [TaskAssignment.lean](TaskAssignment.lean) は、旧 lane・pane・machine と、指定があれば旧 run・request・kind が一致したときだけ担当を更新できることを検査する。一致後に同じ担当を指定すると、モデル上の revision も含めて行はそのままになる。担当が変わる場合も、所属と remaining は保持する。
