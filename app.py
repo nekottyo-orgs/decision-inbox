@@ -203,6 +203,19 @@ def web_allowed_hosts(value=None):
     return [item.strip() for item in (value or '').split(',') if item.strip()]
 
 
+def lower_host(value):
+    """ホスト部だけを小文字にする。ポートとブラケットの表記はそのまま残す"""
+    if value.startswith('['):
+        end = value.find(']')
+        if end >= 0:
+            return value[:end + 1].lower() + value[end + 1:]
+        return value.lower()
+    if value.count(':') == 1:
+        hostname, port = value.rsplit(':', 1)
+        return hostname.lower() + ':' + port
+    return value.lower()
+
+
 def host_matches_allowed(host, allowed):
     """ポート無しの要素はホスト部だけ、ポート付きの要素は Host 全体で一致させる"""
     hostname = host
@@ -212,7 +225,10 @@ def host_matches_allowed(host, allowed):
             hostname = host[:end + 1]
     elif host.count(':') == 1:
         hostname = host.rsplit(':', 1)[0]
+    host = lower_host(host)
+    hostname = lower_host(hostname)
     for item in allowed:
+        item = lower_host(item)
         if item.startswith('[') and item.endswith(']'):
             # ブラケット付き IPv6 は ']' で終わる要素だけをポート無しとして扱う
             if hostname == item:
@@ -279,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(values) != 1:
             raise AppError(403, '許可されていない Host です')
         host = values[0]
-        local = host in hosts
+        local = lower_host(host) in hosts
         if not local and not host_matches_allowed(host, self.server.allowed_hosts):
             raise AppError(403, '許可されていない Host です')
         fetch_sites = self.headers.get_all('Sec-Fetch-Site', [])
@@ -293,12 +309,12 @@ class Handler(BaseHTTPRequestHandler):
             fetch_modes = self.headers.get_all('Sec-Fetch-Mode', [])
             if not (self.command == 'GET' and len(fetch_modes) == 1 and fetch_modes[0] == 'navigate'):
                 raise AppError(403, '同一 origin から操作してください')
-        expected_origins = {'http://' + host}
+        expected_origins = {'http://' + lower_host(host)}
         if not local:
             # TLS は前段で終端するので、公開 Host のブラウザ Origin は https になる
-            expected_origins.add('https://' + host)
+            expected_origins.add('https://' + lower_host(host))
         origins = self.headers.get_all('Origin', [])
-        if origins and (len(origins) != 1 or origins[0] not in expected_origins):
+        if origins and (len(origins) != 1 or origins[0].lower() not in expected_origins):
             raise AppError(403, '同一 origin から操作してください')
 
     def body(self):
