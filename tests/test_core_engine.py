@@ -5220,6 +5220,43 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                 self.assertEqual(rs_status['checks_deferred_24h'], expected, msg=f'pattern={label}')
                 self.assertEqual(rs_status['events_deferred_24h'], expected['total'], msg=f'pattern={label}')
 
+        # Mixed-format rows in the same DB (different ISO formats, inside and outside 24h)
+        # must work identically without schema changes.
+        now_ts = 1_700_100_000.0  # cutoff = 2023-11-15T02:00:00Z
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            tick_cols = [r[1] for r in conn.execute('PRAGMA table_info(check_ticks)').fetchall()]
+            self.assertEqual(
+                tick_cols,
+                ['id', 'started_at', 'finished_at', 'status', 'wake_failed', 'unnotified_tasks', 'checks_deferred', 'wake_disabled'],
+            )
+            conn.execute('DELETE FROM check_ticks')
+            conn.execute('DELETE FROM check_runs')
+            mixed_rows = [
+                # (id, started_at, deferred, in_window)
+                (1, '2023-11-15T02:00:00+00:00', 2, True),          # exact cutoff
+                (2, '20231115T020000Z', 3, True),                   # basic format at cutoff
+                (3, '2023-11-14 02:01:00-23:59', 1, True),          # space + -23:59 -> 2023-11-15T02:00:00Z
+                (4, '2023-11-15T11:30:00.1234567+09:00', 4, True),  # 7 fractional digits + +09:00 -> 02:30:00Z
+                (5, '2023-11-15T01:59:59.999999Z', 5, False),       # 1us before cutoff
+                (6, '2023-11-15', 7, False),                        # date-only -> 00:00:00Z (outside)
+                (7, '2023-11-14T22:00:00-03:00', 9, False),         # 01:00:00Z (outside)
+            ]
+            for rid, ts_val, deferred, _ in mixed_rows:
+                conn.execute(
+                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, 'ok', 0, 0, ?, 0)",
+                    (rid, ts_val, ts_val, deferred),
+                )
+                conn.execute(
+                    "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(?, ?, 'c1', ?, ?, 0, 'ok_silent', '', '', ?, 0)",
+                    (rid, rid, ts_val, ts_val, deferred),
+                )
+        py_mixed = app.check_status_data(self.db, limit=10, now_fn=lambda: now_ts, engine='python')
+        rs_mixed = app.check_status_data(self.db, limit=10, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(rs_mixed, py_mixed)
+        self.assertEqual(rs_mixed['checks_deferred_24h'], {'total': 10, 'ticks': 4})
+        self.assertEqual(rs_mixed['events_deferred_24h'], 10)
+
         # Genuine contradiction (in-window tick present, yet tick_summary reports smaller deferred count) must fail closed
         now_ts = 1_700_100_000.0
         in_window_ts = app._iso_utc(now_ts - 86400.0)
@@ -5291,6 +5328,10 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             '9999-12-31T23:59:58.999999-00:00:01.500000',
             '0001-01-01T00:00:00+01:00',
             '0001-01-01T00:00:01.000000+00:00:01.500000',
+            '0000-12-31T23:59:59Z',
+            '0000-12-31T23:59:59-01:00',
+            '10000-01-01T00:00:00Z',
+            '2026-01-02T03:04:05z',
             '2026-01-02\n',
             '2026-W01-1',
             '2026-01-02Z',
