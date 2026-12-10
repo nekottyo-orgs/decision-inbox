@@ -873,8 +873,10 @@ def pr_row_line(desk, row, widths, columns):
         segments.append((f' +{hidden}', 0))
         cells += width(f' +{hidden}')
     segments.append((' ' * (blocker_width + 2 - cells), 0))
-    requested = '[merge 依頼済み] ' if (row['url'], row['head_sha']) in desk.merge_requested else ''
-    segments.append((clip(requested + row['title'], max(0, columns - used - blocker_width - 2)), 0))
+    room = max(0, columns - used - blocker_width - 2)
+    # 狭い端末ではタイトルより先に印が切れるので、短い印に替える
+    requested = ('[merge 依頼済み] ' if room >= 24 else '[依頼] ') if (row['url'], row['head_sha']) in desk.merge_requested else ''
+    segments.append((clip(requested + row['title'], room), 0))
     return ''.join(text for text, _ in segments), segments
 
 

@@ -637,6 +637,12 @@ class ReadableTableTests(TempCase):
         for symbol in (r'✗ +#7\b', r'✓ +#5\b', r'~ +#9\b'):
             self.assertRegex(text, symbol)
 
+    def test_requested_mark_stays_readable_on_a_narrow_screen(self):
+        row = self.desk.selected_pr() or self.desk.pr_rows()[0]
+        self.desk.merge_requested.add((row['url'], row['head_sha']))
+        self.assertIn('[merge 依頼済み]', '\n'.join(value for value, _ in self.rows(100)))
+        self.assertIn('[依頼]', '\n'.join(value for value, _ in self.rows(28)))
+
     def test_every_group_heading_shows_its_counts_even_when_open(self):
         text = '\n'.join(value for value, _ in pr_lines(self.desk, 100)[0])
         self.assertIn('▾ nekottyo/cue (4 件 / merge 可 1 / ブロッカーあり 3)', text)
