@@ -514,23 +514,9 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   時・分・秒がすべて 0 のときは小数秒を無視し、それ以外では適用する。
 - 保存値が不正な時刻文字列だった場合は Python と同じく判断不能として `Err` を返す。
   NULL とは区別する。
-- 未知フィールドの扱いだけは `serde_json` の制約で Python より厳しい:
-  無視されるフィールド内の lone surrogate や 128 段を超えるネストは
-  パース時に拒否され、stdout 全体が不正になる。`title` / `body` / `key` の
-  検証結果や、受理された行のイベント内容には影響しない (fail-closed 側)。
-- 同じ制限はキー重複で上書きされる保持フィールドの値にも及ぶ。
-  `{"title":"\ud800","title":"valid","body":"b"}` は Python では後勝ちで
-  受理されるが、Rust は上書きされる側の lone surrogate をパース時に拒否する
-  ため行全体が不正になる (`invalid_json`)。
-- JSON オブジェクト内のキー重複は後勝ちで Python と一致する。
-  `1e400` のような f64 範囲外の未知数値も受理する。
-- 一方、`parse_check_jsonl` で未知フィールドに
-  `{"$serde_json::private::Number":"notnum"}` や
-  `{"$serde_json::private::Number":true}` のように `serde_json`
-  (`arbitrary_precision`) の内部表現キーを持つオブジェクトが現れた行は、値の型
-  (文字列・真偽値・数値など、有効な数値文字列以外) を問わず特殊キー解釈により
-  Rust では `invalid_json` として拒否される (Python は通常の未知オブジェクトとして
-  受理する、fail-closed 側の既知差分)。
+- `parse_check_jsonl` (C3): 未知フィールドの lone surrogate やネスト深度上限 (`CHECK_EVENT_JSON_MAX_DEPTH = 256` 段) を超えるネストは Python・Rust ともパース時に拒否し、stdout 全体が不正になる。
+- JSON オブジェクト内のキー重複は後勝ちで Python と一致し、`1e400` のような f64 範囲外の未知数値や `{"$serde_json::private::Number":...}` のような通常のキーも Python・Rust とも同じルールで受理する。
+- `{"title":"\ud800","title":"valid","body":"b"}` のように重複キーの上書きされる側に lone surrogate がある場合も、Python (`_json_pairs_reject_surrogates`)・Rust ともパース時に拒否する。
 
 ### C4–C8 (commit 判断束)
 
@@ -595,4 +581,4 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - C12 現行実装: `app.py::run_check_tick::_finalize_tick`、`app.py::prune_check_history`、`app.py::check_event_keys`、`app.py::check_list_data`、`app.py::check_status_data`。
   形式モデルなし (`docs/core-boundary.md` §5.3)。X1 要件として `plan_finalize_tick` はフォールバック後の最終 `status` と `max(0.0, elapsed_sec)` を `otel` フィールドで返し、OTLP export 本体はグルーに残す。なお、lock 競合で早期終了する skipped tick (`status = 'skipped'`) は `_finalize_tick` / `plan_finalize_tick` を通らないため、OTel 記録点 (`cue.tick.runs` / `cue.tick.duration`) もグルー側の経路に残る。
   - `select_prune_targets` の 2 段階契約: Python の `prune_check_history` は (1) 期限切れ `check_runs` を全バッチ削除完了後に (2) `NOT EXISTS (SELECT 1 FROM check_runs WHERE tick_id = check_ticks.id)` で `check_ticks` を選択・削除する。`select_prune_targets` では `PruneTickRow.has_runs` を「期限切れ `check_runs` 削除後に採取する」ことを基本契約とし、同一バッチ `run_ids` に含まれない残存 run (非期限切れ、または `batch_size` 超過の未削除期限切れ run) の親 tick に `has_runs: false` が渡された場合は `InconsistentPruneState` で拒否する。同一バッチ `run_ids` に含まれる期限切れ run の親 tick は、グルーが `run_ids` (と `check_run_events`) を削除してから `tick_ids` を削除する前提でのみ `has_runs: false` を許容するため、Python の「runs 全バッチ削除 → ticks 選択」と同等の参照整合性を保つ。
-  - `aggregate_check_status` の丸め・カットオフ・時刻検証差分: `max_overdue_sec` は 2 進中間値 `* 1000.0` の二重丸めを行わず Python `round(x, 3)` と同じ 10 進 ties-to-even で丸め、24 時間カットオフ (`now_ts - 86400`) も Python `_iso_utc` と同じマイクロ秒精度へ丸めてから比較する。なお Python の SQLite クエリ (`started_at >= cutoff_24h`) は不正な時刻文字列をエラーにせず辞書順比較するのに対し、Rust コアは `parse_iso_ts` で fail-closed に拒否する (安全側・妥当な差分)。
+  - `aggregate_check_status` の丸め・カットオフ・時刻検証: `max_overdue_sec` は 2 進中間値 `* 1000.0` の二重丸めを行わず Python `round(x, 3)` と同じ 10 進 ties-to-even で丸め、24 時間カットオフ (`now_ts - 86400`) もマイクロ秒精度へ丸めた epoch 数値で `started_at >= cutoff_ts` を比較する。SQLite 側は 2 日前 (`cutoff_ts - 86400`) の `YYYY-MM-DD` で候補絞り込みのみ行い、Python・Rust とも `_parse_iso_ts` / `parse_iso_ts` による数値比較および不正時刻文字列の fail-closed 拒否で一致する。

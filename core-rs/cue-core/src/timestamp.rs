@@ -28,33 +28,50 @@ impl std::error::Error for TimestampError {}
 
 /// Parse an ISO-8601 timestamp into epoch seconds.
 ///
-/// Supports the forms produced by `datetime.isoformat()`:
-/// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`,
-/// optional fractional seconds (`.` or `,`), and an optional `Z` or
-/// `±HH`, `±HHMM`, `±HH:MM` offset, optionally followed by offset seconds and
-/// a fraction. A missing offset is treated as UTC, matching a naive
+/// Supports the forms produced by `datetime.isoformat()` plus the basic
+/// (separator-free) forms accepted by CPython's `datetime.fromisoformat()`:
+/// `YYYY-MM-DD` or `YYYYMMDD`, then optional `T`/`t`/space and a time of
+/// `HH`, `HHMM`, `HHMMSS`, `HH:MM`, or `HH:MM:SS` (with an optional
+/// fraction after any component), and an optional `Z` or `±HH`, `±HHMM`,
+/// `±HH:MM` offset, optionally followed by offset seconds and a fraction.
+/// A missing offset is treated as UTC, matching a naive
 /// `datetime.fromisoformat()` value interpreted in UTC by the existing code.
+/// Week and ordinal dates remain unsupported (fail-closed) in both engines.
 pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
     let err = || TimestampError {
         input: value.to_string(),
     };
     let bytes = value.as_bytes();
-    if bytes.len() < 10 {
+    if bytes.len() < 8 {
         return Err(err());
     }
 
     let year = parse_digits(&bytes[0..4]).ok_or_else(err)? as i64;
     // datetime.MINYEAR is 1, so Python rejects year zero.
-    if year < 1 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if year < 1 {
         return Err(err());
     }
-    let month = parse_digits(&bytes[5..7]).ok_or_else(err)?;
-    let day = parse_digits(&bytes[8..10]).ok_or_else(err)?;
+
+    let (month, day, mut index) = if bytes.len() >= 10 && bytes[4] == b'-' {
+        if bytes[7] != b'-' {
+            return Err(err());
+        }
+        (
+            parse_digits(&bytes[5..7]).ok_or_else(err)?,
+            parse_digits(&bytes[8..10]).ok_or_else(err)?,
+            10,
+        )
+    } else {
+        (
+            parse_digits(&bytes[4..6]).ok_or_else(err)?,
+            parse_digits(&bytes[6..8]).ok_or_else(err)?,
+            8,
+        )
+    };
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return Err(err());
     }
 
-    let mut index = 10;
     let mut hour = 0u32;
     let mut minute = 0u32;
     let mut second = 0u32;
@@ -67,21 +84,41 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
         }
         index += 1;
 
-        // HH:MM
-        if index + 5 > bytes.len() || bytes[index + 2] != b':' {
+        // HH, followed by either :MM[:SS] or MM[SS].
+        if index + 2 > bytes.len() {
             return Err(err());
         }
         hour = parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
-        minute = parse_digits(&bytes[index + 3..index + 5]).ok_or_else(err)?;
-        index += 5;
+        index += 2;
 
-        // :SS
-        if index < bytes.len() && bytes[index] == b':' {
-            if index + 3 > bytes.len() {
-                return Err(err());
+        if index < bytes.len() {
+            if bytes[index] == b':' {
+                if index + 3 > bytes.len() {
+                    return Err(err());
+                }
+                minute = parse_digits(&bytes[index + 1..index + 3]).ok_or_else(err)?;
+                index += 3;
+                if index < bytes.len() && bytes[index] == b':' {
+                    if index + 3 > bytes.len() {
+                        return Err(err());
+                    }
+                    second = parse_digits(&bytes[index + 1..index + 3]).ok_or_else(err)?;
+                    index += 3;
+                }
+            } else if bytes[index].is_ascii_digit() {
+                if index + 2 > bytes.len() {
+                    return Err(err());
+                }
+                minute = parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                index += 2;
+                if index < bytes.len() && bytes[index].is_ascii_digit() {
+                    if index + 2 > bytes.len() {
+                        return Err(err());
+                    }
+                    second = parse_digits(&bytes[index..index + 2]).ok_or_else(err)?;
+                    index += 2;
+                }
             }
-            second = parse_digits(&bytes[index + 1..index + 3]).ok_or_else(err)?;
-            index += 3;
         }
 
         // .ffffff or ,ffffff
@@ -375,6 +412,50 @@ mod tests {
         assert_eq!(parse_iso_ts("2000-02-29"), Ok(951_782_400.0));
         assert!(parse_iso_ts("1900-02-29").is_err());
         assert!(parse_iso_ts("2100-02-29").is_err());
+    }
+
+    #[test]
+    fn parses_basic_and_hour_only_forms_matching_python() {
+        assert_eq!(parse_iso_ts("20260102T030405Z"), Ok(1_767_323_045.0));
+        assert_eq!(
+            parse_iso_ts("20260102T030405+09:00"),
+            Ok(1_767_290_645.0)
+        );
+        assert_eq!(parse_iso_ts("20260102T0304"), Ok(1_767_323_040.0));
+        assert_eq!(parse_iso_ts("20260102"), Ok(1_767_312_000.0));
+        assert_eq!(parse_iso_ts("2026-01-02T03Z"), Ok(1_767_322_800.0));
+        assert_eq!(parse_iso_ts("2026-01-02T03"), Ok(1_767_322_800.0));
+        assert_eq!(parse_iso_ts("2026-01-02T03:04Z"), Ok(1_767_323_040.0));
+        // Fractions are accepted after the hour and minute as well.
+        assert_eq!(parse_iso_ts("2026-01-02T03.5Z"), Ok(1_767_322_800.5));
+        assert_eq!(parse_iso_ts("2026-01-02T03,5Z"), Ok(1_767_322_800.5));
+        assert_eq!(parse_iso_ts("2026-01-02T03:04.5Z"), Ok(1_767_323_040.5));
+        // 7+ digit fractions are truncated to microseconds, as in Python.
+        let truncated = parse_iso_ts("2026-01-02T03:04:05.1234567Z").unwrap();
+        assert!((truncated - 1_767_323_045.123456).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_forms_not_accepted_by_both_engines() {
+        // Python's fromisoformat accepts these, but they are not produced by
+        // the writers and stay rejected (fail-closed) in both engines.
+        assert!(parse_iso_ts("2026-W01-1").is_err());
+        assert!(parse_iso_ts("2026W011").is_err());
+        assert!(parse_iso_ts("2026-001").is_err());
+        assert!(parse_iso_ts("2026001").is_err());
+        assert!(parse_iso_ts("2026-01-02X03:04:05").is_err());
+        assert!(parse_iso_ts("2026-1-02T03:04:05").is_err());
+        assert!(parse_iso_ts("2026-01-02T03:0405").is_err());
+        assert!(parse_iso_ts("10000-01-01T00:00:00Z").is_err());
+        assert!(parse_iso_ts("2026-01-02T23:59:59+09:60").is_err());
+        assert!(parse_iso_ts("2026-01-02T23:59:59+09:00:60").is_err());
+        assert!(parse_iso_ts("2026-01-02T23:59:59+0960").is_err());
+        assert!(parse_iso_ts("2026-01-02T23:59:59+090060").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:59:59-01:00").is_err());
+        assert!(parse_iso_ts("9999-12-31T23:59:58.999999-00:00:01.500000").is_err());
+        assert!(parse_iso_ts("0001-01-01T00:00:00+01:00").is_err());
+        assert!(parse_iso_ts("0001-01-01T00:00:01.000000+00:00:01.500000").is_err());
+        assert!(parse_iso_ts("2026-01-02\n").is_err());
     }
 
     #[test]

@@ -385,9 +385,16 @@ def _eval_parse_events(inp, _env):
 
 
 def _eval_due_info(inp, _env):
-    is_due, group, anomaly, ls_ts, la_ts = app.check_due_info(
-        inp['row'], float(inp['tick_started_ts']),
-    )
+    try:
+        is_due, group, anomaly, ls_ts, la_ts = app.check_due_info(
+            inp['row'], float(inp['tick_started_ts']),
+        )
+    except ValueError:
+        return {
+            'ok': False,
+            'op': 'due_info',
+            'error': {'code': 'invalid_timestamp'},
+        }
     return {
         'ok': True,
         'op': 'due_info',
@@ -1637,6 +1644,15 @@ def _gen_parse_events(rng, rand_count):
     add_raw(prefix + (b'x' * pad_exact) + suffix)
     add_raw(prefix + (b'x' * (pad_exact + 1)) + suffix)
 
+    # JSON nesting depth parity (150-level and 256-depth valid vs 257-depth invalid)
+    add_text('{"key":"k-deep-150","title":"t","body":"b","extra":' + ('[' * 150) + '1' + (']' * 150) + '}\n')
+    add_text('{"key":"k-deep-256-arr","title":"t","body":"b","extra":' + ('[' * 255) + '1' + (']' * 255) + '}\n')
+    add_text('{"key":"k-deep-257-arr","title":"t","body":"b","extra":' + ('[' * 256) + '1' + (']' * 256) + '}\n')
+    add_text('{"key":"k-deep-256-obj","title":"t","body":"b","extra":' + ('{"a":' * 255) + '1' + ('}' * 255) + '}\n')
+    add_text('{"key":"k-deep-257-obj","title":"t","body":"b","extra":' + ('{"a":' * 256) + '1' + ('}' * 256) + '}\n')
+    add_text(('[' * 256) + '1' + (']' * 256) + '\n')
+    add_text(('[' * 257) + '1' + (']' * 257) + '\n')
+
     # Seeded random
     key_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-'
     for i in range(rand_count):
@@ -1751,9 +1767,15 @@ def _gen_due_info(rng, rand_count):
     add(base + 290.0, 300.0, iso, _iso_utc(base + 20.0), 'failed_output')
     add(base + 290.0, 300.0, iso, _iso_utc(base + 20.0), 'custom_unknown')
 
-    # ISO format variations (Z, offset, gh-115225 + gh-152079 zero offset fractional)
+    # ISO format variations (Z, offset, space separator, basic format, gh-115225 + gh-152079)
     add(base + 270.0, 300.0, '2023-11-14T22:13:20Z', '2023-11-14T22:13:20Z', 'ok_silent')
     add(base + 270.0, 300.0, '2023-11-15T07:13:20+09:00', '2023-11-15T07:13:20+09:00', 'ok_silent')
+    add(base + 270.0, 300.0, '2023-11-14 22:13:20+00:00', '2023-11-14 22:13:20+00:00', 'ok_silent')
+    add(base + 270.0, 300.0, '20231114T221320Z', '20231114T221320Z', 'ok_silent')
+    add(base + 270.0, 300.0, '2023-11-14T22:13:20.1234567Z', '2023-11-14T22:13:20.1234567Z', 'ok_silent')
+    add(base + 270.0, 300.0, '2023-11-14T22.5Z', '2023-11-14T22.5Z', 'ok_silent')
+    add(base + 270.0, 300.0, '0001-01-01T00:00:00Z', '0001-01-01T00:00:00Z', 'ok_silent')
+    add(253_402_300_800.0, 300.0, '9999-12-31T23:59:59.999999Z', '9999-12-31T23:59:59.999999Z', 'ok_silent')
     if _supports_iso_timestamp(_ISO_QUIRK_ZERO_OFFSET_FRACTIONAL):
         add(
             base + 270.0,
@@ -1762,6 +1784,18 @@ def _gen_due_info(rng, rand_count):
             _ISO_QUIRK_ZERO_OFFSET_FRACTIONAL,
             'ok_silent',
         )
+    # Fail-closed timestamp boundary rejections (both Python and Rust must reject)
+    for bad_ts in (
+        '2026-01-02T23:59:59+09:60',
+        '2026-01-02T23:59:59+09:00:60',
+        '2026-01-02T23:59:59+0960',
+        '9999-12-31T23:59:59-01:00',
+        '0001-01-01T00:00:00+01:00',
+        '2026-01-02\n',
+        '2026-W01-1',
+        '2026-01-02Z',
+    ):
+        add(base + 270.0, 300.0, bad_ts, bad_ts, 'ok_silent')
 
     outcomes = ['ok_silent', 'fired', 'suppressed', 'mixed', 'failed_exit', 'failed_timeout', 'failed_output', None]
     for _ in range(rand_count):
@@ -3099,6 +3133,35 @@ def _gen_check_status_data(rng, rand_count):
         [],
         [],
     )
+    # Mixed ISO formats (space separator, basic format, -23:59 offset, 1us before cutoff) + check_runs + pre-0001 cutoff
+    add_with_summary(
+        now,
+        5,
+        [
+            {'id': 1, 'started_at': '2023-11-15T01:59:59.999999+00:00', 'finished_at': '2023-11-15T02:00:00+00:00', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 9, 'wake_disabled': 0},
+            {'id': 2, 'started_at': '2023-11-15 02:00:00+00:00', 'finished_at': '2023-11-15 02:00:01+00:00', 'status': 'failed', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 3, 'wake_disabled': 0},
+            {'id': 3, 'started_at': '20231115T020000Z', 'finished_at': '20231115T020001Z', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 4, 'wake_disabled': 0},
+            {'id': 4, 'started_at': '2023-11-14 02:01:00-23:59', 'finished_at': '2023-11-14 02:01:01-23:59', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 0},
+        ],
+        0,
+        [
+            {'started_at': '2023-11-15T01:59:59.999999+00:00', 'events_deferred': 8},
+            {'started_at': '2023-11-15 02:00:00+00:00', 'events_deferred': 2},
+            {'started_at': '2023-11-14 02:01:00-23:59', 'events_deferred': 5},
+            {'started_at': '20231115T020000Z', 'events_deferred': 1},
+        ],
+        [],
+    )
+    add_with_summary(
+        -62_135_596_700.0,
+        5,
+        [
+            {'id': 1, 'started_at': '0001-01-01T00:00:00Z', 'finished_at': '0001-01-01T00:00:01Z', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 6, 'wake_disabled': 0},
+        ],
+        0,
+        [{'started_at': '0001-01-01T00:00:00Z', 'events_deferred': 3}],
+        [],
+    )
 
     statuses = ['running', 'skipped', 'ok', 'aborted', 'config_error', 'failed']
     outcomes = ['ok_silent', 'fired', 'suppressed', 'mixed', 'failed_exit', 'failed_timeout', 'failed_output']
@@ -3237,7 +3300,7 @@ def _kill_process_group(process):
                 stream.close()
 
 
-def _invoke_adapter(adapter_cmd, payload, *, timeout):
+def _invoke_adapter(adapter_cmd, payload, *, timeout, allow_nonzero=False):
     cmd = adapter_cmd if isinstance(adapter_cmd, list) else adapter_cmd
     process = subprocess.Popen(
         cmd,
@@ -3261,7 +3324,7 @@ def _invoke_adapter(adapter_cmd, payload, *, timeout):
         _kill_process_group(process)
         raise
 
-    if process.returncode != 0:
+    if process.returncode != 0 and not (allow_nonzero and process.returncode == 1):
         raise RuntimeError(
             f'adapter exited with code {process.returncode}: {stderr.strip()}'
         )
@@ -3354,6 +3417,23 @@ def _compare_case_response(op, expected, actual):
         msg = err.get('message')
         if not isinstance(code, str) or code not in valid_codes or not isinstance(msg, str) or not msg:
             return ('$.error', {'code_in': sorted(valid_codes)}, err)
+        return None
+
+    if op == 'due_info' and expected.get('ok') is False:
+        if not isinstance(actual, dict):
+            return ('$', expected, actual)
+        diff = _compare_json_strict(expected.get('ok'), actual.get('ok'), '$.ok')
+        if diff is not None:
+            return diff
+        allowed_keys = {'ok', 'error'}
+        if set(actual.keys()) != allowed_keys:
+            return ('$.keys', sorted(allowed_keys), sorted(actual.keys()))
+        err = actual.get('error')
+        expected_code = (expected.get('error') or {}).get('code')
+        if not isinstance(err, dict) or set(err.keys()) != {'code', 'message'}:
+            return ('$.error', expected.get('error'), err)
+        if err.get('code') != expected_code or not isinstance(err.get('message'), str) or not err.get('message'):
+            return ('$.error', expected.get('error'), err)
         return None
 
     return _compare_json_strict(expected, actual)
@@ -3477,7 +3557,12 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
 
         expected = case['expected']
         try:
-            actual = _invoke_adapter(adapter_cmd, inp, timeout=timeout_val)
+            actual = _invoke_adapter(
+                adapter_cmd,
+                inp,
+                timeout=timeout_val,
+                allow_nonzero=(expected.get('ok') is False),
+            )
         except (TimeoutError, RuntimeError, OSError, ValueError) as error:
             error_cases += 1
             bucket['errors'] += 1

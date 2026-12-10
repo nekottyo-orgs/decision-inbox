@@ -591,6 +591,7 @@ CHECK_STDOUT_LIMIT = 65536
 CHECK_STDERR_LIMIT = 65536
 CHECK_EXCERPT_LIMIT = 4096
 CHECK_EVENT_CAP = 20
+CHECK_EVENT_JSON_MAX_DEPTH = 256
 CHECK_RETENTION_DAYS = 30
 CHECK_PRUNE_BATCH = 200
 CHECK_FAULT_SKILL = 'check-fault'
@@ -733,11 +734,55 @@ def _iso_utc(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec='microseconds')
 
 
+# Rust の parse_iso_ts と同じ受理形式に限定する。CPython の fromisoformat は
+# 週日付・序数日付・任意の区切り文字や 60 以上のオフセット分秒も受けるが、
+# core-rs と揃えられない形式は fail-closed (どちらの engine でも拒否) にする。
+_ISO_TS_RE = re.compile(
+    r'^\d{4}(?:-\d{2}-\d{2}|\d{4})'
+    r'(?:[Tt ]'
+    r'(?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d)?|[0-5]\d(?:[0-5]\d)?)?(?:[.,]\d+)?'
+    r'(?:Z|[+-](?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d)?|[0-5]\d(?:[0-5]\d)?)?(?:[.,]\d+)?)?'
+    r')?\Z',
+    re.ASCII,
+)
+_MIN_UTC_TIMESTAMP = -62_135_596_800.0
+
+
 def _parse_iso_ts(value):
+    if not isinstance(value, str) or _ISO_TS_RE.fullmatch(value) is None:
+        raise ValueError(f'invalid ISO 8601 timestamp: {value!r}')
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).timestamp()
+    try:
+        return parsed.astimezone(timezone.utc).timestamp()
+    except OverflowError as error:
+        raise ValueError(f'ISO 8601 timestamp out of range: {value!r}') from error
+
+
+def _json_nesting_depth_exceeds(text, max_depth):
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '{' or ch == '[':
+                depth += 1
+                if depth > max_depth:
+                    return True
+            elif ch == '}' or ch == ']':
+                if depth > 0:
+                    depth -= 1
+    return False
 
 
 def _has_surrogate(value):
@@ -2787,6 +2832,8 @@ def parse_check_jsonl(raw_stdout, *, engine='python', timeout=CHECK_ADAPTER_TIME
         line = raw_line.rstrip('\r')
         if not line.strip():
             continue
+        if _json_nesting_depth_exceeds(line, CHECK_EVENT_JSON_MAX_DEPTH):
+            return False, None
         try:
             obj = json.loads(
                 line,
@@ -5064,15 +5111,54 @@ def format_check_list(data):
     return '\n'.join(lines)
 
 
+# SQL 側の文字列比較は候補を絞るためだけに使い、24h 判定は必ず epoch で行う。
+# offset は最大 24h なので、境界より 2 日広く取れば数値上の取りこぼしはない。
+def _round_ts_micros_ties_even(ts):
+    scaled = ts * 1_000_000.0
+    if not math.isfinite(scaled):
+        return ts
+    return round(scaled) / 1_000_000.0
+
+
+def _status_window_bounds(now_ts):
+    cutoff_ts = _round_ts_micros_ties_even(now_ts - 86400.0)
+    # SQL のプレフィルタはオフセット (-23:59:59) と区切り (' ', 'T', 基本形式) を跨いでも
+    # cutoff_ts 以降の正当な ISO-8601 行を取りこぼさないよう、1 日前の UTC 日付 (YYYY-MM-DD) で絞る。
+    prefilter_ts = cutoff_ts - 86400.0
+    if prefilter_ts >= _MIN_UTC_TIMESTAMP:
+        prefilter_date = _iso_utc(prefilter_ts)[:10]
+    else:
+        prefilter_date = None
+    return cutoff_ts, prefilter_date
+
+
+def _status_deferred_summary(connection, table, column, cutoff_ts, prefilter_date):
+    total = 0
+    observed = 0
+    query = f'SELECT started_at, {column} AS deferred FROM {table}'
+    params = ()
+    if prefilter_date is not None:
+        query += ' WHERE started_at >= ?'
+        params = (prefilter_date,)
+    for row in connection.execute(query, params):
+        raw = row['deferred']
+        if raw is None:
+            continue
+        started_ts = _parse_iso_ts(row['started_at'])
+        if started_ts < cutoff_ts:
+            continue
+        total += int(raw)
+        if int(raw) > 0:
+            observed += 1
+    return total, observed
+
+
 def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
     _validate_core_engine_arg(engine)
     env_now = _parse_check_now_env() if now_fn is None else None
     now_ts = float(now_fn()) if now_fn is not None else (env_now if env_now is not None else time.time())
+    cutoff_ts, prefilter_date = _status_window_bounds(now_ts)
     if engine == 'rust':
-        try:
-            cutoff_24h = _iso_utc(now_ts - 86400)
-        except (ValueError, OverflowError, OSError):
-            cutoff_24h = None
         with _check_readonly_db(db_path) as connection:
             if connection is None:
                 check_ticks = None
@@ -5102,44 +5188,41 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
                             (effective_limit,),
                         )
                     ]
-                    if cutoff_24h is not None:
-                        ok_row = connection.execute(
-                            "SELECT COALESCE(finished_at, started_at) AS ts FROM check_ticks WHERE status='ok' ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                        latest_holder = connection.execute(
-                            "SELECT id, status FROM check_ticks WHERE status != 'skipped' ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                        if latest_holder is not None:
-                            running_leftover = connection.execute(
-                                "SELECT COUNT(*) FROM check_ticks WHERE status='running' AND id < ?",
-                                (latest_holder['id'],),
-                            ).fetchone()[0]
-                            running_in_progress = 1 if latest_holder['status'] == 'running' else 0
-                        else:
-                            running_leftover = 0
-                            running_in_progress = 0
-                        completed_row = connection.execute(
-                            "SELECT wake_failed FROM check_ticks WHERE status IN ('ok', 'aborted', 'config_error', 'failed') ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                        def_row = connection.execute(
-                            '''SELECT COALESCE(SUM(checks_deferred), 0) AS total,
-                                      SUM(CASE WHEN checks_deferred > 0 THEN 1 ELSE 0 END) AS ticks
-                               FROM check_ticks
-                               WHERE started_at >= ? AND checks_deferred IS NOT NULL''',
-                            (cutoff_24h,),
-                        ).fetchone()
-                        tick_summary = {
-                            'last_ok_tick_at': ok_row['ts'] if ok_row else None,
-                            'running_leftover_count': int(running_leftover),
-                            'running_in_progress_count': int(running_in_progress),
-                            'last_completed_wake_failed': int(completed_row['wake_failed']) if completed_row else None,
-                            'checks_deferred_24h': {
-                                'total': int(def_row['total'] or 0),
-                                'ticks': int(def_row['ticks'] or 0),
-                            },
-                        }
+                    ok_row = connection.execute(
+                        "SELECT COALESCE(finished_at, started_at) AS ts FROM check_ticks WHERE status='ok' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    latest_holder = connection.execute(
+                        "SELECT id, status FROM check_ticks WHERE status != 'skipped' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if latest_holder is not None:
+                        running_leftover = connection.execute(
+                            "SELECT COUNT(*) FROM check_ticks WHERE status='running' AND id < ?",
+                            (latest_holder['id'],),
+                        ).fetchone()[0]
+                        running_in_progress = 1 if latest_holder['status'] == 'running' else 0
                     else:
-                        tick_summary = None
+                        running_leftover = 0
+                        running_in_progress = 0
+                    completed_row = connection.execute(
+                        "SELECT wake_failed FROM check_ticks WHERE status IN ('ok', 'aborted', 'config_error', 'failed') ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    deferred_total, deferred_ticks = _status_deferred_summary(
+                        connection,
+                        'check_ticks',
+                        'checks_deferred',
+                        cutoff_ts,
+                        prefilter_date,
+                    )
+                    tick_summary = {
+                        'last_ok_tick_at': ok_row['ts'] if ok_row else None,
+                        'running_leftover_count': int(running_leftover),
+                        'running_in_progress_count': int(running_in_progress),
+                        'last_completed_wake_failed': int(completed_row['wake_failed']) if completed_row else None,
+                        'checks_deferred_24h': {
+                            'total': deferred_total,
+                            'ticks': deferred_ticks,
+                        },
+                    }
                 else:
                     check_ticks = None
                     tick_summary = None
@@ -5150,20 +5233,27 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
                 else:
                     unnotified_tasks = None
                 if _table_exists(connection, 'check_runs'):
-                    if cutoff_24h is not None:
+                    if prefilter_date is not None:
                         run_cursor = connection.execute(
                             'SELECT started_at, events_deferred FROM check_runs WHERE started_at >= ?',
-                            (cutoff_24h,),
+                            (prefilter_date,),
                         )
                     else:
                         run_cursor = connection.execute('SELECT started_at, events_deferred FROM check_runs')
-                    check_runs = [
-                        {
-                            'started_at': row['started_at'],
-                            'events_deferred': row['events_deferred'],
-                        }
-                        for row in run_cursor
-                    ]
+                    check_runs = []
+                    for row in run_cursor:
+                        try:
+                            started_ts = _parse_iso_ts(row['started_at'])
+                        except (TypeError, ValueError, OverflowError, OSError):
+                            started_ts = None
+                        if started_ts is not None and started_ts < cutoff_ts:
+                            continue
+                        check_runs.append(
+                            {
+                                'started_at': row['started_at'],
+                                'events_deferred': row['events_deferred'],
+                            }
+                        )
                 else:
                     check_runs = None
                 if _table_exists(connection, 'checks'):
@@ -5301,8 +5391,6 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             'max_overdue_check': max_overdue_check,
         }
 
-    cutoff_24h = _iso_utc(now_ts - 86400)
-
     empty = {
         'last_ok_tick_at': None,
         'recent_ticks': [],
@@ -5354,14 +5442,14 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             ).fetchone()
             empty['last_completed_wake_failed'] = completed_row['wake_failed'] if completed_row else None
 
-            def_row = connection.execute(
-                '''SELECT COALESCE(SUM(checks_deferred), 0) AS total,
-                          SUM(CASE WHEN checks_deferred > 0 THEN 1 ELSE 0 END) AS ticks
-                   FROM check_ticks
-                   WHERE started_at >= ? AND checks_deferred IS NOT NULL''',
-                (cutoff_24h,),
-            ).fetchone()
-            empty['checks_deferred_24h'] = {'total': int(def_row['total'] or 0), 'ticks': int(def_row['ticks'] or 0)}
+            deferred_total, deferred_ticks = _status_deferred_summary(
+                connection,
+                'check_ticks',
+                'checks_deferred',
+                cutoff_ts,
+                prefilter_date,
+            )
+            empty['checks_deferred_24h'] = {'total': deferred_total, 'ticks': deferred_ticks}
 
         if _table_exists(connection, 'check_tasks'):
             empty['unnotified_tasks'] = connection.execute(
@@ -5369,11 +5457,14 @@ def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
             ).fetchone()[0]
 
         if _table_exists(connection, 'check_runs'):
-            ev_row = connection.execute(
-                'SELECT COALESCE(SUM(events_deferred), 0) AS total FROM check_runs WHERE started_at >= ?',
-                (cutoff_24h,),
-            ).fetchone()
-            empty['events_deferred_24h'] = int(ev_row['total'] or 0)
+            events_total, _events_ticks = _status_deferred_summary(
+                connection,
+                'check_runs',
+                'events_deferred',
+                cutoff_ts,
+                prefilter_date,
+            )
+            empty['events_deferred_24h'] = events_total
 
         if _table_exists(connection, 'checks'):
             max_overdue = 0.0

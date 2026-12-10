@@ -4489,8 +4489,29 @@ if 'build' in sys.argv:
                 exit_code=0, raw_stdout=payload, raw_stderr=b'', timed_out=False, aborted=False,
                 c3_engine='python', c4_c8_engine='rust',
             )
-            self.assertEqual(rb_py['outcome'], expected)
-            self.assertEqual(rb_rs['outcome'], rb_py['outcome'])
+        self.assertEqual(rb_py['outcome'], expected)
+        self.assertEqual(rb_rs['outcome'], rb_py['outcome'])
+
+    def test_h5b_c3_nesting_depth_parity_python_and_rust(self):
+        # 150-level and max-depth (256 = root object + 255 nested) must be accepted by both engines;
+        # depth 257 (= root object + 256 nested) must be rejected by both engines.
+        for inner_depth, expected_ok in ((150, True), (255, True), (256, False)):
+            arr_line = (
+                f'{{"key":"k-arr-{inner_depth}","title":"t","body":"b","extra":'
+                + ('[' * inner_depth) + '1' + (']' * inner_depth)
+                + '}\n'
+            ).encode('utf-8')
+            obj_line = (
+                f'{{"key":"k-obj-{inner_depth}","title":"t","body":"b","extra":'
+                + ('{"a":' * inner_depth) + '1' + ('}' * inner_depth)
+                + '}\n'
+            ).encode('utf-8')
+            for kind, payload in (('array', arr_line), ('object', obj_line)):
+                with self.subTest(kind=kind, inner_depth=inner_depth):
+                    py_res = app.parse_check_jsonl(payload, engine='python')
+                    rs_res = app.parse_check_jsonl(payload, engine='rust')
+                    self.assertEqual(py_res[0], expected_ok)
+                    self.assertEqual(rs_res, py_res)
 
     def test_h10_c1_rejects_control_chars_in_check_name_and_accepts_printable_and_zs(self):
         # Both Python and Rust C1 must reject control characters while accepting printable and Unicode Zs names
@@ -5172,22 +5193,32 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
     def test_t1_check_status_data_text_cutoff_matches_python_and_rejects_contradiction(self):
         app.ensure_check_schema(self.db)
         patterns = [
-            ('no_micros', 1_700_100_000.0, '2023-11-15T02:00:00+00:00'),
-            ('single_frac', 1_700_100_000.5, '2023-11-15T02:00:00.5+00:00'),
-            ('neg_offset', 1_700_100_000.0, '2023-11-15T01:00:00.000000-05:00'),
+            ('no_micros_at_cutoff', 1_700_100_000.0, '2023-11-15T02:00:00+00:00', {'total': 4, 'ticks': 1}),
+            ('single_frac_at_cutoff', 1_700_100_000.5, '2023-11-15T02:00:00.5+00:00', {'total': 4, 'ticks': 1}),
+            ('neg_offset_in_window', 1_700_100_000.0, '2023-11-15T01:00:00.000000-05:00', {'total': 4, 'ticks': 1}),
+            ('neg_2359_space_in_window', 1_700_100_000.0, '2023-11-14 02:01:00-23:59', {'total': 4, 'ticks': 1}),
+            ('basic_format_at_cutoff', 1_700_100_000.0, '20231115T020000Z', {'total': 4, 'ticks': 1}),
+            ('1us_before_cutoff', 1_700_100_000.0, '2023-11-15T01:59:59.999999+00:00', {'total': 0, 'ticks': 0}),
+            ('pre_0001_cutoff', -62_135_596_700.0, '0001-01-01T00:00:00Z', {'total': 4, 'ticks': 1}),
         ]
-        for label, now_ts, started_at in patterns:
+        for label, now_ts, started_at, expected in patterns:
             with self.subTest(pattern=label):
                 with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
                     conn.execute('DELETE FROM check_ticks')
+                    conn.execute('DELETE FROM check_runs')
                     conn.execute(
                         "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, ?, ?, 'failed', 0, 0, 4, 0)",
+                        (started_at, started_at),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(1, 1, 'c1', ?, ?, 0, 'ok_silent', '', '', 4, 0)",
                         (started_at, started_at),
                     )
                 py_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='python')
                 rs_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
                 self.assertEqual(rs_status, py_status, msg=f'pattern={label}')
-                self.assertEqual(rs_status['checks_deferred_24h'], {'total': 0, 'ticks': 0}, msg=f'pattern={label}')
+                self.assertEqual(rs_status['checks_deferred_24h'], expected, msg=f'pattern={label}')
+                self.assertEqual(rs_status['events_deferred_24h'], expected['total'], msg=f'pattern={label}')
 
         # Genuine contradiction (in-window tick present, yet tick_summary reports smaller deferred count) must fail closed
         now_ts = 1_700_100_000.0
@@ -5220,6 +5251,66 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             }
             with self.assertRaises(app.CoreAdapterError):
                 app._invoke_core_adapter(bad_req, op='check_status_data')
+
+    def test_t2_timestamp_acceptance_parity_and_fail_closed(self):
+        # Valid formats must parse to identical epoch values on both Python and Rust
+        valid_cases = [
+            '0001-01-01T00:00:00Z',
+            '9999-12-31T23:59:59.999999Z',
+            '2026-01-02',
+            '20260102',
+            '2026-01-02T03:04:05.1234567Z',
+            '2026-01-02 03:04:05-05:30',
+            '20260102T030405+0900',
+            '2026-01-02T03.5Z',
+            '2026-01-02T03:04:05+00:00.5',
+        ]
+        for ts in valid_cases:
+            with self.subTest(valid_ts=ts):
+                py_ts = app._parse_iso_ts(ts)
+                resp = app._invoke_core_adapter({
+                    'op': 'due_info',
+                    'tick_started_ts': 0.0,
+                    'row': {
+                        'interval': 60.0,
+                        'last_started': ts,
+                        'last_actual_started_at': ts,
+                        'last_outcome': 'ok_silent',
+                    },
+                }, op='due_info')
+                self.assertTrue(resp['ok'])
+                self.assertEqual(resp['last_started_ts'], py_ts)
+
+        # Invalid/out-of-range formats must fail closed on both Python and Rust
+        invalid_cases = [
+            '2026-01-02T23:59:59+09:60',
+            '2026-01-02T23:59:59+09:00:60',
+            '2026-01-02T23:59:59+0960',
+            '2026-01-02T23:59:59+090060',
+            '9999-12-31T23:59:59-01:00',
+            '9999-12-31T23:59:58.999999-00:00:01.500000',
+            '0001-01-01T00:00:00+01:00',
+            '0001-01-01T00:00:01.000000+00:00:01.500000',
+            '2026-01-02\n',
+            '2026-W01-1',
+            '2026-01-02Z',
+            '٢٠٢٦-٠١-٠٢',
+        ]
+        for ts in invalid_cases:
+            with self.subTest(invalid_ts=ts):
+                with self.assertRaises(ValueError):
+                    app._parse_iso_ts(ts)
+                with self.assertRaises(app.CoreAdapterError):
+                    app._invoke_core_adapter({
+                        'op': 'due_info',
+                        'tick_started_ts': 0.0,
+                        'row': {
+                            'interval': 60.0,
+                            'last_started': ts,
+                            'last_actual_started_at': ts,
+                            'last_outcome': 'ok_silent',
+                        },
+                    }, op='due_info')
 
     def test_d3_check_status_data_rejects_impossible_checks_deferred_remainder(self):
         now_ts = 1_700_100_000.0
