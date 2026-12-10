@@ -14,6 +14,9 @@ pub const CHECK_STDOUT_LIMIT: usize = 64 * 1024;
 /// Mirrors `CHECK_EVENT_JSON_MAX_DEPTH` in `app.py`.
 pub const CHECK_EVENT_JSON_MAX_DEPTH: usize = 256;
 
+/// Mirrors CPython's default `sys.int_max_str_digits` (`4300`) for JSON integer literals.
+pub const CHECK_EVENT_JSON_MAX_INT_DIGITS: usize = 4300;
+
 /// Mirrors the `1..=200` title length bound in `app.py`.
 pub const CHECK_TITLE_MAX_CHARS: usize = 200;
 
@@ -362,19 +365,26 @@ impl<'a> IterativeJsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        match self.peek() {
+        let mut int_digits: usize = match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
+                1
             }
             Some(b'1'..=b'9') => {
                 self.pos += 1;
+                let mut count = 1;
                 while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                     self.pos += 1;
+                    count += 1;
                 }
+                count
             }
             _ => return Err(()),
-        }
+        };
+        let _ = &mut int_digits;
+        let mut has_frac_or_exp = false;
         if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
             self.pos += 1;
             let frac_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
@@ -385,6 +395,7 @@ impl<'a> IterativeJsonParser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -396,6 +407,9 @@ impl<'a> IterativeJsonParser<'a> {
             if self.pos == exp_start {
                 return Err(());
             }
+        }
+        if !has_frac_or_exp && int_digits > CHECK_EVENT_JSON_MAX_INT_DIGITS {
+            return Err(());
         }
         Ok(())
     }
@@ -1036,5 +1050,50 @@ mod tests {
             parse_check_jsonl(root_arr_over.as_bytes()),
             Err(ParseError::InvalidJson { line: 1 })
         );
+    }
+
+    #[test]
+    fn c3_integer_digit_limit_matches_python_4300_boundary() {
+        let exact_4300 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS)
+        );
+        assert_eq!(parse_check_jsonl(exact_4300.as_bytes()).unwrap().len(), 1);
+
+        let neg_4300 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":-{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS)
+        );
+        assert_eq!(parse_check_jsonl(neg_4300.as_bytes()).unwrap().len(), 1);
+
+        let over_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(
+            parse_check_jsonl(over_4301.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let neg_over_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":-{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(
+            parse_check_jsonl(neg_over_4301.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let frac_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}.0}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(parse_check_jsonl(frac_4301.as_bytes()).unwrap().len(), 1);
+
+        let exp_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}e0}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(parse_check_jsonl(exp_4301.as_bytes()).unwrap().len(), 1);
     }
 }

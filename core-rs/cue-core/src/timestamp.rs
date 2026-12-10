@@ -211,14 +211,27 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
 
     let days = days_from_civil(year, month as i64, day as i64);
     let seconds_of_day = i64::from(hour * 3600 + minute * 60 + second);
-    // Compute signed epoch microseconds first, then divide once. This keeps
-    // equality stable for timestamps just before the Unix epoch.
+    // Compute signed epoch microseconds first, then convert once. This keeps
+    // equality stable for timestamps just before the Unix epoch and avoids
+    // double rounding when |total_micros| > 2^53.
     let total_micros =
         (days * 86_400 + seconds_of_day) * 1_000_000 + i64::from(time_micros) - offset_micros;
     if !(MIN_UTC_MICROS..=MAX_UTC_MICROS).contains(&total_micros) {
         return Err(err());
     }
-    Ok(total_micros as f64 / 1_000_000.0)
+    Ok(total_micros_to_f64(total_micros))
+}
+
+/// Convert integer UTC microseconds to `f64` seconds without double rounding,
+/// matching CPython's `total_micros / 1_000_000` (`PyLong_TrueDivide` / `datetime.timestamp()`).
+pub(crate) fn total_micros_to_f64(total_micros: i64) -> f64 {
+    if total_micros.abs() <= (1_i64 << 53) {
+        (total_micros as f64) / 1_000_000.0
+    } else {
+        let secs = total_micros.div_euclid(1_000_000);
+        let rem = total_micros.rem_euclid(1_000_000);
+        (secs as f64) + (rem as f64) / 1_000_000.0
+    }
 }
 
 /// Parse an optional `.[0-9]+` or `,[0-9]+` fraction at `index` into
@@ -477,5 +490,21 @@ mod tests {
         // Naive timestamps are treated as UTC
         assert_eq!(parse_iso_ts("1970-01-01T00:00:00"), Ok(0.0));
         assert_eq!(parse_iso_ts("2023-11-14T22:13:20"), Ok(1_700_000_000.0));
+    }
+
+    #[test]
+    fn avoids_double_rounding_beyond_2_pow_53_and_matches_python_timestamp() {
+        let max_sub_ulp = parse_iso_ts("9999-12-31T23:59:59.999984Z").unwrap();
+        assert_eq!(max_sub_ulp.to_bits(), 253_402_300_799.999_97_f64.to_bits());
+        assert!(max_sub_ulp < 253_402_300_800.0);
+
+        let min_plus_16us = parse_iso_ts("0001-01-01T00:00:00.000016Z").unwrap();
+        assert_eq!(min_plus_16us.to_bits(), (-62_135_596_799.999_985_f64).to_bits());
+
+        let pre_epoch_1us = parse_iso_ts("1969-12-31T23:59:59.999999Z").unwrap();
+        assert_eq!(pre_epoch_1us.to_bits(), (-1e-6_f64).to_bits());
+
+        let exact_1s_11656us = parse_iso_ts("1970-01-01T00:00:01.011656Z").unwrap();
+        assert_eq!(exact_1s_11656us.to_bits(), 1.011_656_f64.to_bits());
     }
 }

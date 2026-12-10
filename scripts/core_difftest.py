@@ -1653,6 +1653,14 @@ def _gen_parse_events(rng, rand_count):
     add_text(('[' * 256) + '1' + (']' * 256) + '\n')
     add_text(('[' * 257) + '1' + (']' * 257) + '\n')
 
+    # Integer string digit limit parity (CPython sys.int_max_str_digits = 4300)
+    add_text('{"key":"k-int-4300","title":"t","body":"b","extra":' + ('9' * 4300) + '}\n')
+    add_text('{"key":"k-int-neg-4300","title":"t","body":"b","extra":-' + ('9' * 4300) + '}\n')
+    add_text('{"key":"k-int-4301","title":"t","body":"b","extra":' + ('9' * 4301) + '}\n')
+    add_text('{"key":"k-int-neg-4301","title":"t","body":"b","extra":-' + ('9' * 4301) + '}\n')
+    add_text('{"key":"k-frac-4301","title":"t","body":"b","extra":' + ('9' * 4301) + '.0}\n')
+    add_text('{"key":"k-exp-4301","title":"t","body":"b","extra":' + ('9' * 4301) + 'e0}\n')
+
     # Seeded random
     key_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-'
     for i in range(rand_count):
@@ -1776,6 +1784,7 @@ def _gen_due_info(rng, rand_count):
     add(base + 270.0, 300.0, '2023-11-14T22.5Z', '2023-11-14T22.5Z', 'ok_silent')
     add(base + 270.0, 300.0, '0001-01-01T00:00:00Z', '0001-01-01T00:00:00Z', 'ok_silent')
     add(253_402_300_800.0, 300.0, '9999-12-31T23:59:59.999999Z', '9999-12-31T23:59:59.999999Z', 'ok_silent')
+    add(253_402_300_799.999_97, 300.0, '9999-12-31T23:59:59.999984Z', '9999-12-31T23:59:59.999984Z', 'ok_silent')
     if _supports_iso_timestamp(_ISO_QUIRK_ZERO_OFFSET_FRACTIONAL):
         add(
             base + 270.0,
@@ -3160,6 +3169,37 @@ def _gen_check_status_data(rng, rand_count):
         ],
         0,
         [{'started_at': '0001-01-01T00:00:00Z', 'events_deferred': 3}],
+        [],
+    )
+    # Modern ties-even cutoff rounding boundaries (MUST-1) and year 9999 sub-ULP timestamp (S1)
+    for modern_now, exact_cutoff in (
+        (1_700_086_400.000_001_4, '2023-11-14T22:13:20.000001+00:00'),
+        (1_776_086_400.000_001_4, '2026-04-12T13:20:00.000001+00:00'),
+        (1_776_086_400.000_002_6, '2026-04-12T13:20:00.000003+00:00'),
+    ):
+        cutoff_val = app._parse_iso_ts(exact_cutoff)
+        add_with_summary(
+            modern_now,
+            5,
+            [
+                {'id': 1, 'started_at': _iso_utc(cutoff_val - 1e-6), 'finished_at': _iso_utc(cutoff_val - 1e-6), 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 0},
+                {'id': 2, 'started_at': exact_cutoff, 'finished_at': exact_cutoff, 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 3, 'wake_disabled': 0},
+            ],
+            0,
+            [
+                {'started_at': _iso_utc(cutoff_val - 1e-6), 'events_deferred': 4},
+                {'started_at': exact_cutoff, 'events_deferred': 5},
+            ],
+            [],
+        )
+    add_with_summary(
+        253_402_300_799.999_97,
+        5,
+        [
+            {'id': 1, 'started_at': '9999-12-30T23:59:59.999984Z', 'finished_at': '9999-12-30T23:59:59.999984Z', 'status': 'ok', 'wake_failed': 0, 'unnotified_tasks': 0, 'checks_deferred': 2, 'wake_disabled': 0},
+        ],
+        0,
+        [{'started_at': '9999-12-30T23:59:59.999984Z', 'events_deferred': 4}],
         [],
     )
 

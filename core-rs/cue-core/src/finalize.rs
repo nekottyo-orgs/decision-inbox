@@ -787,13 +787,15 @@ fn round_ts_total_micros_ties_even(ts: f64) -> i64 {
     let int_part = ts.trunc();
     let frac_part = ts - int_part;
     let micros = (frac_part * 1_000_000.0).round_ties_even();
-    (int_part as i64) * 1_000_000 + (micros as i64)
+    (int_part as i64)
+        .saturating_mul(1_000_000)
+        .saturating_add(micros as i64)
 }
 
 /// Round an epoch-second timestamp to microsecond precision using ties-to-even,
 /// matching CPython's `datetime.fromtimestamp(ts, timezone.utc)` in `_iso_utc`.
 fn round_ts_micros_ties_even(ts: f64) -> f64 {
-    round_ts_total_micros_ties_even(ts) as f64 / 1_000_000.0
+    crate::timestamp::total_micros_to_f64(round_ts_total_micros_ties_even(ts))
 }
 
 /// Aggregate check tick/run/task/check snapshots into `CheckStatusData`,
@@ -2763,5 +2765,29 @@ mod tests {
             .unwrap();
             assert_eq!(st.checks_deferred_24h, ok_deferred);
         }
+    }
+
+    #[test]
+    fn round_ts_micros_ties_even_matches_python_modf_and_year_9999() {
+        assert_eq!(
+            round_ts_micros_ties_even(1_700_000_000.000_001_4_f64).to_bits(),
+            1_700_000_000.000_001_f64.to_bits()
+        );
+        assert_eq!(
+            round_ts_micros_ties_even(1_776_000_000.000_001_4_f64).to_bits(),
+            1_776_000_000.000_001_f64.to_bits()
+        );
+        assert_eq!(
+            round_ts_micros_ties_even(1_776_000_000.000_002_6_f64).to_bits(),
+            1_776_000_000.000_003_f64.to_bits()
+        );
+        assert_eq!(
+            round_ts_micros_ties_even(253_402_214_399.999_97_f64).to_bits(),
+            253_402_214_399.999_97_f64.to_bits()
+        );
+        assert_eq!(round_ts_micros_ties_even(0.000_000_5_f64), 0.0);
+        assert_eq!(round_ts_micros_ties_even(0.000_001_5_f64), 0.000_002);
+        assert_eq!(round_ts_micros_ties_even(-0.000_000_5_f64), 0.0);
+        assert_eq!(round_ts_micros_ties_even(-0.000_001_5_f64), -0.000_002);
     }
 }
