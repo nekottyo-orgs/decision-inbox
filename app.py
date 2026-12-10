@@ -737,31 +737,95 @@ def _iso_utc(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec='microseconds')
 
 
-# Rust の parse_iso_ts と同じ受理形式に限定する。CPython の fromisoformat は
-# 週日付・序数日付・任意の区切り文字や 60 以上のオフセット分秒も受けるが、
-# core-rs と揃えられない形式は fail-closed (どちらの engine でも拒否) にする。
+# Rust の parse_iso_ts と同じ受理形式・計算規則に統一する。CPython の fromisoformat は
+# バージョン間で受理範囲や規約 (gh-115225 / gh-152079) が変わるうえ、週日付・序数日付や
+# 60 以上のオフセット分秒も受けるため、正規表現の capture から直接計算して Python 3.12+ と
+# core-rs で挙動を完全一致させる。
 _ISO_TS_RE = re.compile(
-    r'^\d{4}(?:-\d{2}-\d{2}|\d{4})'
+    r'^(\d{4})(?:-(\d{2})-(\d{2})|(\d{2})(\d{2}))'
     r'(?:[Tt ]'
-    r'(?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d)?|[0-5]\d(?:[0-5]\d)?)?(?:[.,]\d+)?'
-    r'(?:Z|[+-](?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d)?|[0-5]\d(?:[0-5]\d)?)?(?:[.,]\d+)?)?'
+    r'([01]\d|2[0-3])(?::([0-5]\d)(?::([0-5]\d))?|([0-5]\d)([0-5]\d)?)?(?:[.,](\d+))?'
+    r'(?:(Z)|([+-])([01]\d|2[0-3])(?::([0-5]\d)(?::([0-5]\d))?|([0-5]\d)([0-5]\d)?)?(?:[.,](\d+))?)?'
     r')?\Z',
     re.ASCII,
 )
+_EPOCH_ORDINAL = 719163
 _MIN_UTC_TIMESTAMP = -62_135_596_800.0
 _MAX_UTC_TIMESTAMP_EXCLUSIVE = 253_402_300_800.0
+_MIN_UTC_MICROS = -62_135_596_800_000_000
+_MAX_UTC_MICROS = 253_402_300_799_999_999
+
+
+def _parse_iso_fraction(digits):
+    if digits is None:
+        return 0
+    return int(digits[:6].ljust(6, '0'))
 
 
 def _parse_iso_ts(value):
-    if not isinstance(value, str) or _ISO_TS_RE.fullmatch(value) is None:
+    if not isinstance(value, str):
         raise ValueError(f'invalid ISO 8601 timestamp: {value!r}')
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    try:
-        return parsed.astimezone(timezone.utc).timestamp()
-    except OverflowError as error:
-        raise ValueError(f'ISO 8601 timestamp out of range: {value!r}') from error
+    match = _ISO_TS_RE.fullmatch(value)
+    if match is None:
+        raise ValueError(f'invalid ISO 8601 timestamp: {value!r}')
+    (
+        year_s,
+        ext_month_s,
+        ext_day_s,
+        basic_month_s,
+        basic_day_s,
+        hour_s,
+        colon_min_s,
+        colon_sec_s,
+        basic_min_s,
+        basic_sec_s,
+        time_frac_s,
+        zulu_s,
+        off_sign_s,
+        off_hour_s,
+        off_colon_min_s,
+        off_colon_sec_s,
+        off_basic_min_s,
+        off_basic_sec_s,
+        off_frac_s,
+    ) = match.groups()
+    year = int(year_s)
+    month = int(ext_month_s if ext_month_s is not None else basic_month_s)
+    day = int(ext_day_s if ext_day_s is not None else basic_day_s)
+    if hour_s is None:
+        hour = 0
+        minute = 0
+        second = 0
+        time_micros = 0
+    else:
+        hour = int(hour_s)
+        minute = int(colon_min_s or basic_min_s or 0)
+        second = int(colon_sec_s or basic_sec_s or 0)
+        time_micros = _parse_iso_fraction(time_frac_s)
+    if zulu_s is not None or off_sign_s is None:
+        offset_micros = 0
+    else:
+        off_sign = 1 if off_sign_s == '+' else -1
+        off_hour = int(off_hour_s)
+        off_min = int(off_colon_min_s or off_basic_min_s or 0)
+        off_sec = int(off_colon_sec_s or off_basic_sec_s or 0)
+        if off_hour == 0 and off_min == 0 and off_sec == 0:
+            off_frac = 0
+        else:
+            off_frac = _parse_iso_fraction(off_frac_s)
+        offset_micros = off_sign * (
+            (off_hour * 3600 + off_min * 60 + off_sec) * 1_000_000 + off_frac
+        )
+    dt = datetime(year, month, day, hour, minute, second, time_micros, tzinfo=timezone.utc)
+    days = dt.toordinal() - _EPOCH_ORDINAL
+    total_micros = (
+        days * 86_400_000_000
+        + ((hour * 3600 + minute * 60 + second) * 1_000_000 + time_micros)
+        - offset_micros
+    )
+    if total_micros < _MIN_UTC_MICROS or total_micros > _MAX_UTC_MICROS:
+        raise ValueError(f'ISO 8601 timestamp out of range: {value!r}')
+    return total_micros / 1_000_000
 
 
 def _safe_parse_iso_ts(value):
