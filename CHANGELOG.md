@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.29](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.28...v0.0.29) - 2026-12-10
+
+- fix: wake_prepare 失敗計上の残エッジ 3 件 (timeout 分類・記録順序・番兵 skip 除外) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/142
+- fix: 24h ウィンドウ比較・ISO タイムスタンプ受理・JSONL 深度の Python / Rust 統一 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/144
+- feat(pr-status): TUI の PR 画面を 1 PR 1 行の表にして色と記号で状態を示す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/145
+- fix: Python 3.14 でも ISO タイムスタンプ受理・offset 小数解釈を core-rs と一致させる by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/146
+
 ## [v0.0.28](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.27...v0.0.28) - 2026-12-09
 
 - feat(pr-status): 自分の open PR の状態一覧を追加する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/139
