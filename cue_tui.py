@@ -14,12 +14,17 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import webbrowser
 
-from app import LANES, AppError, decision_text, files_root as default_files_root, pr_row_text, pr_status_data, request_merge
+from app import LANES, AppError, decision_text, files_root as default_files_root, pr_status_data, request_merge
 
 PRIORITIES = {'urgent': 'すぐ判断', 'normal': '通常', 'later': 'あとでよい'}
 STATUSES = {'pending': '処理待ち', 'processing': '対応中', 'completed': '完了', 'blocked': '承認・条件待ち', 'failed': '失敗'}
 FILTERS = ('all', 'urgent', 'normal', 'later')
 HEADING_COLORS = {'context': 117, 'options': 183, 'recommendation': 151, 'stopped': 221}
+# PR 画面の色。board の pair (1-4) と重ならないよう 5 から振る。赤 (要対応) / 黄 (待ち) / 緑 (merge 可)
+PR_COLORS = {'blocked': 203, 'wait': 221, 'ready': 114}
+# 赤にするのは今すぐ壊れているもの (conflict / CI 失敗 / 変更要求 / 未対応レビュー / 不明)。待ちと手順の未了は黄にして、赤を少数に保つ
+PR_WAIT_BLOCKERS = frozenset({'draft', 'CI 実行中', 'review 待ち', '再 review 待ち', 'self review が古い', 'self review 記録なし', 'Cue の未回答判断'})
+PR_MARKS = {'blocked': '✗', 'wait': '~', 'ready': '✓'}
 BIDI = set('\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069')
 
 
@@ -34,6 +39,21 @@ def heading_styles():
             attributes[name] |= curses.color_pair(pair)
     except curses.error:
         return {name: curses.A_BOLD for name in HEADING_COLORS}
+    return attributes
+
+
+def pr_styles():
+    # 色が使えない端末では太字に落とす。記号 (✗ ~ ✓) が色の代わりに状態を示す
+    attributes = {name: curses.A_BOLD for name in PR_COLORS}
+    try:
+        if not curses.has_colors() or curses.COLORS < 256 or curses.COLOR_PAIRS <= len(HEADING_COLORS) + len(PR_COLORS):
+            return attributes
+        curses.use_default_colors()
+        for pair, (name, color) in enumerate(PR_COLORS.items(), len(HEADING_COLORS) + 1):
+            curses.init_pair(pair, color, -1)
+            attributes[name] |= curses.color_pair(pair)
+    except curses.error:
+        return {name: curses.A_BOLD for name in PR_COLORS}
     return attributes
 
 
@@ -293,6 +313,7 @@ class Desk:
         # 完了は件数が溜まるので入るたびに畳む。開閉は task 画面の間だけ持ち、保存しない
         self.done_open = False
         self.heading_styles = {}
+        self.pr_styles = {}
         self.refresh()
 
     def visible(self):
@@ -791,6 +812,74 @@ def verify_lines(desk, columns=100):
     return lines, selected
 
 
+def pr_severity(row):
+    if row['mergeable']:
+        return 'ready'
+    return 'wait' if all(blocker in PR_WAIT_BLOCKERS for blocker in row['blockers']) else 'blocked'
+
+
+def pad(text, size):
+    text = clip(text, size)
+    return text + ' ' * (size - width(text))
+
+
+def pr_widths(rows, columns):
+    # 列幅は全 PR から決める (group の開閉で列が動かない)。止めているもの列は 40 セルか全体の半分まで
+    number = max([4, *(len(f"#{row['number']}") for row in rows)])
+    natural = max((width(' / '.join(row['blockers']) or 'merge 可') for row in rows), default=1)
+    return number, max(8, min(natural, 40, (columns - 4 - number - 4) // 2))
+
+
+def pr_header_line(widths, columns):
+    number, blockers = widths
+    return (clip(f"    {pad(' ' * (number - 4) + '番号', number + 2)}{pad('止めているもの', blockers + 2)}タイトル", columns), curses.A_DIM)
+
+
+def fit_blockers(blockers, limit):
+    # 入りきらない分は +N にまとめる。全部は選択中の下の行に出る
+    shown, used = [], 0
+    for index, blocker in enumerate(blockers):
+        text = (' / ' if shown else '') + blocker
+        left = len(blockers) - index - 1
+        if used + width(text) + (width(f' +{left}') if left else 0) > limit:
+            break
+        shown.append(text)
+        used += width(text)
+    if not shown:
+        left = len(blockers) - 1
+        shown = [clip(blockers[0], limit - (width(f' +{left}') if left else 0))]
+    return shown, len(blockers) - len(shown)
+
+
+def pr_row_line(desk, row, widths, columns):
+    """1 PR 1 行。正常 (属性 0) は無色で、記号と色は merge 可 / 待ち / 要対応のときだけ付ける。"""
+    number, blocker_width = widths
+    styles = desk.pr_styles
+    severity = pr_severity(row)
+    segments = [(f"{'>' if row['url'] == desk.pr_url else ' '} ", 0), (f'{PR_MARKS[severity]} ', styles.get(severity, 0)),
+                (f"#{row['number']}".rjust(number) + '  ', 0)]
+    used = 4 + number + 2
+    if row['mergeable']:
+        parts, hidden = ['merge 可'], 0
+    else:
+        parts, hidden = fit_blockers(row['blockers'], blocker_width)
+    blockers = row['blockers'] or ['merge 可']
+    cells = 0
+    for index, text in enumerate(parts):
+        name = 'ready' if row['mergeable'] else 'wait' if blockers[index] in PR_WAIT_BLOCKERS else 'blocked'
+        segments.append((text, styles.get(name, 0)))
+        cells += width(text)
+    if hidden:
+        segments.append((f' +{hidden}', 0))
+        cells += width(f' +{hidden}')
+    segments.append((' ' * (blocker_width + 2 - cells), 0))
+    room = max(0, columns - used - blocker_width - 2)
+    # 狭い端末ではタイトルより先に印が切れるので、短い印に替える
+    requested = ('[merge 依頼済み] ' if room >= 24 else '[依頼] ') if (row['url'], row['head_sha']) in desk.merge_requested else ''
+    segments.append((clip(requested + row['title'], room), 0))
+    return ''.join(text for text, _ in segments), segments
+
+
 def pr_lines(desk, columns=100):
     data = desk.prs
     block, block_selected = verify_lines(desk, columns)
@@ -803,23 +892,22 @@ def pr_lines(desk, columns=100):
     heading += ' [取得が止まっている可能性]' if data['stale'] else ''
     heading += '' if data['complete'] else ' [一部のみ]'
     lines, selected = [(heading, curses.A_BOLD), *block], ((block_selected[0] + 1, block_selected[1] + 1) if block_selected else None)
+    widths = pr_widths(rows, columns)
+    if rows:
+        lines.append(pr_header_line(widths, columns))
     for group in data['groups']:
         expanded = desk.pr_expanded(group)
         key = f"group:{group['repo']}"
+        # 開いていても畳んでいても件数を出す (全体を先に見せ、詳細は PR 行で見せる)
         title = f"{'>' if desk.pr_url == key else ' '} {'▾' if expanded else '▸'} {group['repo']}"
-        if not expanded:
-            title += f" ({group['total']} 件 / merge 可 {group['mergeable']} / ブロッカーあり {group['total'] - group['mergeable']})"
+        title += f" ({group['total']} 件 / merge 可 {group['mergeable']} / ブロッカーあり {group['total'] - group['mergeable']})"
         lines.append((title, curses.A_BOLD))
         if desk.pr_url == key:
             selected = (len(lines) - 1, len(lines) - 1)
         for row in group['prs'] if expanded else []:
-            start = len(lines)
-            first, second = pr_row_text(row).split('\n')
-            mark = '>' if row['url'] == desk.pr_url else ' '
-            requested = ' [merge 依頼済み]' if (row['url'], row['head_sha']) in desk.merge_requested else ''
-            lines += [(f"{mark} {first}{requested}", 0), (second, 0)]
             if row['url'] == desk.pr_url:
-                selected = (start, len(lines) - 1)
+                selected = (len(lines), len(lines))
+            lines.append(pr_row_line(desk, row, widths, columns))
     return lines, selected
 
 
@@ -907,21 +995,35 @@ def draw(screen, desk):
             lines, selected = pr_lines(desk, columns - 4)
             put(0, 2, '自分の PR  ' + lines[0][0], curses.A_BOLD)
             lines = lines[1:]
-            visible = max(1, rows - 3)
+            visible = max(1, rows - 6)
             if selected is not None:
                 first, last = selected[0] - 1, selected[1] - 1
                 desk.pr_scroll = min(max(desk.pr_scroll, last + 1 - visible), first)
                 selected = (first, last)
             desk.pr_scroll = min(max(0, desk.pr_scroll), max(0, len(lines) - visible))
             for offset, (value, attribute) in enumerate(lines[desk.pr_scroll:desk.pr_scroll + visible]):
-                # 見出しまたは 2 行 1 組の PR 全体を反転させる (色に頼らない)
+                # 見出しまたは PR の行を反転させる (色に頼らない)
                 inside = selected is not None and selected[0] <= desk.pr_scroll + offset <= selected[1]
-                put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
+                if isinstance(attribute, list):
+                    # 選択中も欄ごとの色を残し、反転だけ足す
+                    x = 2
+                    for text, segment in attribute:
+                        put(1 + offset, x, text, segment | (curses.A_REVERSE | curses.A_BOLD if inside else 0))
+                        x += width(text)
+                else:
+                    put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
             row = desk.selected_pr()
+            # 行ではタイトルや止めているものが切れるので、選択中の PR の全文を固定の位置に 2 行まで折り返して出す
+            wide = max(1, columns - 5)
+            if row:
+                for offset, text in enumerate(wrap(f"#{row['number']} {row['title']}", wide)[:2]):
+                    put(rows - 5 + offset, 2, text, curses.A_DIM)
             if desk.mode == 'merge' and row:
-                put(rows - 2, 2, f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)", curses.A_BOLD)
+                detail = f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)"
             else:
-                put(rows - 2, 2, desk.pr_message, curses.A_BOLD)
+                detail = desk.pr_message or (row and '止めているもの: ' + (' / '.join(row['blockers']) or 'なし (merge 可)')) or ''
+            for offset, text in enumerate(wrap(detail, wide)[:2]):
+                put(rows - 3 + offset, 2, text, curses.A_BOLD)
             put(rows - 1, 2, '↑↓ / j k 選択 / Enter・o ブラウザで開く (見出しは開閉) / c 開閉 / M merge 依頼 / r 再読込 / b 戻る')
         elif desk.mode == 'links':
             put(1, 2, '関連リンク・ファイルを開く', curses.A_BOLD)
@@ -1070,6 +1172,7 @@ def run(store, *, web_url=None, files_root=None, prs=False):
         screen.timeout(1000)
         desk = Desk(store, web_url, popup=bool(os.environ.get('HERDR_PLUGIN_ENTRYPOINT_ID')), files_root=files_root)
         desk.heading_styles = heading_styles()
+        desk.pr_styles = pr_styles()
         if prs:
             desk.mode = 'prs'
             desk.load_prs()
