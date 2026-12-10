@@ -3674,6 +3674,7 @@ def run_wake_pass(
             return set(), False, 0
 
         local_recovery_done = False
+        failed_ids = set()
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
                 connection.execute('BEGIN IMMEDIATE')

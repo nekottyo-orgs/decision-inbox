@@ -2839,6 +2839,7 @@ elif op == 'finalize_tick':
                 "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
             )
         orig_db = app._check_db
+        contended = [0]
 
         @contextlib.contextmanager
         def contended_recovery(dbp, *, busy_timeout_ms=5000):
@@ -2846,6 +2847,7 @@ elif op == 'finalize_tick':
                 class Spy:
                     def execute(self, sql, params=()):
                         if 'UPDATE check_tasks' in sql:
+                            contended[0] += 1
                             raise sqlite3.OperationalError('database is locked')
                         return conn.execute(sql, params)
 
@@ -2871,6 +2873,47 @@ elif op == 'finalize_tick':
         self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
         self.assertEqual(failed_out, {'__wake_prepare__'})
         self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
+        self.assertGreaterEqual(contended[0], 1)
+
+    def test_j5f_initial_db_contention_returns_gracefully(self):
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        orig_db = app._check_db
+        contended = [0]
+
+        @contextlib.contextmanager
+        def contended_begin(dbp, *, busy_timeout_ms=5000):
+            with orig_db(dbp, busy_timeout_ms=busy_timeout_ms) as conn:
+                class Spy:
+                    def execute(self, sql, params=()):
+                        if 'BEGIN IMMEDIATE' in sql:
+                            contended[0] += 1
+                            raise sqlite3.OperationalError('database is locked')
+                        return conn.execute(sql, params)
+
+                    def __getattr__(self, item):
+                        return getattr(conn, item)
+
+                yield Spy()
+
+        with mock.patch.object(app, '_check_db', side_effect=contended_begin):
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=FakeClock(mono=100.0).monotonic,
+                pass_budget=5.0,
+                delivery_enabled=True,
+                stop_on_db_contention=True,
+                engine='rust',
+            )
+        self.assertEqual(contended[0], 1)
+        self.assertEqual(res, (set(), True, 0))
 
     def test_j5e_wake_prepare_skip_excludes_failure_sentinel_ids(self):
         app.ensure_check_schema(self.db)
