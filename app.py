@@ -580,6 +580,9 @@ CHECK_COMMIT_BUSY_TIMEOUT_MS = 5000
 CHECK_WAKE_PASS_BUDGET_SEC = 20.0
 CHECK_WAKE_ITEM_TIMEOUT_SEC = 5.0
 CHECK_WAKE_CB_LIMIT = 2
+# これ以下の残予算で起動した wake_prepare の timeout は「起動前の予算不足」として扱う。
+# 十分な予算で起動した後の timeout はアダプタ異常なので失敗に計上する。
+CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC = 0.05
 CHECK_GIT_TIMEOUT_SEC = 5.0
 CHECK_MAX_TIMEOUT_SEC = 180.0
 CHECK_MAX_FAULT_THRESHOLD = (1 << 63) - 1
@@ -3629,7 +3632,8 @@ def run_wake_pass(
     pass_budget_pos = max(0.0, float(pass_budget))
     pass_deadline = mono_fn() + pass_budget_pos
     pass_real_deadline = time.monotonic() + pass_budget_pos
-    skip = set(skip_task_ids or ())
+    # 番兵 ID は失敗計上の内部表現であり、通常の check task ID として skip させない。
+    skip = set(skip_task_ids or ()) - {'__wake_prepare__', '__wake_evaluate_pass__'}
     _validate_core_engine_arg(engine)
 
     def _wake_rem_sec():
@@ -3670,6 +3674,7 @@ def run_wake_pass(
             return set(), False, 0
 
         local_recovery_done = False
+        failed_ids = set()
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
                 connection.execute('BEGIN IMMEDIATE')
@@ -3712,6 +3717,7 @@ def run_wake_pass(
                     and r['task']['run'] == ''
                 }
                 budget_exhausted_on_prepare = False
+                failed_ids = set()
                 try:
                     prep_rem = _wake_rem_sec()
                     if prep_rem <= 0:
@@ -3731,7 +3737,10 @@ def run_wake_pass(
                                 timeout=prep_rem,
                             )
                         except CoreAdapterTimeoutError:
-                            if _wake_rem_sec() <= 0:
+                            # 起動時に十分な予算があった timeout はアダプタの異常として
+                            # 失敗に計上する。数 ms しか残っていない終了時 wake だけを
+                            # 予算不足として扱い、偽陽性を避ける。
+                            if prep_rem <= CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC:
                                 _run_local_recovery(connection)
                                 local_recovery_done = True
                                 budget_exhausted_on_prepare = True
@@ -3765,9 +3774,8 @@ def run_wake_pass(
                             if last_attempt is not None:
                                 _adapter_require_str(last_attempt, f'{cand_ctx}.last_wake_attempt_at')
                 except CoreAdapterError as adapter_error:
-                    if not local_recovery_done:
-                        _run_local_recovery(connection)
-                        local_recovery_done = True
+                    # 失敗の記録を recovery より先に行い、recovery 中の sqlite 競合で
+                    # 早期 return しても計上と理由を落とさない。
                     if failure_reasons_out is not None:
                         failure_reasons_out.append(f'wake_prepare: {adapter_error}')
                     # wake_prepare が失敗したら配送は 1 件も試行していない。
@@ -3776,6 +3784,9 @@ def run_wake_pass(
                     failed_ids = {'__wake_prepare__'}
                     if failed_ids_out is not None:
                         failed_ids_out.update(failed_ids)
+                    if not local_recovery_done:
+                        _run_local_recovery(connection)
+                        local_recovery_done = True
                     return failed_ids, True, 0
 
                 if not local_recovery_done:
@@ -3783,7 +3794,7 @@ def run_wake_pass(
                         connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
         except sqlite3.Error as db_error:
             if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                return set(), True, 0
+                return failed_ids, True, 0
             raise
 
         if budget_exhausted_on_prepare:
@@ -4774,6 +4785,7 @@ def run_check_tick(
                     deliver_fn=deliver_fn,
                     busy_timeout_ms=commit_busy_timeout_ms,
                     stop_on_db_contention=True,
+                    failed_ids_out=all_failed,
                     delivery_enabled=wake_enabled,
                     failure_reasons_out=wake_failure_reasons,
                     **end_wake_kwargs,
