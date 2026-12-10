@@ -830,9 +830,9 @@ def pr_widths(rows, columns):
     return number, max(8, min(natural, 40, (columns - 4 - number - 4) // 2))
 
 
-def pr_header_line(widths):
+def pr_header_line(widths, columns):
     number, blockers = widths
-    return (f"    {pad(' ' * (number - 4) + '番号', number + 2)}{pad('止めているもの', blockers + 2)}タイトル", curses.A_DIM)
+    return (clip(f"    {pad(' ' * (number - 4) + '番号', number + 2)}{pad('止めているもの', blockers + 2)}タイトル", columns), curses.A_DIM)
 
 
 def fit_blockers(blockers, limit):
@@ -892,7 +892,7 @@ def pr_lines(desk, columns=100):
     lines, selected = [(heading, curses.A_BOLD), *block], ((block_selected[0] + 1, block_selected[1] + 1) if block_selected else None)
     widths = pr_widths(rows, columns)
     if rows:
-        lines.append(pr_header_line(widths))
+        lines.append(pr_header_line(widths, columns))
     for group in data['groups']:
         expanded = desk.pr_expanded(group)
         key = f"group:{group['repo']}"
