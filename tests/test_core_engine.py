@@ -5923,6 +5923,182 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             self.assertEqual(py_res['max_overdue_sec'], 50.0)
             self.assertEqual(len(py_res['recent_ticks']), min(2, lim))
 
+    def test_must4_round2_checks_enabled_and_last_cols_fail_closed_parity(self):
+        now_ts = 1_700_100_000.0
+        valid_iso_60 = app._iso_utc(now_ts - 60.0)
+        valid_iso_50 = app._iso_utc(now_ts - 50.0)
+        valid_iso_40 = app._iso_utc(now_ts - 40.0)
+        valid_iso_120 = app._iso_utc(now_ts - 120.0)
+
+        # 1) Standard ensure_check_schema DB: invalid enabled & BLOB/int last_* columns
+        db_normal = self.register_db(self.root / 'must4_r2_normal.sqlite3')
+        app.ensure_check_schema(db_normal)
+        with contextlib.closing(sqlite3.connect(db_normal)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 0, 1)",
+                    (valid_iso_60, valid_iso_60),
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 1, 0, 0, 2)",
+                    (valid_iso_40, valid_iso_40),
+                )
+                # Valid enabled=1 check -> overdue = 60 - 10 = 50.0
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid_ok', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 0, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_60, valid_iso_50),
+                )
+                # Valid unrun check (NULL last_*) -> skipped cleanly
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid_unrun', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 1, ?, NULL, NULL, NULL)",
+                    (valid_iso_50,),
+                )
+                # Valid disabled check -> ignored cleanly
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_disabled', 0, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 2, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_120, valid_iso_120, valid_iso_120),
+                )
+                # Out-of-domain / wrong-type enabled values
+                for idx, bad_enabled in enumerate((2, -1, 'yes', b'\x01'), start=3):
+                    conn.execute(
+                        "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                        "VALUES (?, ?, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, ?, ?, ?, ?, 'ok_silent')",
+                        (f'c_bad_en_{idx}', bad_enabled, idx, valid_iso_120, valid_iso_120, valid_iso_120),
+                    )
+                # BLOB / int in last_* columns (enabled=1, enabled=0, and mixed NULL)
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_started', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 10, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, sqlite3.Binary(b'\xff'), valid_iso_50),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_actual', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 11, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_120, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_outcome', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 12, ?, ?, ?, ?)",
+                    (valid_iso_50, valid_iso_120, valid_iso_120, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_disabled', 0, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 13, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, sqlite3.Binary(b'\xff'), valid_iso_120),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_partial_none', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 14, ?, ?, NULL, NULL)",
+                    (valid_iso_50, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_int_started', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 15, ?, 12345, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_120),
+                )
+
+        for lim in (20, 1):
+            py_res = app.check_status_data(db_normal, limit=lim, now_fn=lambda: now_ts, engine='python')
+            rs_res = app.check_status_data(db_normal, limit=lim, now_fn=lambda: now_ts, engine='rust')
+            self.assertEqual(py_res, rs_res, f'db_normal limit={lim}')
+            self.assertEqual(py_res['max_overdue_check'], 'c_valid_ok')
+            self.assertEqual(py_res['max_overdue_sec'], 50.0)
+            self.assertEqual(py_res['checks_deferred_24h'], {'total': 3, 'ticks': 2})
+            self.assertEqual([t['wake_disabled'] for t in py_res['recent_ticks']], [0, 1] if lim == 20 else [1])
+
+        # 2) Non-NOT-NULL / untyped checks table: enabled=NULL/1.0/'1'
+        db_nullable = self.register_db(self.root / 'must4_r2_checks_nullable.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_nullable)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE checks ("
+                    "name TEXT PRIMARY KEY, enabled, interval REAL, "
+                    "last_started, last_actual_started_at, last_outcome)"
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid', 1, 10, ?, ?, 'ok_silent')",
+                    (valid_iso_40, valid_iso_40),
+                )
+                for name, bad_en in (('c_en_null', None), ('c_en_float', 1.0), ('c_en_str1', '1')):
+                    conn.execute(
+                        "INSERT INTO checks(name, enabled, interval, last_started, last_actual_started_at, last_outcome) "
+                        "VALUES (?, ?, 10, ?, ?, 'ok_silent')",
+                        (name, bad_en, valid_iso_120, valid_iso_120),
+                    )
+
+        py_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_null, rs_null)
+        self.assertEqual(py_null['max_overdue_check'], 'c_valid')
+        self.assertEqual(py_null['max_overdue_sec'], 30.0)
+
+    def test_must4_round2_wake_disabled_fail_closed_parity(self):
+        now_ts = 1_700_100_000.0
+        valid_iso_60 = app._iso_utc(now_ts - 60.0)
+        valid_iso_50 = app._iso_utc(now_ts - 50.0)
+        valid_iso_40 = app._iso_utc(now_ts - 40.0)
+
+        # 1) Non-NOT-NULL / untyped check_ticks table: wake_disabled=None/1.0/2/-1/'yes'/blob
+        db_nullable = self.register_db(self.root / 'must4_r2_ticks_nullable.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_nullable)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE check_ticks ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT, finished_at TEXT, "
+                    "status TEXT, wake_disabled, wake_failed INTEGER, unnotified_tasks INTEGER, checks_deferred INTEGER)"
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 0, 2)",
+                    (valid_iso_60, valid_iso_60),
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 1, 0, 0, 4)",
+                    (valid_iso_40, valid_iso_40),
+                )
+                for bad_wd, deferred in ((None, 99), (1.0, 88), (2, 77), (-1, 66), ('yes', 55), (sqlite3.Binary(b'\x01'), 44)):
+                    conn.execute(
+                        "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                        "VALUES (?, ?, 'ok', ?, 0, 0, ?)",
+                        (valid_iso_50, valid_iso_50, bad_wd, deferred),
+                    )
+
+        py_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_null, rs_null)
+        self.assertEqual(py_null['checks_deferred_24h'], {'total': 6, 'ticks': 2})
+        self.assertEqual([t['wake_disabled'] for t in py_null['recent_ticks']], [0, 1])
+        self.assertTrue(
+            all(isinstance(t['wake_disabled'], int) and not isinstance(t['wake_disabled'], bool) for t in py_null['recent_ticks'])
+        )
+
+        # 2) Legacy check_ticks without wake_disabled column still defaults cleanly to 0
+        db_legacy = self.register_db(self.root / 'must4_r2_legacy.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_legacy)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE check_ticks ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT, "
+                    "status TEXT NOT NULL, wake_failed INTEGER NOT NULL DEFAULT 0, "
+                    "unnotified_tasks INTEGER NOT NULL DEFAULT 0, checks_deferred INTEGER)"
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 2)",
+                    (valid_iso_50, valid_iso_50),
+                )
+        py_leg = app.check_status_data(db_legacy, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_leg = app.check_status_data(db_legacy, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_leg, rs_leg)
+        self.assertEqual([t['wake_disabled'] for t in py_leg['recent_ticks']], [0])
+
 
 if __name__ == '__main__':
     unittest.main()

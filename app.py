@@ -5181,7 +5181,7 @@ def _is_valid_status_tick_row(row):
     if row['finished_at'] is not None and _safe_parse_iso_ts(row['finished_at']) is None:
         return False
     wake_disabled = row['wake_disabled']
-    if wake_disabled is not None and (isinstance(wake_disabled, bool) or wake_disabled not in (0, 1)):
+    if isinstance(wake_disabled, bool) or not isinstance(wake_disabled, int) or wake_disabled not in (0, 1):
         return False
     if _parse_nonneg_int(row['wake_failed']) is None or _parse_nonneg_int(row['unnotified_tasks']) is None:
         return False
@@ -5207,7 +5207,7 @@ def _status_recent_ticks_desc(connection, wake_disabled_col, effective_limit):
                 'wake_failed': int(row['wake_failed']),
                 'unnotified_tasks': int(row['unnotified_tasks']),
                 'checks_deferred': int(row['checks_deferred']) if row['checks_deferred'] is not None else None,
-                'wake_disabled': int(row['wake_disabled']) if row['wake_disabled'] is not None else None,
+                'wake_disabled': int(row['wake_disabled']),
             }
         )
         if len(rows) >= effective_limit:
@@ -5323,6 +5323,9 @@ def _iter_valid_status_checks(connection, *, enabled_only=False):
         name = row['name']
         if not isinstance(name, str) or not name.strip() or '\x00' in name:
             continue
+        enabled = row['enabled']
+        if isinstance(enabled, bool) or not isinstance(enabled, int) or enabled not in (0, 1):
+            continue
         raw_interval = row['interval']
         if isinstance(raw_interval, bool):
             continue
@@ -5332,16 +5335,25 @@ def _iter_valid_status_checks(connection, *, enabled_only=False):
             continue
         if not math.isfinite(interval_val) or interval_val <= 0.0:
             continue
-        if row['enabled']:
+        last_started = row['last_started']
+        last_actual = row['last_actual_started_at']
+        last_outcome = row['last_outcome']
+        if (
+            (last_started is not None and not isinstance(last_started, str))
+            or (last_actual is not None and not isinstance(last_actual, str))
+            or (last_outcome is not None and not isinstance(last_outcome, str))
+        ):
+            continue
+        if enabled:
             if (
-                row['last_started'] is not None
-                and row['last_actual_started_at'] is not None
-                and row['last_outcome'] is not None
+                last_started is not None
+                and last_actual is not None
+                and last_outcome is not None
             ):
                 base_iso = (
-                    row['last_started']
-                    if row['last_outcome'] in CHECK_SUCCESS_OUTCOMES
-                    else row['last_actual_started_at']
+                    last_started
+                    if last_outcome in CHECK_SUCCESS_OUTCOMES
+                    else last_actual
                 )
                 if _safe_parse_iso_ts(base_iso) is None:
                     continue

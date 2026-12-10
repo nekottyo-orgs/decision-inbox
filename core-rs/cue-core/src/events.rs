@@ -365,7 +365,7 @@ impl<'a> IterativeJsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut int_digits: usize = match self.peek() {
+        let int_digits: usize = match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
                 1
@@ -381,7 +381,6 @@ impl<'a> IterativeJsonParser<'a> {
             }
             _ => return Err(()),
         };
-        let _ = &mut int_digits;
         let mut has_frac_or_exp = false;
         if self.peek() == Some(b'.') {
             has_frac_or_exp = true;

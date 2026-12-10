@@ -225,7 +225,7 @@ pub fn parse_iso_ts(value: &str) -> Result<f64, TimestampError> {
 /// Convert integer UTC microseconds to `f64` seconds without double rounding,
 /// matching CPython's `total_micros / 1_000_000` (`PyLong_TrueDivide` / `datetime.timestamp()`).
 pub(crate) fn total_micros_to_f64(total_micros: i64) -> f64 {
-    if total_micros.abs() <= (1_i64 << 53) {
+    if total_micros.unsigned_abs() <= (1_u64 << 53) {
         (total_micros as f64) / 1_000_000.0
     } else {
         let secs = total_micros.div_euclid(1_000_000);
