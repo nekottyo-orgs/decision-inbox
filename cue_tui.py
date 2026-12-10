@@ -1000,7 +1000,7 @@ def draw(screen, desk):
                 selected = (first, last)
             desk.pr_scroll = min(max(0, desk.pr_scroll), max(0, len(lines) - visible))
             for offset, (value, attribute) in enumerate(lines[desk.pr_scroll:desk.pr_scroll + visible]):
-                # 見出しまたは 2 行 1 組の PR 全体を反転させる (色に頼らない)
+                # 見出しまたは PR の行を反転させる (色に頼らない)
                 inside = selected is not None and selected[0] <= desk.pr_scroll + offset <= selected[1]
                 if inside or not isinstance(attribute, list):
                     put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
