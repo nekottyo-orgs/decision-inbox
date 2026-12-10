@@ -8,11 +8,14 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
-
 /// Mirrors `CHECK_STDOUT_LIMIT` in `app.py`: 64 KiB.
 pub const CHECK_STDOUT_LIMIT: usize = 64 * 1024;
+
+/// Mirrors `CHECK_EVENT_JSON_MAX_DEPTH` in `app.py`.
+pub const CHECK_EVENT_JSON_MAX_DEPTH: usize = 256;
+
+/// Mirrors CPython's default `sys.int_max_str_digits` (`4300`) for JSON integer literals.
+pub const CHECK_EVENT_JSON_MAX_INT_DIGITS: usize = 4300;
 
 /// Mirrors the `1..=200` title length bound in `app.py`.
 pub const CHECK_TITLE_MAX_CHARS: usize = 200;
@@ -112,13 +115,13 @@ pub fn parse_check_jsonl(raw_stdout: &[u8]) -> Result<Vec<CheckEvent>, ParseErro
 
         let trimmed_json = line.trim_start_matches(is_json_whitespace);
         if !trimmed_json.starts_with('{') {
-            serde_json::from_str::<CheckedJson>(line)
-                .map_err(|_| ParseError::InvalidJson { line: line_no })?;
+            parse_non_object_json_value(line)
+                .map_err(|()| ParseError::InvalidJson { line: line_no })?;
             return Err(ParseError::NotAnObject { line: line_no });
         }
 
-        let parsed: ParsedEventObject =
-            serde_json::from_str(line).map_err(|_| ParseError::InvalidJson { line: line_no })?;
+        let parsed =
+            parse_event_object_json(line).map_err(|()| ParseError::InvalidJson { line: line_no })?;
 
         let title = match parsed.title {
             None => {
@@ -169,153 +172,9 @@ fn is_json_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
-struct CheckedJson;
-
-impl<'de> Deserialize<'de> for CheckedJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct CheckedJsonVisitor;
-
-        impl<'de> Visitor<'de> for CheckedJsonVisitor {
-            type Value = CheckedJson;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any valid JSON value")
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(CheckedJson)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<CheckedJson>()?.is_some() {}
-                Ok(CheckedJson)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while let Some(_k) = map.next_key::<String>()? {
-                    let _ = map.next_value::<CheckedJson>()?;
-                }
-                Ok(CheckedJson)
-            }
-        }
-
-        deserializer.deserialize_any(CheckedJsonVisitor)
-    }
-}
-
 enum FieldValue {
     Str(String),
     NonString,
-}
-
-impl<'de> Deserialize<'de> for FieldValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct FieldValueVisitor;
-
-        impl<'de> Visitor<'de> for FieldValueVisitor {
-            type Value = FieldValue;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(FieldValue::Str(v.to_string()))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(FieldValue::Str(v))
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<CheckedJson>()?.is_some() {}
-                Ok(FieldValue::NonString)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while let Some(_k) = map.next_key::<String>()? {
-                    let _ = map.next_value::<CheckedJson>()?;
-                }
-                Ok(FieldValue::NonString)
-            }
-        }
-
-        deserializer.deserialize_any(FieldValueVisitor)
-    }
 }
 
 struct ParsedEventObject {
@@ -324,40 +183,442 @@ struct ParsedEventObject {
     key: Option<FieldValue>,
 }
 
-impl<'de> Deserialize<'de> for ParsedEventObject {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ObjectVisitor;
+#[derive(Clone, Copy)]
+enum TopField {
+    Title,
+    Body,
+    Key,
+}
 
-        impl<'de> Visitor<'de> for ObjectVisitor {
-            type Value = ParsedEventObject;
+#[derive(Clone, Copy)]
+enum ContainerFrame {
+    ObjectStart,
+    ObjectNeedComma,
+    ObjectNeedKey,
+    ArrayStart,
+    ArrayNeedComma,
+    ArrayNeedValue,
+}
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
+struct IterativeJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    stack: Vec<ContainerFrame>,
+    title: Option<FieldValue>,
+    body: Option<FieldValue>,
+    key: Option<FieldValue>,
+}
+
+impl<'a> IterativeJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+            stack: Vec::new(),
+            title: None,
+            body: None,
+            key: None,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(());
+        }
+        let mut val = 0u16;
+        for b in &self.bytes[self.pos..self.pos + 4] {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            val = (val << 4) | digit;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self, capture: bool) -> Result<Option<String>, ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut out = if capture { Some(String::new()) } else { None };
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(());
             }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut title = None;
-                let mut body = None;
-                let mut key = None;
-                while let Some(field) = map.next_key::<String>()? {
-                    match field.as_str() {
-                        "title" => title = Some(map.next_value::<FieldValue>()?),
-                        "body" => body = Some(map.next_value::<FieldValue>()?),
-                        "key" => key = Some(map.next_value::<FieldValue>()?),
-                        _ => {
-                            let _ = map.next_value::<CheckedJson>()?;
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(());
+                }
+                let esc = self.bytes[self.pos];
+                match esc {
+                    b'"' | b'\\' | b'/' => {
+                        if let Some(ref mut s) = out {
+                            s.push(esc as char);
+                        }
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        if let Some(ref mut s) = out {
+                            s.push('\u{0008}');
+                        }
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        if let Some(ref mut s) = out {
+                            s.push('\u{000c}');
+                        }
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        if let Some(ref mut s) = out {
+                            s.push('\n');
+                        }
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        if let Some(ref mut s) = out {
+                            s.push('\r');
+                        }
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        if let Some(ref mut s) = out {
+                            s.push('\t');
+                        }
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 6 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err(());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10 | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or(())?;
+                            if let Some(ref mut s) = out {
+                                s.push(ch);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(());
+                        } else {
+                            let ch = char::from_u32(u32::from(code)).ok_or(())?;
+                            if let Some(ref mut s) = out {
+                                s.push(ch);
+                            }
                         }
                     }
+                    _ => return Err(()),
                 }
-                Ok(ParsedEventObject { title, body, key })
+            } else {
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c < 0x20 || c == b'"' || c == b'\\' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if let Some(ref mut s) = out {
+                    let chunk = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+                    s.push_str(chunk);
+                }
             }
         }
-
-        deserializer.deserialize_map(ObjectVisitor)
     }
+
+    fn parse_number(&mut self) -> Result<(), ()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let int_digits: usize = match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                1
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                let mut count = 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                    count += 1;
+                }
+                count
+            }
+            _ => return Err(()),
+        };
+        let mut has_frac_or_exp = false;
+        if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(());
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(());
+            }
+        }
+        if !has_frac_or_exp && int_digits > CHECK_EVENT_JSON_MAX_INT_DIGITS {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn push_container(&mut self, frame: ContainerFrame) -> Result<(), ()> {
+        if self.stack.len() >= CHECK_EVENT_JSON_MAX_DEPTH {
+            return Err(());
+        }
+        self.stack.push(frame);
+        Ok(())
+    }
+
+    fn record_top_field(&mut self, field: Option<TopField>, value: FieldValue) {
+        if let Some(f) = field {
+            match f {
+                TopField::Title => self.title = Some(value),
+                TopField::Body => self.body = Some(value),
+                TopField::Key => self.key = Some(value),
+            }
+        }
+    }
+
+    fn parse_or_push_value(&mut self, top_field: Option<TopField>) -> Result<(), ()> {
+        match self.peek() {
+            Some(b'{') => {
+                self.pos += 1;
+                self.record_top_field(top_field, FieldValue::NonString);
+                self.push_container(ContainerFrame::ObjectStart)
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.record_top_field(top_field, FieldValue::NonString);
+                self.push_container(ContainerFrame::ArrayStart)
+            }
+            Some(b'"') => {
+                let s = self.parse_string(top_field.is_some())?;
+                if let Some(val) = s {
+                    self.record_top_field(top_field, FieldValue::Str(val));
+                }
+                Ok(())
+            }
+            Some(b't') => {
+                self.parse_literal(b"true")?;
+                self.record_top_field(top_field, FieldValue::NonString);
+                Ok(())
+            }
+            Some(b'f') => {
+                self.parse_literal(b"false")?;
+                self.record_top_field(top_field, FieldValue::NonString);
+                Ok(())
+            }
+            Some(b'n') => {
+                self.parse_literal(b"null")?;
+                self.record_top_field(top_field, FieldValue::NonString);
+                Ok(())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                self.parse_number()?;
+                self.record_top_field(top_field, FieldValue::NonString);
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn run_containers(&mut self) -> Result<(), ()> {
+        while let Some(&frame) = self.stack.last() {
+            self.skip_ws();
+            match frame {
+                ContainerFrame::ObjectStart => {
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        self.stack.pop();
+                        continue;
+                    }
+                    let is_top = self.stack.len() == 1;
+                    let key_opt = self.parse_string(is_top)?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    if let Some(last) = self.stack.last_mut() {
+                        *last = ContainerFrame::ObjectNeedComma;
+                    }
+                    self.skip_ws();
+                    let top_field = if is_top {
+                        match key_opt.as_deref() {
+                            Some("title") => Some(TopField::Title),
+                            Some("body") => Some(TopField::Body),
+                            Some("key") => Some(TopField::Key),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    self.parse_or_push_value(top_field)?;
+                }
+                ContainerFrame::ObjectNeedComma => match self.peek() {
+                    Some(b'}') => {
+                        self.pos += 1;
+                        self.stack.pop();
+                    }
+                    Some(b',') => {
+                        self.pos += 1;
+                        if let Some(last) = self.stack.last_mut() {
+                            *last = ContainerFrame::ObjectNeedKey;
+                        }
+                    }
+                    _ => return Err(()),
+                },
+                ContainerFrame::ObjectNeedKey => {
+                    let is_top = self.stack.len() == 1;
+                    let key_opt = self.parse_string(is_top)?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    if let Some(last) = self.stack.last_mut() {
+                        *last = ContainerFrame::ObjectNeedComma;
+                    }
+                    self.skip_ws();
+                    let top_field = if is_top {
+                        match key_opt.as_deref() {
+                            Some("title") => Some(TopField::Title),
+                            Some("body") => Some(TopField::Body),
+                            Some("key") => Some(TopField::Key),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    self.parse_or_push_value(top_field)?;
+                }
+                ContainerFrame::ArrayStart => {
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        self.stack.pop();
+                        continue;
+                    }
+                    if let Some(last) = self.stack.last_mut() {
+                        *last = ContainerFrame::ArrayNeedComma;
+                    }
+                    self.parse_or_push_value(None)?;
+                }
+                ContainerFrame::ArrayNeedComma => match self.peek() {
+                    Some(b']') => {
+                        self.pos += 1;
+                        self.stack.pop();
+                    }
+                    Some(b',') => {
+                        self.pos += 1;
+                        if let Some(last) = self.stack.last_mut() {
+                            *last = ContainerFrame::ArrayNeedValue;
+                        }
+                    }
+                    _ => return Err(()),
+                },
+                ContainerFrame::ArrayNeedValue => {
+                    if let Some(last) = self.stack.last_mut() {
+                        *last = ContainerFrame::ArrayNeedComma;
+                    }
+                    self.parse_or_push_value(None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_non_object_json_value(input: &str) -> Result<(), ()> {
+    let mut parser = IterativeJsonParser::new(input);
+    parser.skip_ws();
+    parser.parse_or_push_value(None)?;
+    parser.run_containers()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn parse_event_object_json(input: &str) -> Result<ParsedEventObject, ()> {
+    let mut parser = IterativeJsonParser::new(input);
+    parser.skip_ws();
+    if parser.peek() != Some(b'{') {
+        return Err(());
+    }
+    parser.pos += 1;
+    parser.push_container(ContainerFrame::ObjectStart)?;
+    parser.run_containers()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(());
+    }
+    Ok(ParsedEventObject {
+        title: parser.title,
+        body: parser.body,
+        key: parser.key,
+    })
 }
 
 /// Python's `str.strip()` treats U+001C..U+001F as whitespace in addition to
@@ -722,5 +983,116 @@ mod tests {
                 field: "title"
             })
         );
+    }
+
+    #[test]
+    fn c3_nesting_depth_boundary_matches_python() {
+        let deep_150 = format!(
+            "{{\"key\":\"k-deep-150\",\"title\":\"t\",\"body\":\"b\",\"extra\":{}1{}}}\n",
+            "[".repeat(150),
+            "]".repeat(150),
+        );
+        let events_150 = parse_check_jsonl(deep_150.as_bytes()).unwrap();
+        assert_eq!(events_150.len(), 1);
+        assert_eq!(events_150[0].dedup_key, "k-deep-150");
+
+        let exact_arr = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}1{}}}\n",
+            "[".repeat(CHECK_EVENT_JSON_MAX_DEPTH - 1),
+            "]".repeat(CHECK_EVENT_JSON_MAX_DEPTH - 1),
+        );
+        assert_eq!(parse_check_jsonl(exact_arr.as_bytes()).unwrap().len(), 1);
+
+        let over_arr = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}1{}}}\n",
+            "[".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+            "]".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+        );
+        assert_eq!(
+            parse_check_jsonl(over_arr.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let exact_obj = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}1{}}}\n",
+            "{\"a\":".repeat(CHECK_EVENT_JSON_MAX_DEPTH - 1),
+            "}".repeat(CHECK_EVENT_JSON_MAX_DEPTH - 1),
+        );
+        assert_eq!(parse_check_jsonl(exact_obj.as_bytes()).unwrap().len(), 1);
+
+        let over_obj = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}1{}}}\n",
+            "{\"a\":".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+            "}".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+        );
+        assert_eq!(
+            parse_check_jsonl(over_obj.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let root_arr_ok = format!(
+            "{}1{}\n",
+            "[".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+            "]".repeat(CHECK_EVENT_JSON_MAX_DEPTH),
+        );
+        assert_eq!(
+            parse_check_jsonl(root_arr_ok.as_bytes()),
+            Err(ParseError::NotAnObject { line: 1 })
+        );
+
+        let root_arr_over = format!(
+            "{}1{}\n",
+            "[".repeat(CHECK_EVENT_JSON_MAX_DEPTH + 1),
+            "]".repeat(CHECK_EVENT_JSON_MAX_DEPTH + 1),
+        );
+        assert_eq!(
+            parse_check_jsonl(root_arr_over.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+    }
+
+    #[test]
+    fn c3_integer_digit_limit_matches_python_4300_boundary() {
+        let exact_4300 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS)
+        );
+        assert_eq!(parse_check_jsonl(exact_4300.as_bytes()).unwrap().len(), 1);
+
+        let neg_4300 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":-{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS)
+        );
+        assert_eq!(parse_check_jsonl(neg_4300.as_bytes()).unwrap().len(), 1);
+
+        let over_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(
+            parse_check_jsonl(over_4301.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let neg_over_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":-{}}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(
+            parse_check_jsonl(neg_over_4301.as_bytes()),
+            Err(ParseError::InvalidJson { line: 1 })
+        );
+
+        let frac_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}.0}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(parse_check_jsonl(frac_4301.as_bytes()).unwrap().len(), 1);
+
+        let exp_4301 = format!(
+            "{{\"title\":\"t\",\"body\":\"b\",\"extra\":{}e0}}\n",
+            "9".repeat(CHECK_EVENT_JSON_MAX_INT_DIGITS + 1)
+        );
+        assert_eq!(parse_check_jsonl(exp_4301.as_bytes()).unwrap().len(), 1);
     }
 }

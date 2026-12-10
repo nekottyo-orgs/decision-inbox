@@ -4701,6 +4701,27 @@ if 'build' in sys.argv:
             self.assertEqual(rb_py['outcome'], expected)
             self.assertEqual(rb_rs['outcome'], rb_py['outcome'])
 
+    def test_h5b_c3_nesting_depth_parity_python_and_rust(self):
+        # 150-level and max-depth (256 = root object + 255 nested) must be accepted by both engines;
+        # depth 257 (= root object + 256 nested) must be rejected by both engines.
+        for inner_depth, expected_ok in ((150, True), (255, True), (256, False)):
+            arr_line = (
+                f'{{"key":"k-arr-{inner_depth}","title":"t","body":"b","extra":'
+                + ('[' * inner_depth) + '1' + (']' * inner_depth)
+                + '}\n'
+            ).encode('utf-8')
+            obj_line = (
+                f'{{"key":"k-obj-{inner_depth}","title":"t","body":"b","extra":'
+                + ('{"a":' * inner_depth) + '1' + ('}' * inner_depth)
+                + '}\n'
+            ).encode('utf-8')
+            for kind, payload in (('array', arr_line), ('object', obj_line)):
+                with self.subTest(kind=kind, inner_depth=inner_depth):
+                    py_res = app.parse_check_jsonl(payload, engine='python')
+                    rs_res = app.parse_check_jsonl(payload, engine='rust')
+                    self.assertEqual(py_res[0], expected_ok)
+                    self.assertEqual(rs_res, py_res)
+
     def test_h10_c1_rejects_control_chars_in_check_name_and_accepts_printable_and_zs(self):
         # Both Python and Rust C1 must reject control characters while accepting printable and Unicode Zs names
         for c1_line in ('', '[core_engine]\nc1 = "rust"\nc11 = "rust"\n\n'):
@@ -5381,22 +5402,69 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
     def test_t1_check_status_data_text_cutoff_matches_python_and_rejects_contradiction(self):
         app.ensure_check_schema(self.db)
         patterns = [
-            ('no_micros', 1_700_100_000.0, '2023-11-15T02:00:00+00:00'),
-            ('single_frac', 1_700_100_000.5, '2023-11-15T02:00:00.5+00:00'),
-            ('neg_offset', 1_700_100_000.0, '2023-11-15T01:00:00.000000-05:00'),
+            ('no_micros_at_cutoff', 1_700_100_000.0, '2023-11-15T02:00:00+00:00', {'total': 4, 'ticks': 1}),
+            ('single_frac_at_cutoff', 1_700_100_000.5, '2023-11-15T02:00:00.5+00:00', {'total': 4, 'ticks': 1}),
+            ('neg_offset_in_window', 1_700_100_000.0, '2023-11-15T01:00:00.000000-05:00', {'total': 4, 'ticks': 1}),
+            ('neg_2359_space_in_window', 1_700_100_000.0, '2023-11-14 02:01:00-23:59', {'total': 4, 'ticks': 1}),
+            ('basic_format_at_cutoff', 1_700_100_000.0, '20231115T020000Z', {'total': 4, 'ticks': 1}),
+            ('1us_before_cutoff', 1_700_100_000.0, '2023-11-15T01:59:59.999999+00:00', {'total': 0, 'ticks': 0}),
+            ('pre_0001_cutoff', -62_135_596_700.0, '0001-01-01T00:00:00Z', {'total': 4, 'ticks': 1}),
         ]
-        for label, now_ts, started_at in patterns:
+        for label, now_ts, started_at, expected in patterns:
             with self.subTest(pattern=label):
                 with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
                     conn.execute('DELETE FROM check_ticks')
+                    conn.execute('DELETE FROM check_runs')
                     conn.execute(
                         "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(1, ?, ?, 'failed', 0, 0, 4, 0)",
+                        (started_at, started_at),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(1, 1, 'c1', ?, ?, 0, 'ok_silent', '', '', 4, 0)",
                         (started_at, started_at),
                     )
                 py_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='python')
                 rs_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts, engine='rust')
                 self.assertEqual(rs_status, py_status, msg=f'pattern={label}')
-                self.assertEqual(rs_status['checks_deferred_24h'], {'total': 0, 'ticks': 0}, msg=f'pattern={label}')
+                self.assertEqual(rs_status['checks_deferred_24h'], expected, msg=f'pattern={label}')
+                self.assertEqual(rs_status['events_deferred_24h'], expected['total'], msg=f'pattern={label}')
+
+        # Mixed-format rows in the same DB (different ISO formats, inside and outside 24h)
+        # must work identically without schema changes.
+        now_ts = 1_700_100_000.0  # cutoff = 2023-11-15T02:00:00Z
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            tick_cols = [r[1] for r in conn.execute('PRAGMA table_info(check_ticks)').fetchall()]
+            self.assertEqual(
+                tick_cols,
+                ['id', 'started_at', 'finished_at', 'status', 'wake_failed', 'unnotified_tasks', 'checks_deferred', 'wake_disabled'],
+            )
+            conn.execute('DELETE FROM check_ticks')
+            conn.execute('DELETE FROM check_runs')
+            mixed_rows = [
+                # (id, started_at, deferred, in_window)
+                (1, '2023-11-15T02:00:00+00:00', 2, True),          # exact cutoff
+                (2, '20231115T020000Z', 3, True),                   # basic format at cutoff
+                (3, '2023-11-14 02:01:00-23:59', 1, True),          # space + -23:59 -> 2023-11-15T02:00:00Z
+                (4, '2023-11-15T11:30:00.1234567+09:00', 4, True),  # 7 fractional digits + +09:00 -> 02:30:00Z
+                (5, '2023-11-15T01:59:59.999999Z', 5, False),       # 1us before cutoff
+                (6, '2023-11-15', 7, False),                        # date-only -> 00:00:00Z (outside)
+                (7, '2023-11-14T22:00:00-03:00', 9, False),         # 01:00:00Z (outside)
+            ]
+            for rid, ts_val, deferred, _ in mixed_rows:
+                conn.execute(
+                    "INSERT INTO check_ticks(id, started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred, wake_disabled) VALUES(?, ?, ?, 'ok', 0, 0, ?, 0)",
+                    (rid, ts_val, ts_val, deferred),
+                )
+                conn.execute(
+                    "INSERT INTO check_runs(id, tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) VALUES(?, ?, 'c1', ?, ?, 0, 'ok_silent', '', '', ?, 0)",
+                    (rid, rid, ts_val, ts_val, deferred),
+                )
+        py_mixed = app.check_status_data(self.db, limit=10, now_fn=lambda: now_ts, engine='python')
+        rs_mixed = app.check_status_data(self.db, limit=10, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(rs_mixed, py_mixed)
+        self.assertEqual(rs_mixed['checks_deferred_24h'], {'total': 10, 'ticks': 4})
+        self.assertEqual(rs_mixed['events_deferred_24h'], 10)
 
         # Genuine contradiction (in-window tick present, yet tick_summary reports smaller deferred count) must fail closed
         now_ts = 1_700_100_000.0
@@ -5429,6 +5497,70 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             }
             with self.assertRaises(app.CoreAdapterError):
                 app._invoke_core_adapter(bad_req, op='check_status_data')
+
+    def test_t2_timestamp_acceptance_parity_and_fail_closed(self):
+        # Valid formats must parse to identical epoch values on both Python and Rust
+        valid_cases = [
+            '0001-01-01T00:00:00Z',
+            '9999-12-31T23:59:59.999999Z',
+            '2026-01-02',
+            '20260102',
+            '2026-01-02T03:04:05.1234567Z',
+            '2026-01-02 03:04:05-05:30',
+            '20260102T030405+0900',
+            '2026-01-02T03.5Z',
+            '2026-01-02T03:04:05+00:00.5',
+        ]
+        for ts in valid_cases:
+            with self.subTest(valid_ts=ts):
+                py_ts = app._parse_iso_ts(ts)
+                resp = app._invoke_core_adapter({
+                    'op': 'due_info',
+                    'tick_started_ts': 0.0,
+                    'row': {
+                        'interval': 60.0,
+                        'last_started': ts,
+                        'last_actual_started_at': ts,
+                        'last_outcome': 'ok_silent',
+                    },
+                }, op='due_info')
+                self.assertTrue(resp['ok'])
+                self.assertEqual(resp['last_started_ts'], py_ts)
+
+        # Invalid/out-of-range formats must fail closed on both Python and Rust
+        invalid_cases = [
+            '2026-01-02T23:59:59+09:60',
+            '2026-01-02T23:59:59+09:00:60',
+            '2026-01-02T23:59:59+0960',
+            '2026-01-02T23:59:59+090060',
+            '9999-12-31T23:59:59-01:00',
+            '9999-12-31T23:59:58.999999-00:00:01.500000',
+            '0001-01-01T00:00:00+01:00',
+            '0001-01-01T00:00:01.000000+00:00:01.500000',
+            '0000-12-31T23:59:59Z',
+            '0000-12-31T23:59:59-01:00',
+            '10000-01-01T00:00:00Z',
+            '2026-01-02T03:04:05z',
+            '2026-01-02\n',
+            '2026-W01-1',
+            '2026-01-02Z',
+            '٢٠٢٦-٠١-٠٢',
+        ]
+        for ts in invalid_cases:
+            with self.subTest(invalid_ts=ts):
+                with self.assertRaises(ValueError):
+                    app._parse_iso_ts(ts)
+                with self.assertRaises(app.CoreAdapterError):
+                    app._invoke_core_adapter({
+                        'op': 'due_info',
+                        'tick_started_ts': 0.0,
+                        'row': {
+                            'interval': 60.0,
+                            'last_started': ts,
+                            'last_actual_started_at': ts,
+                            'last_outcome': 'ok_silent',
+                        },
+                    }, op='due_info')
 
     def test_d3_check_status_data_rejects_impossible_checks_deferred_remainder(self):
         now_ts = 1_700_100_000.0
@@ -5563,6 +5695,409 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         ):
             with self.assertRaises(app.CoreAdapterError, msg=f'expected CoreAdapterError for {op_name}'):
                 app._invoke_core_adapter(bad_req, op=op_name)
+
+    def test_must1_s1_cutoff_rounding_ties_even_and_year_9999_parity(self):
+        # 1) ties-even rounding helper must match CPython datetime.fromtimestamp / Rust round_ts_micros_ties_even
+        rounding_cases = (
+            (1_700_000_000.000_001_4, 1_700_000_000.000_001),
+            (1_776_000_000.000_001_4, 1_776_000_000.000_001),
+            (1_776_000_000.000_002_6, 1_776_000_000.000_003),
+            (0.000_000_5, 0.0),
+            (0.000_001_5, 0.000_002),
+            (-0.000_000_5, 0.0),
+            (-0.000_001_5, -0.000_002),
+            (253_402_214_399.999_97, 253_402_214_399.999_97),
+        )
+        for raw_ts, expected in rounding_cases:
+            rounded = app._round_ts_micros_ties_even(raw_ts)
+            self.assertEqual(rounded, expected, f'raw_ts={raw_ts!r}')
+
+        # 2) check_status_data parity on modern epoch values where round(ts * 1e6) diverged from trunc+frac
+        for now_ts, expected_cutoff_iso in (
+            (1_700_086_400.000_001_4, '2023-11-14T22:13:20.000001+00:00'),
+            (1_776_086_400.000_001_4, '2026-04-12T13:20:00.000001+00:00'),
+            (1_776_086_400.000_002_6, '2026-04-12T13:20:00.000003+00:00'),
+        ):
+            db_case = self.register_db(self.root / f'must1_{now_ts!r}.sqlite3')
+            app.ensure_check_schema(db_case)
+            cutoff_ts = app._parse_iso_ts(expected_cutoff_iso)
+            below_iso = app._iso_utc(cutoff_ts - 1e-6)
+            above_iso = app._iso_utc(cutoff_ts + 1e-6)
+            with contextlib.closing(sqlite3.connect(db_case)) as conn:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                        "VALUES (?, ?, 'ok', 0, 0, 2)",
+                        (below_iso, below_iso),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                        "VALUES (?, ?, 'ok', 0, 0, 3)",
+                        (expected_cutoff_iso, expected_cutoff_iso),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                        "VALUES (?, ?, 'ok', 0, 0, 4)",
+                        (above_iso, above_iso),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                        "VALUES (1, 'c1', ?, ?, 0, 'ok_silent', '', '', 5, 0)",
+                        (below_iso, below_iso),
+                    )
+                    conn.execute(
+                        "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                        "VALUES (2, 'c1', ?, ?, 0, 'ok_silent', '', '', 7, 0)",
+                        (expected_cutoff_iso, expected_cutoff_iso),
+                    )
+            py_res = app.check_status_data(db_case, now_fn=lambda t=now_ts: t, engine='python')
+            rs_res = app.check_status_data(db_case, now_fn=lambda t=now_ts: t, engine='rust')
+            self.assertEqual(py_res, rs_res, f'now_ts={now_ts!r}')
+            self.assertEqual(py_res['checks_deferred_24h'], {'total': 7, 'ticks': 2})
+            self.assertEqual(py_res['events_deferred_24h'], 7)
+
+        # 3) S1: |total_micros| > 2^53 avoids double rounding up to MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE
+        year9999_iso = '9999-12-31T23:59:59.999984Z'
+        year9999_ts = app._parse_iso_ts(year9999_iso)
+        self.assertLess(year9999_ts, app._MAX_UTC_TIMESTAMP_EXCLUSIVE)
+        due_py = app.check_due_info(
+            {
+                'interval': 60.0,
+                'last_started': year9999_iso,
+                'last_actual_started_at': year9999_iso,
+                'last_outcome': 'ok_silent',
+            },
+            year9999_ts,
+        )
+        due_rs = app._invoke_core_adapter(
+            {
+                'op': 'due_info',
+                'tick_started_ts': year9999_ts,
+                'row': {
+                    'interval': 60.0,
+                    'last_started': year9999_iso,
+                    'last_actual_started_at': year9999_iso,
+                    'last_outcome': 'ok_silent',
+                },
+            },
+            op='due_info',
+        )
+        self.assertEqual(due_rs['is_due'], due_py[0])
+        self.assertEqual(due_rs['priority_group'], due_py[1])
+        self.assertEqual(due_rs['last_started_ts'], year9999_ts)
+        self.assertEqual(due_rs['last_actual_started_at_ts'], year9999_ts)
+        db_9999 = self.register_db(self.root / 's1_9999.sqlite3')
+        app.ensure_check_schema(db_9999)
+        with contextlib.closing(sqlite3.connect(db_9999)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 1)",
+                    ('9999-12-30T23:59:59.999984Z', '9999-12-30T23:59:59.999984Z'),
+                )
+        st_py = app.check_status_data(db_9999, now_fn=lambda: year9999_ts, engine='python')
+        st_rs = app.check_status_data(db_9999, now_fn=lambda: year9999_ts, engine='rust')
+        self.assertEqual(st_py, st_rs)
+
+    def test_must2_c3_rejects_4301_digit_integers_and_accepts_4300_and_floats(self):
+        cases = (
+            ('pos_4300', '9' * 4300, True),
+            ('neg_4300', '-' + ('9' * 4300), True),
+            ('pos_4301', '9' * 4301, False),
+            ('neg_4301', '-' + ('9' * 4301), False),
+            ('frac_4301', ('9' * 4301) + '.0', True),
+            ('exp_4301', ('9' * 4301) + 'e0', True),
+        )
+        for label, num_lit, expected_ok in cases:
+            payload = f'{{"title":"t-{label}","body":"b","extra":{num_lit}}}\n'.encode('utf-8')
+            self.assertLess(len(payload), app.CHECK_STDOUT_LIMIT)
+            with self.subTest(label=label):
+                if expected_ok:
+                    ev_py = app.parse_check_jsonl(payload, engine='python')
+                    ev_rs = app.parse_check_jsonl(payload, engine='rust')
+                    self.assertEqual(ev_rs, ev_py)
+                    self.assertEqual(ev_py, (True, [('', f't-{label}', 'b')]))
+                else:
+                    self.assertEqual(app.parse_check_jsonl(payload, engine='python'), (False, None))
+                    self.assertEqual(app.parse_check_jsonl(payload, engine='rust'), (False, None))
+
+    def test_must4_s2_status_invalid_now_ts_and_corrupted_rows_fail_closed_parity(self):
+        db_bad_now = self.register_db(self.root / 'must4_bad_now.sqlite3')
+        app.ensure_check_schema(db_bad_now)
+        for bad_now in (
+            float('nan'),
+            float('inf'),
+            float('-inf'),
+            -62_135_596_801.0,
+            253_402_300_800.0,
+            253_403_300_800.0,
+        ):
+            for eng in ('python', 'rust'):
+                with self.subTest(bad_now=bad_now, eng=eng):
+                    with self.assertRaises(app.CoreAdapterError):
+                        app.check_status_data(db_bad_now, now_fn=lambda t=bad_now: t, engine=eng)
+
+        now_ts = 1_700_100_000.0
+        valid_recent_iso = app._iso_utc(now_ts - 60.0)
+        valid_old_iso = app._iso_utc(now_ts - 200_000.0)
+        db_corrupt = self.register_db(self.root / 'must4_corrupt.sqlite3')
+        app.ensure_check_schema(db_corrupt)
+        with contextlib.closing(sqlite3.connect(db_corrupt)) as conn:
+            with conn:
+                # Valid old ok tick + valid recent ok tick
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 1)",
+                    (valid_old_iso, valid_old_iso),
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 3)",
+                    (valid_recent_iso, valid_recent_iso),
+                )
+                # Corrupted ticks inside recent_ticks:
+                # 1) NULL deferred + bad started_at
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES ('not-a-ts', NULL, 'ok', 0, 0, NULL)"
+                )
+                # 2) < prefilter_date + bad started_at + non-null deferred
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES ('1999-99-99', NULL, 'ok', 0, 0, 5)"
+                )
+                # 3) >= prefilter_date + bad started_at + non-null deferred
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES ('9999-bad-ts', NULL, 'ok', 0, 0, 5)"
+                )
+                # 4) valid started_at + bad finished_at
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, 'bad-finished-at', 'ok', 0, 0, 4)",
+                    (valid_recent_iso,),
+                )
+                # 5) negative checks_deferred
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, -7)",
+                    (valid_recent_iso, valid_recent_iso),
+                )
+                # check_runs: valid + bad started_at (null & non-null) + negative events_deferred
+                conn.execute(
+                    "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                    "VALUES (1, 'c1', ?, ?, 0, 'ok_silent', '', '', 6, 0)",
+                    (valid_recent_iso, valid_recent_iso),
+                )
+                conn.execute(
+                    "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                    "VALUES (2, 'c1', 'not-a-ts', 'not-a-ts', 0, 'ok_silent', '', '', 9, 0)"
+                )
+                conn.execute(
+                    "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                    "VALUES (3, 'c1', '9999-bad', '9999-bad', 0, 'ok_silent', '', '', 5, 0)"
+                )
+                conn.execute(
+                    "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly) "
+                    "VALUES (4, 'c1', ?, ?, 0, 'ok_silent', '', '', -4, 0)",
+                    (valid_recent_iso, valid_recent_iso),
+                )
+                # checks: 1 valid overdue check + 1 check with corrupt last_started
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 0, ?, ?, ?, 'ok_silent')",
+                    (valid_recent_iso, valid_recent_iso, valid_recent_iso),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_corrupt', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 1, 'bad-last-started', 'bad-last-started', 'bad-last-started', 'ok_silent')"
+                )
+
+        for lim in (20, 1):
+            py_res = app.check_status_data(db_corrupt, limit=lim, now_fn=lambda: now_ts, engine='python')
+            rs_res = app.check_status_data(db_corrupt, limit=lim, now_fn=lambda: now_ts, engine='rust')
+            self.assertEqual(py_res, rs_res, f'limit={lim}')
+            self.assertEqual(py_res['checks_deferred_24h'], {'total': 3, 'ticks': 1})
+            self.assertEqual(py_res['events_deferred_24h'], 6)
+            self.assertEqual(py_res['max_overdue_check'], 'c_valid')
+            self.assertEqual(py_res['max_overdue_sec'], 50.0)
+            self.assertEqual(len(py_res['recent_ticks']), min(2, lim))
+
+    def test_must4_round2_checks_enabled_and_last_cols_fail_closed_parity(self):
+        now_ts = 1_700_100_000.0
+        valid_iso_60 = app._iso_utc(now_ts - 60.0)
+        valid_iso_50 = app._iso_utc(now_ts - 50.0)
+        valid_iso_40 = app._iso_utc(now_ts - 40.0)
+        valid_iso_120 = app._iso_utc(now_ts - 120.0)
+
+        # 1) Standard ensure_check_schema DB: invalid enabled & BLOB/int last_* columns
+        db_normal = self.register_db(self.root / 'must4_r2_normal.sqlite3')
+        app.ensure_check_schema(db_normal)
+        with contextlib.closing(sqlite3.connect(db_normal)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 0, 1)",
+                    (valid_iso_60, valid_iso_60),
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 1, 0, 0, 2)",
+                    (valid_iso_40, valid_iso_40),
+                )
+                # Valid enabled=1 check -> overdue = 60 - 10 = 50.0
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid_ok', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 0, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_60, valid_iso_50),
+                )
+                # Valid unrun check (NULL last_*) -> skipped cleanly
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid_unrun', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 1, ?, NULL, NULL, NULL)",
+                    (valid_iso_50,),
+                )
+                # Valid disabled check -> ignored cleanly
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_disabled', 0, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 2, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_120, valid_iso_120, valid_iso_120),
+                )
+                # Out-of-domain / wrong-type enabled values
+                for idx, bad_enabled in enumerate((2, -1, 'yes', b'\x01'), start=3):
+                    conn.execute(
+                        "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                        "VALUES (?, ?, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, ?, ?, ?, ?, 'ok_silent')",
+                        (f'c_bad_en_{idx}', bad_enabled, idx, valid_iso_120, valid_iso_120, valid_iso_120),
+                    )
+                # BLOB / int in last_* columns (enabled=1, enabled=0, and mixed NULL)
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_started', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 10, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, sqlite3.Binary(b'\xff'), valid_iso_50),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_actual', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 11, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_120, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_outcome', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 12, ?, ?, ?, ?)",
+                    (valid_iso_50, valid_iso_120, valid_iso_120, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_disabled', 0, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 13, ?, ?, ?, 'ok_silent')",
+                    (valid_iso_50, sqlite3.Binary(b'\xff'), valid_iso_120),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_blob_partial_none', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 14, ?, ?, NULL, NULL)",
+                    (valid_iso_50, sqlite3.Binary(b'\xff')),
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, command, timeout, skill, env, fault_threshold, toml_order, updated_at, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_int_started', 1, 10, '[\"scripts/ok.sh\"]', 10, 's1', '{}', 3, 15, ?, 12345, ?, 'ok_silent')",
+                    (valid_iso_50, valid_iso_120),
+                )
+
+        for lim in (20, 1):
+            py_res = app.check_status_data(db_normal, limit=lim, now_fn=lambda: now_ts, engine='python')
+            rs_res = app.check_status_data(db_normal, limit=lim, now_fn=lambda: now_ts, engine='rust')
+            self.assertEqual(py_res, rs_res, f'db_normal limit={lim}')
+            self.assertEqual(py_res['max_overdue_check'], 'c_valid_ok')
+            self.assertEqual(py_res['max_overdue_sec'], 50.0)
+            self.assertEqual(py_res['checks_deferred_24h'], {'total': 3, 'ticks': 2})
+            self.assertEqual([t['wake_disabled'] for t in py_res['recent_ticks']], [0, 1] if lim == 20 else [1])
+
+        # 2) Non-NOT-NULL / untyped checks table: enabled=NULL/1.0/'1'
+        db_nullable = self.register_db(self.root / 'must4_r2_checks_nullable.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_nullable)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE checks ("
+                    "name TEXT PRIMARY KEY, enabled, interval REAL, "
+                    "last_started, last_actual_started_at, last_outcome)"
+                )
+                conn.execute(
+                    "INSERT INTO checks(name, enabled, interval, last_started, last_actual_started_at, last_outcome) "
+                    "VALUES ('c_valid', 1, 10, ?, ?, 'ok_silent')",
+                    (valid_iso_40, valid_iso_40),
+                )
+                for name, bad_en in (('c_en_null', None), ('c_en_float', 1.0), ('c_en_str1', '1')):
+                    conn.execute(
+                        "INSERT INTO checks(name, enabled, interval, last_started, last_actual_started_at, last_outcome) "
+                        "VALUES (?, ?, 10, ?, ?, 'ok_silent')",
+                        (name, bad_en, valid_iso_120, valid_iso_120),
+                    )
+
+        py_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_null, rs_null)
+        self.assertEqual(py_null['max_overdue_check'], 'c_valid')
+        self.assertEqual(py_null['max_overdue_sec'], 30.0)
+
+    def test_must4_round2_wake_disabled_fail_closed_parity(self):
+        now_ts = 1_700_100_000.0
+        valid_iso_60 = app._iso_utc(now_ts - 60.0)
+        valid_iso_50 = app._iso_utc(now_ts - 50.0)
+        valid_iso_40 = app._iso_utc(now_ts - 40.0)
+
+        # 1) Non-NOT-NULL / untyped check_ticks table: wake_disabled=None/1.0/2/-1/'yes'/blob
+        db_nullable = self.register_db(self.root / 'must4_r2_ticks_nullable.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_nullable)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE check_ticks ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT, finished_at TEXT, "
+                    "status TEXT, wake_disabled, wake_failed INTEGER, unnotified_tasks INTEGER, checks_deferred INTEGER)"
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 0, 2)",
+                    (valid_iso_60, valid_iso_60),
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 1, 0, 0, 4)",
+                    (valid_iso_40, valid_iso_40),
+                )
+                for bad_wd, deferred in ((None, 99), (1.0, 88), (2, 77), (-1, 66), ('yes', 55), (sqlite3.Binary(b'\x01'), 44)):
+                    conn.execute(
+                        "INSERT INTO check_ticks(started_at, finished_at, status, wake_disabled, wake_failed, unnotified_tasks, checks_deferred) "
+                        "VALUES (?, ?, 'ok', ?, 0, 0, ?)",
+                        (valid_iso_50, valid_iso_50, bad_wd, deferred),
+                    )
+
+        py_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_null = app.check_status_data(db_nullable, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_null, rs_null)
+        self.assertEqual(py_null['checks_deferred_24h'], {'total': 6, 'ticks': 2})
+        self.assertEqual([t['wake_disabled'] for t in py_null['recent_ticks']], [0, 1])
+        self.assertTrue(
+            all(isinstance(t['wake_disabled'], int) and not isinstance(t['wake_disabled'], bool) for t in py_null['recent_ticks'])
+        )
+
+        # 2) Legacy check_ticks without wake_disabled column still defaults cleanly to 0
+        db_legacy = self.register_db(self.root / 'must4_r2_legacy.sqlite3')
+        with contextlib.closing(sqlite3.connect(db_legacy)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE check_ticks ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT, "
+                    "status TEXT NOT NULL, wake_failed INTEGER NOT NULL DEFAULT 0, "
+                    "unnotified_tasks INTEGER NOT NULL DEFAULT 0, checks_deferred INTEGER)"
+                )
+                conn.execute(
+                    "INSERT INTO check_ticks(started_at, finished_at, status, wake_failed, unnotified_tasks, checks_deferred) "
+                    "VALUES (?, ?, 'ok', 0, 0, 2)",
+                    (valid_iso_50, valid_iso_50),
+                )
+        py_leg = app.check_status_data(db_legacy, limit=20, now_fn=lambda: now_ts, engine='python')
+        rs_leg = app.check_status_data(db_legacy, limit=20, now_fn=lambda: now_ts, engine='rust')
+        self.assertEqual(py_leg, rs_leg)
+        self.assertEqual([t['wake_disabled'] for t in py_leg['recent_ticks']], [0])
 
 
 if __name__ == '__main__':
