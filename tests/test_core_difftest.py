@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -592,7 +591,7 @@ class CoreDifftestUnitTests(unittest.TestCase):
 
     def test_due_info_iso_quirk_case_is_gated_by_fromisoformat_probe(self):
         quirk_ts = core_difftest._ISO_QUIRK_ZERO_OFFSET_FRACTIONAL
-        real_datetime = datetime
+        real_parse_iso_ts = core_difftest.app._parse_iso_ts
 
         def _is_quirk_case(rec):
             return (
@@ -602,29 +601,26 @@ class CoreDifftestUnitTests(unittest.TestCase):
 
         self.assertTrue(core_difftest._supports_iso_timestamp('2023-11-14T22:13:20Z'))
         self.assertTrue(core_difftest._supports_iso_timestamp('2023-11-15T07:13:20+09:00'))
+        self.assertTrue(core_difftest._supports_iso_timestamp(quirk_ts))
         self.assertFalse(core_difftest._supports_iso_timestamp('not-a-timestamp'))
 
-        class _AcceptingDatetime(real_datetime):
-            @classmethod
-            def fromisoformat(cls, date_string):
-                if date_string == quirk_ts:
-                    return real_datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
-                return real_datetime.fromisoformat(date_string)
+        def _accepting_parse(value):
+            if value == quirk_ts:
+                return 1_700_000_000.0
+            return real_parse_iso_ts(value)
 
-        class _RejectingDatetime(real_datetime):
-            @classmethod
-            def fromisoformat(cls, date_string):
-                if date_string == quirk_ts:
-                    raise ValueError(f'Invalid isoformat string: {date_string!r}')
-                return real_datetime.fromisoformat(date_string)
+        def _rejecting_parse(value):
+            if value == quirk_ts:
+                raise ValueError(f'Invalid isoformat string: {value!r}')
+            return real_parse_iso_ts(value)
 
-        with mock.patch.object(core_difftest.app, 'datetime', _AcceptingDatetime):
+        with mock.patch.object(core_difftest.app, '_parse_iso_ts', side_effect=_accepting_parse):
             self.assertTrue(core_difftest._supports_iso_timestamp(quirk_ts))
             accepted = core_difftest.generate_cases(seed=848, ops=('due_info',))
 
         self.assertEqual(sum(1 for rec in accepted if _is_quirk_case(rec)), 1)
 
-        with mock.patch.object(core_difftest.app, 'datetime', _RejectingDatetime):
+        with mock.patch.object(core_difftest.app, '_parse_iso_ts', side_effect=_rejecting_parse):
             self.assertFalse(core_difftest._supports_iso_timestamp(quirk_ts))
             with tempfile.TemporaryDirectory() as tmp:
                 out_path = Path(tmp) / 'rejected.jsonl'
