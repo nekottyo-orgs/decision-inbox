@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import AppError, Store, main, make_server, pr_blockers, pr_snapshot_path, pr_status_data, request_merge, review_record_head
-from cue_tui import Desk, draw, handle_key, pr_lines
+from cue_tui import Desk, draw, handle_key, pr_lines, width
 from test_app import isolated_env, request_payload
 from test_tui import Screen
 
@@ -464,8 +465,7 @@ class TuiTests(TempCase):
         self.assertIn('3 件', lines[0][0])
         self.assertIn('merge 可 2 件', lines[0][0])
         text = '\n'.join(value for value, _ in lines)
-        self.assertIn('> #3 PR 3', text)
-        self.assertIn('止めているもの: merge 可', text)
+        self.assertRegex(text, r'> ✓ +#3  merge 可')
         self.key(curses.KEY_DOWN, curses.KEY_DOWN)
         self.assertEqual(self.desk.pr_url, pr(1)['url'])
         self.key('j', 'j', 'j')
@@ -589,7 +589,67 @@ class TuiTests(TempCase):
         screen = Screen(12, 80)
         drawn(screen, self.desk)
         self.assertGreater(self.desk.pr_scroll, 0)
-        self.assertTrue(any('> #26' in line for line in screen.output))
+        self.assertTrue(any(re.search(r'> [~✓✗] +#26\b', line) for line in screen.output))
+
+
+class ReadableTableTests(TempCase):
+    STYLES = {'blocked': 4 << 8, 'wait': 8 << 8, 'ready': 16 << 8}
+
+    def setUp(self):
+        super().setUp()
+        write_record(self.records, 'nekottyo/cue', 5, head(5))
+        self.snapshot([
+            pr(5),
+            pr(25480, title='複製データの照合手順を追加する' * 3, conflict='yes', review_decision='CHANGES_REQUESTED', priority='P1-changes'),
+            pr(7, is_draft=True, checks='FAILURE', conflict='yes'),
+            pr(9, checks='PENDING'),
+        ])
+        patcher = patch.dict(os.environ, {'CUE_PR_COLLAPSED_OWNERS': ''})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.desk = Desk(Store(self.db), pr_status=lambda: self.data())
+        self.desk.pr_styles = dict(self.STYLES)
+        handle_key(self.desk, 'g')
+
+    def rows(self, columns=100):
+        return [(value, attribute) for value, attribute in pr_lines(self.desk, columns)[0] if isinstance(attribute, list)]
+
+    def test_columns_line_up_by_display_width(self):
+        for columns in (100, 60):
+            rows = self.rows(columns)
+            self.assertTrue(rows)
+            self.assertEqual(len({sum(width(text) for text, _ in segments[:-1]) for _, segments in rows}), 1)
+            self.assertTrue(all(width(value) <= columns for value, _ in rows))
+
+    def test_only_abnormal_cells_get_a_style(self):
+        cells = {re.search(r'#\d+', value).group(): {text.strip(): style for text, style in segments} for value, segments in self.rows()}
+        ready, blocked, wait = self.STYLES['ready'], self.STYLES['blocked'], self.STYLES['wait']
+        self.assertEqual((cells['#5']['merge 可'], cells['#5']['✓']), (ready, ready))
+        for key in ('conflict', '/ CHANGES_REQUESTED', '✗'):
+            self.assertEqual(cells['#25480'][key], blocked)
+        self.assertTrue(all(style == 0 for text, style in cells['#25480'].items() if text.startswith(('#', '複製'))))
+        for key in ('CI 実行中', '~'):
+            self.assertEqual(cells['#9'][key], wait)
+
+    def test_symbols_keep_meaning_without_color(self):
+        self.desk.pr_styles = {}
+        text = '\n'.join(value for value, _ in pr_lines(self.desk, 60)[0])
+        for symbol in (r'✗ +#7\b', r'✓ +#5\b', r'~ +#9\b'):
+            self.assertRegex(text, symbol)
+
+    def test_every_group_heading_shows_its_counts_even_when_open(self):
+        text = '\n'.join(value for value, _ in pr_lines(self.desk, 100)[0])
+        self.assertIn('▾ nekottyo/cue (4 件 / merge 可 1 / ブロッカーあり 3)', text)
+
+    def test_footer_shows_the_selected_rows_full_blockers_and_title(self):
+        for _ in range(4):
+            handle_key(self.desk, 'j')
+        self.assertEqual(self.desk.selected_pr()['number'], 25480)
+        screen = Screen(24, 100)
+        drawn(screen, self.desk)
+        output = '\n'.join(screen.output)
+        self.assertIn('止めているもの: conflict / CHANGES_REQUESTED', output)
+        self.assertIn('#25480 複製データの照合手順を追加する', output)
 
 
 class CollapsedDataTests(TempCase):
@@ -643,15 +703,15 @@ class CollapseTests(TempCase):
         self.key('g', 'j', 'j', 'j', 'j')
         self.assertEqual(self.desk.pr_url, self.heading)
         self.assertNotIn(pr(1)['url'], self.desk.pr_keys())
-        self.assertNotIn('#1 PR 1', self.text())
+        self.assertNotIn('PR 1', self.text())
 
     def test_collapsed_heading_shows_counts_and_expanded_group_is_unchanged(self):
         self.key('g')
         text = self.text()
         self.assertIn('▸ nekottyo/cue (2 件 / merge 可 1 / ブロッカーあり 1)', text)
         self.assertIn('▾ assuredjp/x', text)
-        self.assertNotIn('assuredjp/x (', text)
-        self.assertIn('#3 PR 3', text)
+        self.assertIn('▾ assuredjp/x (1 件 / merge 可 0 / ブロッカーあり 1)', text)
+        self.assertIn('PR 3', text)
 
     def test_enter_on_the_heading_toggles_without_opening_a_browser(self):
         self.key('g', 'j', 'j')
@@ -659,11 +719,11 @@ class CollapseTests(TempCase):
             self.key('\n')
             self.assertEqual(self.desk.pr_url, self.heading)
             self.assertIn('▾ nekottyo/cue', self.text())
-            self.assertIn('#1 PR 1', self.text())
+            self.assertIn('PR 1', self.text())
             self.key('j')
             self.assertEqual(self.desk.pr_url, pr(1)['url'])
             self.key('k', '\n')
-            self.assertNotIn('#1 PR 1', self.text())
+            self.assertNotIn('PR 1', self.text())
         opened.assert_not_called()
 
     def test_c_collapses_the_group_of_the_selected_pr_and_moves_to_its_heading(self):
@@ -671,14 +731,14 @@ class CollapseTests(TempCase):
         self.assertEqual(self.desk.pr_url, pr(3, repo='assuredjp/x')['url'])
         self.key('c')
         self.assertEqual(self.desk.pr_url, 'group:assuredjp/x')
-        self.assertNotIn('#3 PR 3', self.text())
+        self.assertNotIn('PR 3', self.text())
         self.key('c')
-        self.assertIn('#3 PR 3', self.text())
+        self.assertIn('PR 3', self.text())
 
     def test_r_keeps_the_manual_toggle(self):
         self.key('g', 'j', 'j', '\n', 'r')
         self.assertEqual(self.desk.pr_url, self.heading)
-        self.assertIn('#1 PR 1', self.text())
+        self.assertIn('PR 1', self.text())
         self.key('r')
         self.assertIn('▾ nekottyo/cue', self.text())
 
