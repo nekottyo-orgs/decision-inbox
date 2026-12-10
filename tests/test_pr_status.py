@@ -589,7 +589,7 @@ class TuiTests(TempCase):
         screen = Screen(12, 80)
         drawn(screen, self.desk)
         self.assertGreater(self.desk.pr_scroll, 0)
-        self.assertTrue(any(re.search(r'> [~✓✗] +#26\b', line) for line in screen.output))
+        self.assertTrue(re.search(r'> [~✓✗] +#26\b', ''.join(screen.output)))
 
 
 class ReadableTableTests(TempCase):
@@ -642,6 +642,30 @@ class ReadableTableTests(TempCase):
         self.desk.merge_requested.add((row['url'], row['head_sha']))
         self.assertIn('[merge 依頼済み]', '\n'.join(value for value, _ in self.rows(100)))
         self.assertIn('[依頼]', '\n'.join(value for value, _ in self.rows(28)))
+
+    def test_selected_row_keeps_its_cell_colors(self):
+        class Recorder(Screen):
+            def addstr(self, row, column, value, attribute):
+                super().addstr(row, column, value, attribute)
+                self.cells.append((value, attribute))
+        while self.desk.selected_pr() is None or self.desk.selected_pr()['number'] != 25480:
+            handle_key(self.desk, 'j')
+        screen = Recorder(24, 100)
+        screen.cells = []
+        drawn(screen, self.desk)
+        by_text = dict(screen.cells)
+        self.assertEqual(by_text['conflict'], self.STYLES['blocked'] | curses.A_REVERSE | curses.A_BOLD)
+
+    def test_long_blockers_wrap_to_two_footer_rows_on_a_narrow_screen(self):
+        self.snapshot([pr(7, checks='FAILURE', conflict='yes', review_decision='CHANGES_REQUESTED', priority='P1-changes')])
+        handle_key(self.desk, 'r')
+        handle_key(self.desk, 'j')
+        screen = Screen(24, 60)
+        drawn(screen, self.desk)
+        output = ''.join(screen.output)
+        self.assertIn('止めているもの: conflict', output)
+        self.assertIn('CHANGES_REQUESTED', output)
+        self.assertIn('self review 記録なし', output)
 
     def test_every_group_heading_shows_its_counts_even_when_open(self):
         text = '\n'.join(value for value, _ in pr_lines(self.desk, 100)[0])

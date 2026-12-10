@@ -995,7 +995,7 @@ def draw(screen, desk):
             lines, selected = pr_lines(desk, columns - 4)
             put(0, 2, '自分の PR  ' + lines[0][0], curses.A_BOLD)
             lines = lines[1:]
-            visible = max(1, rows - 4)
+            visible = max(1, rows - 6)
             if selected is not None:
                 first, last = selected[0] - 1, selected[1] - 1
                 desk.pr_scroll = min(max(desk.pr_scroll, last + 1 - visible), first)
@@ -1004,21 +1004,26 @@ def draw(screen, desk):
             for offset, (value, attribute) in enumerate(lines[desk.pr_scroll:desk.pr_scroll + visible]):
                 # 見出しまたは PR の行を反転させる (色に頼らない)
                 inside = selected is not None and selected[0] <= desk.pr_scroll + offset <= selected[1]
-                if inside or not isinstance(attribute, list):
-                    put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
-                else:
+                if isinstance(attribute, list):
+                    # 選択中も欄ごとの色を残し、反転だけ足す
                     x = 2
                     for text, segment in attribute:
-                        put(1 + offset, x, text, segment)
+                        put(1 + offset, x, text, segment | (curses.A_REVERSE | curses.A_BOLD if inside else 0))
                         x += width(text)
+                else:
+                    put(1 + offset, 2, value, curses.A_REVERSE | curses.A_BOLD if inside else attribute)
             row = desk.selected_pr()
+            # 行ではタイトルや止めているものが切れるので、選択中の PR の全文を固定の位置に 2 行まで折り返して出す
+            wide = max(1, columns - 5)
             if row:
-                # 行ではタイトルや止めているものが切れるので、選択中の PR の全文を固定の位置に出す
-                put(rows - 3, 2, f"#{row['number']} {row['title']}", curses.A_DIM)
+                for offset, text in enumerate(wrap(f"#{row['number']} {row['title']}", wide)[:2]):
+                    put(rows - 5 + offset, 2, text, curses.A_DIM)
             if desk.mode == 'merge' and row:
-                put(rows - 2, 2, f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)", curses.A_BOLD)
+                detail = f"#{row['number']} {row['title']} の merge を窓口へ依頼しますか？ (y: 依頼 / それ以外: 取り消し)"
             else:
-                put(rows - 2, 2, desk.pr_message or (row and '止めているもの: ' + (' / '.join(row['blockers']) or 'なし (merge 可)')) or '', curses.A_BOLD)
+                detail = desk.pr_message or (row and '止めているもの: ' + (' / '.join(row['blockers']) or 'なし (merge 可)')) or ''
+            for offset, text in enumerate(wrap(detail, wide)[:2]):
+                put(rows - 3 + offset, 2, text, curses.A_BOLD)
             put(rows - 1, 2, '↑↓ / j k 選択 / Enter・o ブラウザで開く (見出しは開閉) / c 開閉 / M merge 依頼 / r 再読込 / b 戻る')
         elif desk.mode == 'links':
             put(1, 2, '関連リンク・ファイルを開く', curses.A_BOLD)
