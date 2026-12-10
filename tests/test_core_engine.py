@@ -2762,6 +2762,172 @@ elif op == 'finalize_tick':
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='t-done'").fetchone()[0], 0)
 
+    def test_j5b_wake_prepare_timeout_after_spending_sufficient_budget_counts_failure(self):
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        clock = FakeClock(mono=100.0)
+        failed_out, reasons_out = set(), []
+
+        def timeout_after_full_budget(payload, **kw):
+            self.assertEqual(payload.get('op'), 'wake_prepare')
+            self.assertGreater(kw['timeout'], 0.0)
+            clock.advance(5.0)  # 十分な予算で起動した後、残予算を使い切って timeout
+            raise app.CoreAdapterTimeoutError('wake_prepare hung with budget')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=timeout_after_full_budget):
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=clock.monotonic,
+                pass_budget=5.0,
+                delivery_enabled=True,
+                failed_ids_out=failed_out,
+                failure_reasons_out=reasons_out,
+                engine='rust',
+            )
+        self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
+        self.assertEqual(failed_out, {'__wake_prepare__'})
+        self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
+
+    def test_j5c_wake_prepare_timeout_with_tiny_budget_is_not_counted(self):
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        clock = FakeClock(mono=100.0)
+        failed_out, reasons_out = set(), []
+
+        def timeout_after_tiny_budget(payload, **kw):
+            self.assertEqual(payload.get('op'), 'wake_prepare')
+            self.assertLessEqual(kw['timeout'], app.CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC)
+            clock.advance(kw['timeout'])
+            raise app.CoreAdapterTimeoutError('wake_prepare cutoff')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=timeout_after_tiny_budget), \
+                mock.patch.object(app.time, 'monotonic', side_effect=clock.monotonic):
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=clock.monotonic,
+                pass_budget=app.CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC,
+                delivery_enabled=True,
+                failed_ids_out=failed_out,
+                failure_reasons_out=reasons_out,
+                engine='rust',
+            )
+        self.assertEqual(res, (set(), True, 0))
+        self.assertEqual(failed_out, set())
+        self.assertEqual(reasons_out, [])
+
+    def test_j5d_wake_prepare_failure_survives_recovery_contention(self):
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('t-todo', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('t-todo', 'c1', 'event', 'k-todo', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        orig_db = app._check_db
+
+        @contextlib.contextmanager
+        def contended_recovery(dbp, *, busy_timeout_ms=5000):
+            with orig_db(dbp, busy_timeout_ms=busy_timeout_ms) as conn:
+                class Spy:
+                    def execute(self, sql, params=()):
+                        if 'UPDATE check_tasks' in sql:
+                            raise sqlite3.OperationalError('database is locked')
+                        return conn.execute(sql, params)
+
+                    def __getattr__(self, item):
+                        return getattr(conn, item)
+
+                yield Spy()
+
+        failed_out, reasons_out = set(), []
+        with mock.patch.object(app, '_check_db', side_effect=contended_recovery), \
+                mock.patch.object(app, '_invoke_core_adapter', side_effect=app.CoreAdapterError('wake_prepare failed')):
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=FakeClock(mono=100.0).monotonic,
+                pass_budget=5.0,
+                delivery_enabled=True,
+                stop_on_db_contention=True,
+                failed_ids_out=failed_out,
+                failure_reasons_out=reasons_out,
+                engine='rust',
+            )
+        self.assertEqual(res, ({'__wake_prepare__'}, True, 0))
+        self.assertEqual(failed_out, {'__wake_prepare__'})
+        self.assertTrue(any('wake_prepare:' in r for r in reasons_out))
+
+    def test_j5e_wake_prepare_skip_excludes_failure_sentinel_ids(self):
+        app.ensure_check_schema(self.db)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('__wake_prepare__', 't', 'r', '', '', '', '', 'todo', NULL, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:00+00:00', '', 'monitor', 'd')"
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('__wake_prepare__', 'c1', 'event', 'k-sentinel', 's1', 1, NULL, NULL, '2023-11-14T22:00:00+00:00')"
+            )
+        captured = {}
+
+        def fake_adapter(payload, **kw):
+            op = payload.get('op')
+            if op == 'wake_prepare':
+                captured['skip'] = list(payload['skip_task_ids'])
+                captured['row_ids'] = [r['task_id'] for r in payload['rows']]
+                candidates = []
+                for r in payload['rows']:
+                    if not r['needs_wake'] or r['task_id'] in payload['skip_task_ids']:
+                        continue
+                    candidates.append({
+                        'task_id': r['task_id'], 'check_name': r['check_name'], 'kind': r['kind'],
+                        'dedup_key': r['dedup_key'], 'skill': r['skill'],
+                        'created_at': r['created_at'], 'last_wake_attempt_at': r['last_wake_attempt_at'],
+                    })
+                return {
+                    'ok': True, 'op': 'wake_prepare', 'recovery': {'task_ids': [], 'items': [], 'sets_notified_at': False},
+                    'candidates': candidates,
+                }
+            if op == 'wake_evaluate_pass':
+                return {
+                    'ok': True, 'op': 'wake_evaluate_pass',
+                    'failed_task_ids': [], 'truncated': False, 'attempted_count': 1,
+                }
+            self.fail(f'unexpected adapter op: {op}')
+
+        with mock.patch.object(app, '_invoke_core_adapter', side_effect=fake_adapter):
+            res = app.run_wake_pass(
+                self.db,
+                now_iso_fn=lambda: '2023-11-14T22:00:05+00:00',
+                mono_fn=FakeClock(mono=100.0).monotonic,
+                skip_task_ids={'__wake_prepare__', '__wake_evaluate_pass__'},
+                pass_budget=20.0,
+                delivery_enabled=True,
+                deliver_fn=lambda candidate, timeout: (True, ''),
+                engine='rust',
+            )
+        self.assertIn('__wake_prepare__', captured['row_ids'])
+        self.assertEqual(captured['skip'], [])
+        self.assertEqual(res, (set(), False, 1))
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(
+                conn.execute("SELECT needs_wake FROM check_tasks WHERE task_id='__wake_prepare__'").fetchone()[0],
+                0,
+            )
+
     def test_j9_wake_evaluate_pass_and_prune_timeout_with_remaining_budget_fail_closed(self):
         app.ensure_check_schema(self.db)
         cutoff_ts = 1_700_000_000.0
