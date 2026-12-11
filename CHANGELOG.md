@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.0.30](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.29...v0.0.30) - 2026-12-11
+
+- Host / Origin のホスト名比較を大小文字非依存にする by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/135
+- chore(deps): bump actions/setup-node from 7.1.0 to 7.2.0 by @dependabot[bot] in https://github.com/nekottyo-orgs/decision-inbox/pull/148
+- chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.18 (combined #149+#150) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/151
+
 ## [v0.0.29](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.28...v0.0.29) - 2026-12-10
 
 - fix: wake_prepare 失敗計上の残エッジ 3 件 (timeout 分類・記録順序・番兵 skip 除外) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/142
