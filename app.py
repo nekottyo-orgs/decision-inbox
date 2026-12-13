@@ -5043,15 +5043,23 @@ def check_event_keys(db_path, check_name, keys, *, engine='python'):
         if not _table_exists(connection, 'check_tasks'):
             return []
         # 完了後も照合するため、起票時に確定した行をタスクの lane によらず読む。
-        confirmed = []
-        for key in dict.fromkeys(keys):
-            row = connection.execute(
-                "SELECT 1 FROM check_tasks WHERE check_name=? AND kind='event' AND dedup_key=? LIMIT 1",
-                (check_name, key),
-            ).fetchone()
-            if row is not None:
-                confirmed.append(key)
-        return confirmed
+        # Rust 経路と同じく 500 件ずつまとめて照合し、入力順 (重複は初出のみ) を保って返す。
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return []
+        matched = set()
+        for start in range(0, len(unique_keys), 500):
+            chunk = unique_keys[start:start + 500]
+            marks = ','.join('?' * len(chunk))
+            matched.update(
+                row['dedup_key']
+                for row in connection.execute(
+                    f'''SELECT DISTINCT dedup_key FROM check_tasks
+                        WHERE check_name=? AND kind='event' AND dedup_key IN ({marks})''',
+                    (check_name, *chunk),
+                )
+            )
+        return [key for key in unique_keys if key in matched]
 
 
 def _latest_check_runs(connection):
