@@ -166,7 +166,11 @@ class FakeClock:
 class CheckRunnerTests(StoreTestCase):
     def _db_invariant_options(self):
         # check_tasks のみを直接 INSERT して CLI の --db 指定検査を行うテストは親 tasks 行を作らない
-        if self._testMethodName == 'test_event_key_lookup_requires_explicit_db':
+        if self._testMethodName in {
+            'test_event_key_lookup_requires_explicit_db',
+            'test_event_key_lookup_batches_large_key_sets_in_input_order',
+            'test_event_key_lookup_uses_only_the_explicit_db',
+        }:
             return {'ignore_orphan_check_tasks': True}
         return {}
 
@@ -1441,6 +1445,106 @@ for key in keys:
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stdout, '')
         self.assertIn('--db', json.loads(result.stderr)['error'])
+
+    def test_event_key_lookup_matches_done_task_only_for_the_requested_check(self):
+        ensure_check_schema(self.db)
+        store = Store(self.db)
+        task = store.add_task({'id': 'done-task', 'title': 'done task', 'kind': 'monitor', 'done_when': 'w'})
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES(?, 'sample', 'event', 'done-key', 's', '')""", (task['id'],))
+        store.reconcile_lane('done-task', 'done')
+        before = self.query_all('SELECT task_id, check_name, kind, dedup_key FROM check_tasks ORDER BY task_id')
+
+        def lookup(name):
+            result = self.cli('check', 'event-keys', f'--check={name}', stdin='["done-key","missing-key"]')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        # done のタスクでも check_tasks に残っているキーは起票済みとして返す
+        self.assertEqual(lookup('sample'), ['done-key'])
+        # 同じ dedup_key でも対象の check 名が違えば返さない
+        self.assertEqual(lookup('other'), [])
+        # 照合は読み取り専用で、タスクの lane も check_tasks も変えない
+        self.assertEqual(self.query_one("SELECT lane FROM tasks WHERE id='done-task'")['lane'], 'done')
+        self.assertEqual(
+            self.query_all('SELECT task_id, check_name, kind, dedup_key FROM check_tasks ORDER BY task_id'),
+            before,
+        )
+
+    def test_event_key_lookup_batches_large_key_sets_in_input_order(self):
+        ensure_check_schema(self.db)
+        keys = [f'k{i:04d}' for i in range(1200)]
+        present = {'k0000', 'k0499', 'k0500', 'k0999', 'k1199'}
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany(
+                """INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                   VALUES(?, 'sample', 'event', ?, 's', '')""",
+                [(f'task-{key}', key) for key in present],
+            )
+            # 対象外の check にある同じ形式のキーは混ぜない
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('task-other', 'other', 'event', 'k0600', 's', '')""")
+        result = self.cli('check', 'event-keys', '--check=sample', stdin=json.dumps(keys + ['k0500']))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [key for key in keys if key in present])
+
+    def test_event_key_lookup_uses_only_the_explicit_db(self):
+        other = self.root / 'other-lookup.sqlite3'
+        ensure_check_schema(self.db)
+        ensure_check_schema(other)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('task-default', 'sample', 'event', 'k-default', 's', '')""")
+        with contextlib.closing(sqlite3.connect(other)) as conn, conn:
+            conn.execute("""INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, created_at)
+                            VALUES('task-other', 'sample', 'event', 'k-other', 's', '')""")
+        keys = '["k-default","k-other"]'
+
+        default_result = self.cli('check', 'event-keys', '--check=sample', stdin=keys)
+        self.assertEqual(default_result.returncode, 0, default_result.stderr)
+        self.assertEqual(json.loads(default_result.stdout), ['k-default'])
+
+        other_result = self.cli('check', 'event-keys', '--check=sample', db=other, stdin=keys)
+        self.assertEqual(other_result.returncode, 0, other_result.stderr)
+        self.assertEqual(json.loads(other_result.stdout), ['k-other'])
+
+        # 環境変数の既定 DB にキーがあっても、--db の DB だけを照合する
+        env_result = self.cli(
+            'check', 'event-keys', '--check=sample', db=other, stdin=keys,
+            env_extra={'DECISION_INBOX_DB': str(self.db)},
+        )
+        self.assertEqual(env_result.returncode, 0, env_result.stderr)
+        self.assertEqual(json.loads(env_result.stdout), ['k-other'])
+
+    def test_event_key_lookup_missing_db_or_table_returns_empty_without_writing(self):
+        missing = self.root / 'missing-lookup.sqlite3'
+        missing_result = self.cli('check', 'event-keys', '--check=sample', db=missing, stdin='["k"]')
+        self.assertEqual(missing_result.returncode, 0, missing_result.stderr)
+        self.assertEqual(json.loads(missing_result.stdout), [])
+        self.assertFalse(missing.exists())
+
+        empty = self.root / 'empty-lookup.sqlite3'
+        with contextlib.closing(sqlite3.connect(empty)):
+            pass
+        empty_result = self.cli('check', 'event-keys', '--check=sample', db=empty, stdin='["k"]')
+        self.assertEqual(empty_result.returncode, 0, empty_result.stderr)
+        self.assertEqual(json.loads(empty_result.stdout), [])
+        with contextlib.closing(sqlite3.connect(empty)) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertNotIn('check_tasks', tables)
+
+        self.assertEqual(json.loads(self.cli('check', 'event-keys', '--check=sample', db=empty, stdin='[]').stdout), [])
+
+    def test_event_key_lookup_corrupt_db_fails_closed(self):
+        corrupt = self.root / 'corrupt-lookup.sqlite3'
+        corrupt.write_bytes(b'not a sqlite database')
+        before = corrupt.read_bytes()
+        result = self.cli('check', 'event-keys', '--check=sample', db=corrupt, stdin='["k"]')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('error', json.loads(result.stderr))
+        self.assertEqual(corrupt.read_bytes(), before)
 
     def test_dedup_boundaries_and_20_cap_does_not_consume_suppressed(self):
         # 25 件出す script (k0..k24)
