@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app as app_module
 from app import (
     CHECK_FAULT_SKILL,
     CheckConfigError,
@@ -3000,6 +3001,71 @@ for key in keys:
         self.assertIn('error', body_c)
         self.assertIn('failed to finalize check tick', err_buf_c.getvalue())
         self.assertLess(elapsed_c, 1.5, f'finalize under DB lock must not wait 5s, took {elapsed_c:.2f}s')
+
+    def test_prune_budget_allocation_defaults_are_explicit(self):
+        # 配分定数そのものを固定する。ここを変えると prune の既定挙動が変わる。
+        self.assertEqual(app_module.CHECK_PRUNE_RUNS_BUDGET_RATIO, 1.0)
+        self.assertEqual(app_module.CHECK_PRUNE_TICKS_BUDGET_RATIO, 1.0)
+        self.assertEqual(app_module.CHECK_PRUNE_FINALIZE_RESERVE_SEC, 0.0)
+
+        clock = FakeClock(mono=100.0)
+        budget = app_module._PruneBudget(105.0, clock.monotonic)
+        self.assertEqual(budget.deadline, 105.0)
+        self.assertEqual(budget.work_deadline, 105.0)
+        self.assertEqual(budget.runs_deadline, 105.0)
+        self.assertEqual(budget.start_ticks(clock.monotonic), 105.0)
+        # 既定では runs / ticks とも全体 deadline を共有する (従来挙動)
+        self.assertAlmostEqual(budget.remaining(budget.ticks_deadline, clock.monotonic), 5.0, delta=0.1)
+        clock.advance(5.0)
+        self.assertEqual(budget.remaining(budget.ticks_deadline, clock.monotonic), 0.0)
+        clock.advance(1.0)
+        self.assertLess(budget.remaining(budget.ticks_deadline, clock.monotonic), 0.0)
+        self.assertIsNone(budget.batch_busy_ms(budget.ticks_deadline, 5000, clock.monotonic))
+
+        # deadline=None は無期限。残り予算が尽きたら batch を開始しない。
+        unbounded = app_module._PruneBudget(None, clock.monotonic)
+        self.assertIsNone(unbounded.work_deadline)
+        self.assertIsNone(unbounded.runs_deadline)
+        self.assertIsNone(unbounded.start_ticks(clock.monotonic))
+        self.assertIsNone(unbounded.remaining(None, clock.monotonic))
+        self.assertEqual(unbounded.batch_busy_ms(None, 5000, clock.monotonic), 5000)
+
+        # start_ticks 後の最初の ticks バッチでは時計を再取得せず、開始時刻を再利用する
+        calls = [0]
+
+        def counting_mono():
+            calls[0] += 1
+            return 100.0 if calls[0] <= 2 else 200.0
+
+        b_phase = app_module._PruneBudget(105.0, counting_mono)
+        self.assertIsNotNone(b_phase.batch_busy_ms(b_phase.runs_deadline, 5000, counting_mono))
+        self.assertEqual(calls[0], 1)
+        b_phase.start_ticks(counting_mono)
+        self.assertIsNotNone(b_phase.batch_busy_ms(b_phase.ticks_deadline, 5000, counting_mono))
+        self.assertEqual(calls[0], 2)
+        self.assertIsNone(b_phase.batch_busy_ms(b_phase.ticks_deadline, 5000, counting_mono))
+        self.assertEqual(calls[0], 3)
+
+    def test_prune_budget_phase_deadline_and_finalize_reserve(self):
+        # フェーズ上限は開始時点の残り作業予算に対する比率で計算する。
+        self.assertEqual(app_module._prune_phase_deadline(100.0, 40.0, 0.25), 55.0)
+        self.assertEqual(app_module._prune_phase_deadline(100.0, 40.0, 0.0), 40.0)
+        self.assertEqual(app_module._prune_phase_deadline(100.0, 40.0, 1.0), 100.0)
+        self.assertEqual(app_module._prune_phase_deadline(100.0, 120.0, 1.0), 120.0)
+        self.assertEqual(app_module._prune_phase_deadline(100.0, 40.0, 2.0), 100.0)
+        self.assertIsNone(app_module._prune_phase_deadline(None, 40.0, 1.0))
+
+        # finalize reserve は全体 deadline から先に確保し、runs / ticks の上限もその内側になる。
+        with mock.patch.object(app_module, 'CHECK_PRUNE_FINALIZE_RESERVE_SEC', 2.5), \
+                mock.patch.object(app_module, 'CHECK_PRUNE_RUNS_BUDGET_RATIO', 0.5), \
+                mock.patch.object(app_module, 'CHECK_PRUNE_TICKS_BUDGET_RATIO', 0.25):
+            clock = FakeClock(mono=10.0)
+            budget = app_module._PruneBudget(110.0, clock.monotonic)
+            self.assertEqual(budget.work_deadline, 107.5)
+            self.assertEqual(budget.runs_deadline, 58.75)  # 10 + (107.5-10)*0.5
+            clock.advance(20.0)
+            self.assertEqual(budget.start_ticks(clock.monotonic), 49.375)  # 30 + (107.5-30)*0.25
+            self.assertLessEqual(budget.ticks_deadline, budget.work_deadline)
 
     def test_prune_preserves_parent_tick_of_retained_runs_until_runs_expire(self):
         self.commit_config(
