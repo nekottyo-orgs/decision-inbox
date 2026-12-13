@@ -586,6 +586,46 @@ theorem mirror_budget_zero_when_exhausted (now endWorkDeadline configuredBusy : 
   unfold cappedMirrorBusy
   omega
 
+/-- prune の finalize 予約後の作業期限。予約は全体 deadline から先に確保する。 -/
+def pruneWorkDeadline (deadline finalizeReserve : Nat) : Nat :=
+  deadline - finalizeReserve
+
+theorem pruneWorkDeadline_le_deadline (deadline finalizeReserve : Nat) :
+    pruneWorkDeadline deadline finalizeReserve ≤ deadline :=
+  Nat.sub_le _ _
+
+/-- runs / ticks 各フェーズの上限。phaseStart 時点の残り作業時間に対する percent%
+    (100 で全体) を上限とする。既定の 100 は従来どおり全体 deadline まで使う。 -/
+def prunePhaseDeadline (workDeadline phaseStart percent : Nat) : Nat :=
+  phaseStart + (workDeadline - phaseStart) * percent / 100
+
+theorem prunePhaseDeadline_ge_start (workDeadline phaseStart percent : Nat) :
+    phaseStart ≤ prunePhaseDeadline workDeadline phaseStart percent :=
+  Nat.le_add_right _ _
+
+/-- 配分率が 100% 以下で、フェーズ開始が作業期限以内なら、フェーズ上限は作業期限を超えない。
+    すなわち runs / ticks のどちらも finalize 予約を侵食しない。 -/
+theorem prunePhaseDeadline_le_workDeadline (workDeadline phaseStart percent : Nat)
+    (hStart : phaseStart ≤ workDeadline) (hPercent : percent ≤ 100) :
+    prunePhaseDeadline workDeadline phaseStart percent ≤ workDeadline := by
+  unfold prunePhaseDeadline
+  have hMul : (workDeadline - phaseStart) * percent ≤ (workDeadline - phaseStart) * 100 :=
+    Nat.mul_le_mul_left _ hPercent
+  have hDiv : (workDeadline - phaseStart) * percent / 100 ≤ workDeadline - phaseStart := by
+    calc
+      (workDeadline - phaseStart) * percent / 100
+          ≤ ((workDeadline - phaseStart) * 100) / 100 := Nat.div_le_div_right hMul
+      _ = workDeadline - phaseStart := Nat.mul_div_cancel _ (by decide : 0 < 100)
+  omega
+
+/-- 残り作業時間が無い (workDeadline ≤ phaseStart) フェーズの上限は開始時刻のまま。 -/
+theorem prunePhaseDeadline_eq_start_when_exhausted (workDeadline phaseStart percent : Nat)
+    (hPast : workDeadline ≤ phaseStart) :
+    prunePhaseDeadline workDeadline phaseStart percent = phaseStart := by
+  unfold prunePhaseDeadline
+  rw [Nat.sub_eq_zero_of_le hPast]
+  simp
+
 -- 具体的なトレース検証 (#guard)
 #guard (do
   let init : CheckState := ⟨none, none, none, 0⟩
@@ -664,6 +704,12 @@ theorem mirror_budget_zero_when_exhausted (now endWorkDeadline configuredBusy : 
   -- mirror 同期の busy timeout は endWorkDeadline (238s) で cap され、超過時は 0
   guard (cappedMirrorBusy 237000 b.endWorkDeadline 5000 == 1000)
   guard (cappedMirrorBusy 238500 b.endWorkDeadline 5000 == 0)
+  -- prune 予算配分: finalize 予約を除いた作業期限と runs/ticks の既定上限 (100% = 作業期限全体)
+  guard (pruneWorkDeadline 238000 0 == 238000)
+  guard (pruneWorkDeadline 238000 2000 == 236000)
+  guard (prunePhaseDeadline 238000 230000 100 == 238000)
+  guard (prunePhaseDeadline 238000 230000 50 == 234000)
+  guard (prunePhaseDeadline 238000 238000 100 == 238000)
   pure true) == some true
 
 

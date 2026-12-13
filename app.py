@@ -613,6 +613,13 @@ CHECK_EVENT_CAP = 20
 CHECK_EVENT_JSON_MAX_DEPTH = 256
 CHECK_RETENTION_DAYS = 30
 CHECK_PRUNE_BATCH = 200
+# prune の予算配分。runs / ticks はフェーズ開始時の残り作業予算に対する比率を上限にする
+# (1.0 で全体、0.0 でそのフェーズを実行しない)。finalize reserve は prune 後に呼び出し側が
+# finalize できるよう全体 deadline から先に確保する。run_check_tick は既に end_work_deadline
+# から finalize reserve を除いて渡すため、prune 内の追加予約は既定で 0。
+CHECK_PRUNE_RUNS_BUDGET_RATIO = 1.0
+CHECK_PRUNE_TICKS_BUDGET_RATIO = 1.0
+CHECK_PRUNE_FINALIZE_RESERVE_SEC = 0.0
 CHECK_FAULT_SKILL = 'check-fault'
 CHECK_KEY_RE = re.compile(r'^[A-Za-z0-9._/-]{1,200}$')
 CHECK_SUCCESS_OUTCOMES = ('ok_silent', 'fired', 'suppressed', 'mixed')
@@ -4217,6 +4224,83 @@ def _commit_check_run_with_retry(
                 raise
 
 
+def _prune_work_deadline(deadline):
+    """prune の作業期限。全体 deadline から finalize 用 reserve を先に確保する。"""
+    if deadline is None:
+        return None
+    return deadline - max(0.0, CHECK_PRUNE_FINALIZE_RESERVE_SEC)
+
+
+def _prune_phase_deadline(work_deadline, phase_start, ratio):
+    """フェーズ開始時の残り作業予算に比率を掛けた上限を返す。ratio=1.0 で全体まで。"""
+    if work_deadline is None:
+        return None
+    remaining = max(0.0, work_deadline - phase_start)
+    return phase_start + remaining * min(1.0, max(0.0, ratio))
+
+
+class _PruneBudget:
+    """prune の全体 deadline と runs / ticks 各フェーズの上限を一箇所で決める。
+
+    配分ルールはモジュール定数 (CHECK_PRUNE_*_BUDGET_RATIO / FINALIZE_RESERVE_SEC) に宣言し、
+    このクラスはその計算と残り予算の判定だけを担当する。"""
+
+    __slots__ = (
+        'deadline', 'work_deadline', 'real_deadline',
+        'runs_deadline', 'ticks_deadline', '_first_mono',
+    )
+
+    def __init__(self, deadline, mono_fn):
+        self.deadline = deadline
+        self.work_deadline = _prune_work_deadline(deadline)
+        self.ticks_deadline = None
+        if self.work_deadline is None:
+            self.real_deadline = None
+            self.runs_deadline = None
+            self._first_mono = None
+            return
+        self._first_mono = mono_fn()
+        self.real_deadline = time.monotonic() + max(0.0, self.work_deadline - self._first_mono)
+        self.runs_deadline = _prune_phase_deadline(
+            self.work_deadline, self._first_mono, CHECK_PRUNE_RUNS_BUDGET_RATIO,
+        )
+
+    def start_ticks(self, mono_fn=time.monotonic):
+        """ticks フェーズ開始時点の残り予算から ticks の上限を決める。"""
+        if self.work_deadline is None:
+            self._first_mono = None
+            self.ticks_deadline = None
+            return None
+        phase_start = mono_fn()
+        self._first_mono = phase_start
+        self.ticks_deadline = _prune_phase_deadline(
+            self.work_deadline, phase_start, CHECK_PRUNE_TICKS_BUDGET_RATIO,
+        )
+        return self.ticks_deadline
+
+    def _now(self, mono_fn):
+        # フェーズ開始直後の最初のバッチだけは開始時と同じ時刻を使い、時計の二重読みを避ける。
+        if self._first_mono is not None:
+            now = self._first_mono
+            self._first_mono = None
+            return now
+        return mono_fn()
+
+    def remaining(self, phase_deadline, mono_fn=time.monotonic):
+        if phase_deadline is None:
+            return None
+        now = self._now(mono_fn)
+        return min(phase_deadline - now, self.real_deadline - time.monotonic())
+
+    def batch_busy_ms(self, phase_deadline, busy_timeout_ms, mono_fn=time.monotonic):
+        if phase_deadline is None:
+            return max(0, int(busy_timeout_ms))
+        remaining = self.remaining(phase_deadline, mono_fn)
+        if remaining <= 0:
+            return None
+        return min(max(0, int(busy_timeout_ms)), int(remaining * 1000))
+
+
 def prune_check_history(
     db_path, current_tick_id, cutoff_iso, *,
     batch_size=CHECK_PRUNE_BATCH, deadline=None, mono_fn=time.monotonic,
@@ -4225,32 +4309,13 @@ def prune_check_history(
 ):
     """30 日を超えた check_runs / check_run_events / check_ticks を小さいバッチに分けて削除する。
     deadline が指定されている場合は残り budget 内のバッチのみ実行し、DB 待ちも残り budget 内に抑え、
-    保持される run を持つ親 tick は削除しない。"""
+    保持される run を持つ親 tick は削除しない。
+
+    runs / ticks の予算は _PruneBudget が明示的な配分 (全体 deadline、フェーズ上限、
+    finalize reserve) に従って決める。"""
     _validate_core_engine_arg(engine)
-    real_deadline = None
-    first_mono = None
-    if deadline is not None:
-        first_mono = mono_fn()
-        real_deadline = time.monotonic() + max(0.0, deadline - first_mono)
-
-    def _batch_busy_ms():
-        nonlocal first_mono
-        if deadline is None:
-            return max(0, int(busy_timeout_ms))
-        if first_mono is not None:
-            now_m = first_mono
-            first_mono = None
-        else:
-            now_m = mono_fn()
-        rem = min(deadline - now_m, real_deadline - time.monotonic())
-        if rem <= 0:
-            return None
-        return min(max(0, int(busy_timeout_ms)), int(rem * 1000))
-
-    def _remaining_deadline_sec():
-        if deadline is None:
-            return None
-        return min(deadline - mono_fn(), real_deadline - time.monotonic())
+    budget = _PruneBudget(deadline, mono_fn)
+    runs_deadline = budget.runs_deadline
 
     def _validate_prune_ids(raw_ids, allowed_ids, field_name):
         ids = []
@@ -4271,7 +4336,7 @@ def prune_check_history(
         return ids
 
     while True:
-        batch_busy_ms = _batch_busy_ms()
+        batch_busy_ms = budget.batch_busy_ms(runs_deadline, busy_timeout_ms, mono_fn)
         if batch_busy_ms is None:
             return False
         try:
@@ -4285,7 +4350,7 @@ def prune_check_history(
                             (cutoff_iso, batch_size),
                         )
                     ]
-                    rem = _remaining_deadline_sec()
+                    rem = budget.remaining(runs_deadline, mono_fn)
                     if rem is not None and rem <= 0:
                         return False
                     try:
@@ -4302,14 +4367,14 @@ def prune_check_history(
                             timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
                         )
                     except CoreAdapterTimeoutError:
-                        if deadline is not None and _remaining_deadline_sec() <= 0:
+                        if runs_deadline is not None and budget.remaining(runs_deadline, mono_fn) <= 0:
                             return False
                         raise
                     raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
                     run_ids = _validate_prune_ids(raw_run_ids, {row['id'] for row in runs_snapshot}, 'run_ids')
                     if runs_snapshot and not run_ids:
                         raise CoreAdapterError('select_prune_targets returned empty run_ids for non-empty snapshot')
-                    rem_after = _remaining_deadline_sec()
+                    rem_after = budget.remaining(runs_deadline, mono_fn)
                     if rem_after is not None and rem_after <= 0:
                         return False
                 else:
@@ -4326,12 +4391,13 @@ def prune_check_history(
                 connection.execute(f'DELETE FROM check_run_events WHERE run_id IN ({marks})', run_ids)
                 connection.execute(f'DELETE FROM check_runs WHERE id IN ({marks})', run_ids)
         except sqlite3.Error as db_error:
-            if deadline is not None and _is_sqlite_retryable_contention(db_error):
+            if runs_deadline is not None and _is_sqlite_retryable_contention(db_error):
                 return False
             raise
 
+    ticks_deadline = budget.start_ticks(mono_fn)
     while True:
-        batch_busy_ms = _batch_busy_ms()
+        batch_busy_ms = budget.batch_busy_ms(ticks_deadline, busy_timeout_ms, mono_fn)
         if batch_busy_ms is None:
             return False
         try:
@@ -4350,7 +4416,7 @@ def prune_check_history(
                             (cutoff_iso, current_tick_id, batch_size),
                         )
                     ]
-                    rem = _remaining_deadline_sec()
+                    rem = budget.remaining(ticks_deadline, mono_fn)
                     if rem is not None and rem <= 0:
                         return False
                     try:
@@ -4367,14 +4433,14 @@ def prune_check_history(
                             timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
                         )
                     except CoreAdapterTimeoutError:
-                        if deadline is not None and _remaining_deadline_sec() <= 0:
+                        if ticks_deadline is not None and budget.remaining(ticks_deadline, mono_fn) <= 0:
                             return False
                         raise
                     raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
                     tick_ids = _validate_prune_ids(raw_tick_ids, {row['id'] for row in ticks_snapshot}, 'tick_ids')
                     if ticks_snapshot and not tick_ids:
                         raise CoreAdapterError('select_prune_targets returned empty tick_ids for non-empty snapshot')
-                    rem_after = _remaining_deadline_sec()
+                    rem_after = budget.remaining(ticks_deadline, mono_fn)
                     if rem_after is not None and rem_after <= 0:
                         return False
                 else:
@@ -4394,7 +4460,7 @@ def prune_check_history(
                 marks = ','.join('?' * len(tick_ids))
                 connection.execute(f'DELETE FROM check_ticks WHERE id IN ({marks})', tick_ids)
         except sqlite3.Error as db_error:
-            if deadline is not None and _is_sqlite_retryable_contention(db_error):
+            if ticks_deadline is not None and _is_sqlite_retryable_contention(db_error):
                 return False
             raise
     return True
