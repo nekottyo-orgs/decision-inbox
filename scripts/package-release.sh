@@ -18,6 +18,7 @@ files=(
   cue_otel.py
   cue_store.py
   cue_tui.py
+  cue_web.py
   cue-core-adapter
   assets/demo-flow.svg
   frontend/dist/index.html

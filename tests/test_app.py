@@ -630,7 +630,7 @@ class HTTPTests(StoreTestCase):
         web_root = Path(self.temp.name) / 'nav-ui'
         web_root.mkdir()
         (web_root / 'index.html').write_text('<title>Cue</title>')
-        with patch('app.WEB_ROOT', web_root):
+        with patch('cue_web.WEB_ROOT', web_root):
             get_cases = [
                 ({'Host': public_host, 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
                 ({'Host': public_host, 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate'}, 200),
@@ -703,7 +703,7 @@ class HTTPTests(StoreTestCase):
         (web_root / 'index.html').write_text('<title>Cue</title>')
         (web_root / 'assets/app.js').write_text('console.log("test")')
         (web_root / 'assets/app.css').write_text('body {}')
-        with patch('app.WEB_ROOT', web_root):
+        with patch('cue_web.WEB_ROOT', web_root):
             for path in ['/', '/index.html', '/assets/app.css', '/assets/app.js', '/assets/demo-flow.svg']:
                 status, _, headers = self.request('GET', path)
                 self.assertEqual(status, 200)
@@ -713,7 +713,7 @@ class HTTPTests(StoreTestCase):
         self.assertEqual(self.request('GET', '/api/decisions', headers={'Host': 'evil.example'})[0], 403)
 
     def test_unbuilt_ui_has_setup_error_but_api_stays_available(self):
-        with patch('app.WEB_ROOT', Path(self.temp.name) / 'missing-ui'):
+        with patch('cue_web.WEB_ROOT', Path(self.temp.name) / 'missing-ui'):
             status, data, _ = self.request('GET', '/')
             self.assertEqual(status, 503)
             self.assertIn('npm ci && npm run build', data['error'])
@@ -927,6 +927,152 @@ class CueStoreFacadeTests(unittest.TestCase):
                 '    raise SystemExit(f"expected 4 decisions, got {len(s.list())}")\n'
                 'if len(s.tasks()) != 2:\n'
                 '    raise SystemExit(f"expected 2 tasks, got {len(s.tasks())}")\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported after roundtrip")\n'
+            )
+            probe = subprocess.run(
+                [sys.executable, '-c', code],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+
+class CueWebFacadeTests(unittest.TestCase):
+    def test_app_facade_reexports_cue_web_identically_and_avoids_app_import(self):
+        import ast
+        import app
+        import cue_web
+
+        exported_names = (
+            'FILES_ROOTS',
+            'STATIC',
+            'TASK_PATH_PREFIX',
+            'WEB_ROOT',
+            'Handler',
+            'LocalServer',
+            'files_root',
+            'host_matches_allowed',
+            'lower_host',
+            'task_path_id',
+            'web_allowed_hosts',
+        )
+        app_globals = set(vars(app))
+        for name in exported_names:
+            self.assertIn(name, app_globals)
+            self.assertIs(getattr(app, name), getattr(cue_web, name))
+
+        from app import (
+            FILES_ROOTS as facade_files_roots,
+            STATIC as facade_static,
+            TASK_PATH_PREFIX as facade_task_path_prefix,
+            WEB_ROOT as facade_web_root,
+            Handler as facade_handler,
+            LocalServer as facade_local_server,
+            files_root as facade_files_root,
+            host_matches_allowed as facade_host_matches_allowed,
+            lower_host as facade_lower_host,
+            make_server as facade_make_server,
+            task_path_id as facade_task_path_id,
+            web_allowed_hosts as facade_web_allowed_hosts,
+        )
+        self.assertIs(facade_files_roots, cue_web.FILES_ROOTS)
+        self.assertIs(facade_static, cue_web.STATIC)
+        self.assertIs(facade_task_path_prefix, cue_web.TASK_PATH_PREFIX)
+        self.assertIs(facade_web_root, cue_web.WEB_ROOT)
+        self.assertIs(facade_handler, cue_web.Handler)
+        self.assertIs(facade_local_server, cue_web.LocalServer)
+        self.assertIs(facade_files_root, cue_web.files_root)
+        self.assertIs(facade_host_matches_allowed, cue_web.host_matches_allowed)
+        self.assertIs(facade_lower_host, cue_web.lower_host)
+        self.assertIs(facade_task_path_id, cue_web.task_path_id)
+        self.assertIs(facade_web_allowed_hosts, cue_web.web_allowed_hosts)
+        self.assertIs(facade_make_server, app.make_server)
+
+        tree = ast.parse((ROOT / 'cue_web.py').read_text(encoding='utf-8'))
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split('.')[0])
+        self.assertNotIn('app', imported_modules)
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                (
+                    'import sys, cue_web\n'
+                    'if "app" in sys.modules:\n'
+                    '    raise SystemExit("app unexpectedly imported")\n'
+                ),
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_app_make_server_resolves_app_globals_at_call_time(self):
+        import app
+
+        called = []
+
+        def fake_check_list_data(db_path):
+            called.append(db_path)
+            return {'checks': [{'name': 'patched-check'}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'queue.sqlite3'
+            with patch.object(app, 'check_list_data', fake_check_list_data):
+                server = app.make_server(db_path, port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+                try:
+                    connection.request('GET', '/api/checks')
+                    response = connection.getresponse()
+                    body = json.loads(response.read())
+                finally:
+                    connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(body, {'checks': [{'name': 'patched-check'}]})
+            self.assertEqual(called, [str(db_path)])
+
+    def test_cue_web_standalone_roundtrip_without_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'standalone.sqlite3'
+            code = (
+                'import http.client, json, sys, threading\n'
+                'import cue_web\n'
+                'if "app" in sys.modules:\n'
+                '    raise SystemExit("app unexpectedly imported before make_server")\n'
+                f'server = cue_web.make_server({str(db_path)!r}, port=0, demo=True)\n'
+                't = threading.Thread(target=server.serve_forever, daemon=True)\n'
+                't.start()\n'
+                'try:\n'
+                '    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)\n'
+                '    try:\n'
+                '        conn.request("GET", "/api/decisions")\n'
+                '        resp = conn.getresponse()\n'
+                '        data = json.loads(resp.read())\n'
+                '    finally:\n'
+                '        conn.close()\n'
+                'finally:\n'
+                '    server.shutdown()\n'
+                '    server.server_close()\n'
+                '    t.join(timeout=3)\n'
+                'if resp.status != 200 or not data["demo"] or len(data["decisions"]) != 4:\n'
+                '    raise SystemExit(f"unexpected response: {resp.status} {data}")\n'
                 'if "app" in sys.modules:\n'
                 '    raise SystemExit("app unexpectedly imported after roundtrip")\n'
             )
