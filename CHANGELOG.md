@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.31](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.30...v0.0.31) - 2026-12-14
+
+- refactor: app.py から cue_web.py を切り出す (agents #1142 PR6) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/154
+
 ## [v0.0.30](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.29...v0.0.30) - 2026-12-13
 
 - Host / Origin のホスト名比較を大小文字非依存にする by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/135
