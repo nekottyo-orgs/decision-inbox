@@ -4174,7 +4174,7 @@ fault_threshold = 2
         pkg_root = self.root / 'pkg-repo'
         pkg_root.mkdir()
         for rel in (
-            'app.py', 'cue_claims.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'assets/demo-flow.svg',
+            'app.py', 'cue_claims.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'cue_web.py', 'assets/demo-flow.svg',
             'herdr-plugin/cue_plugin.py', 'herdr-plugin/herdr-plugin.toml',
             'scripts/package-release.sh',
         ):
@@ -4220,6 +4220,7 @@ if 'build' in sys.argv:
         self.assertEqual(modes['cue_otel.py'], 0o644)
         self.assertEqual(modes['cue_store.py'], 0o644)
         self.assertEqual(modes['cue_tui.py'], 0o644)
+        self.assertEqual(modes['cue_web.py'], 0o644)
 
         extracted = self.root / 'extracted'
         extracted.mkdir()
