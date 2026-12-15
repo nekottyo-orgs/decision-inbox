@@ -2,15 +2,18 @@
 """Local decision inbox, using only the Python standard library."""
 import sys
 
-if sys.version_info < (3, 11):
+if sys.version_info < (3, 11) and __name__ == '__main__':
     # tomllib は 3.11 以上。PATH が最小の環境では env python3 が macOS 標準の 3.9 に落ちるため、
     # tomllib を import する前に新しい python へ差し替える。シバンでは version を指定できない。
+    # import された場合は差し替えない (呼び出し元のプロセスごと置き換わるため)。
     import os
     import shutil
 
-    _search = os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin'
-    for _name in ('python3.14', 'python3.13', 'python3.12', 'python3.11'):
-        _python = shutil.which(_name, path=_search)
+    # 空要素は which が cwd と読む。cwd の実行ファイルを起動しないように落とす
+    _dirs = [_dir for _dir in os.environ.get('PATH', '').split(os.pathsep) if _dir]
+    _search = os.pathsep.join([*_dirs, '/opt/homebrew/bin', '/usr/local/bin'])
+    for _minor in range(40, 10, -1):
+        _python = shutil.which(f'python3.{_minor}', path=_search)
         if _python:
             os.execv(_python, [_python, sys.argv[0], *sys.argv[1:]])
     sys.exit('decision-inbox は Python 3.11 以上が必要です')
