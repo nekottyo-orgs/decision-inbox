@@ -79,6 +79,8 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 完了を照合した caller は remaining・decision_id・updated_at を同時に指定できる。Lean の revision は task の更新時刻に対応し、`decisionSettled` は紐付いた判断が完了済みか取り下げ済みであることを表す。変更前の照合値や未処理の判断で done に移せないことを検査する。実装は task を更新するたびに同じ行の更新時刻を進め、lane を書く `UPDATE` で判断の現在の状態も検査する。PR と pane の状態の確認は caller が行う。task を削除して同じ ID で再登録する操作はモデルの範囲外である。
 
+例外は一括クローズの根拠自身に限る。引き渡し済みの一括クローズ判断 (choice が `bulk_close` で、状態が processing / blocked / completed) は、その判断を根拠に閉じる作業の完了を待つ間 blocked で残るため、`decisionSettled` を要求すると作業が進まない (ADR-295 追補 2026-12-11、agents issue #1410)。呼び手が根拠の判断 ID を渡し、Store が同じ transaction で判断の choice と状態を確認したときだけ、その判断自身に紐付く task は未完了でも done に移せる (`decisionBulkClose` と `bulkMandateCanWriteDone`)。根拠と違う判断や一括クローズでない判断に紐付く task は従来どおり移せない (`nonBulkUnsettledCannotWriteDone`)。判断が対象 task を指すかの照合は呼び手 (窓口) の責務で、モデルの範囲外である。
+
 ## 依頼の着手 (claim) と解放
 
 [TaskClaim.lean](TaskClaim.lean) は、依頼の claim について、todo のときだけ doing に移せること、doing の行は同じ worker でも別の worker でも二重 claim できないこと、doing の claim だけを release で todo に戻せること、完了は claim の有無によらず done へ移り claim の欄を必ず空にすることを検査する。done は終端で、claim・release・完了のどれも通らない。claim した worker と時刻は doing の間だけ保持し、release と完了で空になる。
