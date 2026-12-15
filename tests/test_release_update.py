@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 import shutil
@@ -18,6 +19,17 @@ from test_app import request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER = ROOT / 'scripts/update-release.py'
+
+
+def load_updater():
+    spec = importlib.util.spec_from_file_location('update_release', UPDATER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+UPDATER_MODULE = load_updater()
+ARCHIVE_NAME = UPDATER_MODULE.archive_name()
 FILES = (
     'app.py', 'cue_claims.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'cue_web.py', 'cue-core-adapter', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
@@ -40,8 +52,8 @@ class ReleaseUpdateTest(unittest.TestCase):
         self.db = self.temp / 'outside.sqlite3'
         self.payload = self.temp / 'payload'
         self.payload.mkdir()
-        self.archive = self.temp / 'decision-inbox.tar.gz'
-        self.checksum = self.temp / 'decision-inbox.tar.gz.sha256'
+        self.archive = self.temp / ARCHIVE_NAME
+        self.checksum = self.temp / f'{ARCHIVE_NAME}.sha256'
         for name in FILES:
             target = self.payload / name
             target.parent.mkdir(exist_ok=True, parents=True)
@@ -69,11 +81,11 @@ elif sys.argv[1] == 'api':
     print('a' * 40)
 elif sys.argv[1:3] == ['release', 'download']:
     target = Path(sys.argv[sys.argv.index('--dir') + 1])
-    for name in ('decision-inbox.tar.gz', 'decision-inbox.tar.gz.sha256'):
+    for name in ('__ARCHIVE__', '__ARCHIVE__.sha256'):
         shutil.copyfile(root / name, target / name)
 else:
     sys.exit(5)
-''')
+'''.replace('__ARCHIVE__', ARCHIVE_NAME))
         self.stub('herdr', '''
 if sys.argv[1:3] == ['plugin', 'link']:
     destination = str(Path(sys.argv[3]).resolve())
@@ -143,7 +155,7 @@ print(f'n127.0.0.1:{port}')
                 archive.add(self.payload / 'app.py', arcname=extra)
         self.checksum.write_text(
             hashlib.sha256(self.archive.read_bytes()).hexdigest()
-            + '  decision-inbox.tar.gz\n', encoding='ascii')
+            + f'  {ARCHIVE_NAME}\n', encoding='ascii')
 
     def test_web_rejects_paths_outside_static_root_and_serves_assets(self):
         (self.old / 'secret.txt').write_text('outside the static root', encoding='utf-8')
@@ -208,7 +220,19 @@ print(f'n127.0.0.1:{port}')
         self.assertEqual(self.db.read_bytes(), self.baseline)
 
     def test_checksum_failure_keeps_current_and_does_not_relink(self):
-        self.checksum.write_text('0' * 64 + '  decision-inbox.tar.gz\n', encoding='ascii')
+        self.checksum.write_text('0' * 64 + f'  {ARCHIVE_NAME}\n', encoding='ascii')
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SHA-256', result.stderr)
+        self.assert_preserved()
+        self.assertFalse((self.temp / 'changes').exists())
+
+    def test_checksum_naming_another_platform_archive_is_rejected(self):
+        other = next(name for name in UPDATER_MODULE.ARCHIVES.values() if name != ARCHIVE_NAME)
+        self.make_archive()
+        self.checksum.write_text(
+            hashlib.sha256(self.archive.read_bytes()).hexdigest()
+            + f'  {other}\n', encoding='ascii')
         result = self.update()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('SHA-256', result.stderr)
@@ -551,12 +575,31 @@ runpy.run_path(updater, run_name='__main__')
                 archive.add(self.payload / name, arcname=name)
         self.checksum.write_text(
             hashlib.sha256(self.archive.read_bytes()).hexdigest()
-            + '  decision-inbox.tar.gz\n', encoding='ascii')
+            + f'  {ARCHIVE_NAME}\n', encoding='ascii')
         port = self.start_web()
         result = self.update(port)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current.resolve().name, 'a' * 40)
         self.assertFalse((self.current.resolve() / 'cue-core-adapter').exists())
+
+
+class ArchiveNameTest(unittest.TestCase):
+    def test_supported_platforms(self):
+        cases = {
+            ('Darwin', 'arm64'): 'decision-inbox-darwin-arm64.tar.gz',
+            ('Linux', 'aarch64'): 'decision-inbox-linux-aarch64.tar.gz',
+            ('Linux', 'x86_64'): 'decision-inbox-linux-x86_64.tar.gz',
+        }
+        for (system, machine), expected in cases.items():
+            with self.subTest(system=system, machine=machine):
+                self.assertEqual(UPDATER_MODULE.archive_name(system, machine), expected)
+
+    def test_unsupported_platforms_fail_closed(self):
+        for system, machine in (('Darwin', 'x86_64'), ('FreeBSD', 'amd64'),
+                                ('Linux', 'armv7l'), ('Windows', 'AMD64')):
+            with self.subTest(system=system, machine=machine):
+                with self.assertRaises(UPDATER_MODULE.UpdateError):
+                    UPDATER_MODULE.archive_name(system, machine)
 
 
 if __name__ == '__main__':

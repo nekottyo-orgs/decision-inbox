@@ -52,7 +52,26 @@ jobs:
   build:
     needs: tagpr
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.tagpr.outputs.tag != '') }}
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runs-on: ubuntu-24.04
+            rustup-target: x86_64-unknown-linux-gnu
+            rustup-sha256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+            run-tests: true
+          - platform: linux-aarch64
+            runs-on: ubuntu-24.04-arm
+            rustup-target: aarch64-unknown-linux-gnu
+            rustup-sha256: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+            run-tests: false
+          - platform: darwin-arm64
+            runs-on: macos-14
+            rustup-target: aarch64-apple-darwin
+            rustup-sha256: 63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f
+            run-tests: false
+    runs-on: ${{ matrix.runs-on }}
     permissions:
       contents: read
     outputs:
@@ -71,10 +90,13 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Install Rust
+        env:
+          RUSTUP_TARGET: ${{ matrix.rustup-target }}
+          RUSTUP_SHA256: ${{ matrix.rustup-sha256 }}
         run: |
           cd "$RUNNER_TEMP"
-          curl -sSfL -o rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
-          echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init" | sha256sum -c -
+          curl -sSfL -o rustup-init "https://static.rust-lang.org/rustup/archive/1.29.3/${RUSTUP_TARGET}/rustup-init"
+          echo "${RUSTUP_SHA256}  rustup-init" | shasum -a 256 -c -
           chmod +x rustup-init
           ./rustup-init -y --no-modify-path --default-toolchain 1.100.1 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -84,14 +106,19 @@ jobs:
           cp core-rs/target/release/cue-core-adapter cue-core-adapter
           chmod +x cue-core-adapter
       - name: Test
+        if: matrix.run-tests
         run: python3 -m unittest discover -s tests
       - name: Package
-        run: bash scripts/package-release.sh "${RUNNER_TEMP}/cue-assets"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: bash scripts/package-release.sh "${RUNNER_TEMP}/cue-assets" "$PLATFORM"
       - name: Smoke test the archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           extracted=$(mktemp -d)
           trap 'rm -rf "$extracted"' EXIT
-          tar -xzf "$RUNNER_TEMP/cue-assets/decision-inbox.tar.gz" -C "$extracted"
+          tar -xzf "$RUNNER_TEMP/cue-assets/decision-inbox-${PLATFORM}.tar.gz" -C "$extracted"
           cd "$extracted"
           test -x ./cue-core-adapter
           printf '%s' '{"op":"due_info","tick_started_ts":1700000270.0,"row":{"interval":300,"last_started":"2023-11-14T22:13:20.000000+00:00","last_actual_started_at":"2023-11-14T22:13:20.000000+00:00","last_outcome":"ok_silent"}}' \
@@ -123,7 +150,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: needs.tagpr.outputs.tag != ''
         with:
-          name: cue-release-assets
+          name: cue-release-assets-${{ matrix.platform }}
           path: ${{ runner.temp }}/cue-assets/
           if-no-files-found: error
 
@@ -141,20 +168,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: cue-release-assets
+          pattern: cue-release-assets-*
+          merge-multiple: true
       - name: Publish the verified draft release
         run: |
-          shasum -a 256 -c decision-inbox.tar.gz.sha256
+          assets_expected=(
+            decision-inbox-darwin-arm64.tar.gz
+            decision-inbox-darwin-arm64.tar.gz.sha256
+            decision-inbox-linux-aarch64.tar.gz
+            decision-inbox-linux-aarch64.tar.gz.sha256
+            decision-inbox-linux-x86_64.tar.gz
+            decision-inbox-linux-x86_64.tar.gz.sha256
+          )
+          for platform in darwin-arm64 linux-aarch64 linux-x86_64; do
+            shasum -a 256 -c "decision-inbox-${platform}.tar.gz.sha256"
+          done
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
           draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           case "$draft" in
-            true) gh release upload "$TAG" decision-inbox.tar.gz decision-inbox.tar.gz.sha256 --clobber ;;
+            true) gh release upload "$TAG" "${assets_expected[@]}" --clobber ;;
             false) ;; # Retrying this job in the original run may find an already-published release.
             *) echo "Unexpected draft status: $draft" >&2; exit 1 ;;
           esac
           assets=$(gh release view "$TAG" --json assets)
-          jq -e '[.assets[].name] | sort == ["decision-inbox.tar.gz", "decision-inbox.tar.gz.sha256"]' <<<"$assets"
-          for asset in decision-inbox.tar.gz decision-inbox.tar.gz.sha256; do
+          jq -e --argjson expected "$(printf '%s\n' "${assets_expected[@]}" | jq -R . | jq -s .)" \
+            '[.assets[].name] | sort == ($expected | sort)' <<<"$assets"
+          for asset in "${assets_expected[@]}"; do
             digest=$(shasum -a 256 "$asset" | cut -d ' ' -f 1)
             jq -e --arg name "$asset" --arg digest "sha256:$digest"               'any(.assets[]; .name == $name and .digest == $digest)' <<<"$assets"
           done

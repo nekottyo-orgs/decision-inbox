@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import platform as host_platform
 import pwd
 from pathlib import Path, PurePosixPath
 import re
@@ -19,7 +20,13 @@ import tempfile
 import time
 
 REPO = 'nekottyo/decision-inbox'
-ARCHIVE = 'decision-inbox.tar.gz'
+# Release archives are published per platform; an installation may only ever
+# consume the archive built for its own platform.
+ARCHIVES = {
+    ('Darwin', 'arm64'): 'decision-inbox-darwin-arm64.tar.gz',
+    ('Linux', 'aarch64'): 'decision-inbox-linux-aarch64.tar.gz',
+    ('Linux', 'x86_64'): 'decision-inbox-linux-x86_64.tar.gz',
+}
 PLUGIN = 'nekottyo.cue'
 ADAPTER = PurePosixPath('cue-core-adapter')
 REQUIRED = {
@@ -56,22 +63,35 @@ def sha256(path):
         return digest.hexdigest()
 
 
+def archive_name(system=None, machine=None):
+    if system is None:
+        system = host_platform.system()
+    if machine is None:
+        machine = host_platform.machine()
+    try:
+        return ARCHIVES[(system, machine)]
+    except KeyError:
+        raise UpdateError(
+            f'No release archive is published for this platform: {system} {machine}') from None
+
+
 def download(tag, directory):
+    archive = archive_name()
     release = json.loads(run('Cannot read release', 'gh', 'release', 'view', tag, '--repo', REPO,
                              '--json', 'tagName,isDraft'))
     if release['tagName'] != tag or release['isDraft']:
         raise UpdateError('Expected the specified published GitHub release')
     commit = commit_for(tag)
     run('Cannot download release assets', 'gh', 'release', 'download', tag, '--repo', REPO,
-        '--pattern', ARCHIVE, '--pattern', f'{ARCHIVE}.sha256', '--dir', directory)
-    checksum = (directory / f'{ARCHIVE}.sha256').read_text(encoding='ascii')
-    match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *]decision-inbox\.tar\.gz\r?\n?', checksum)
-    archive = directory / ARCHIVE
-    if not match or match[1].lower() != sha256(archive):
+        '--pattern', archive, '--pattern', f'{archive}.sha256', '--dir', directory)
+    checksum = (directory / f'{archive}.sha256').read_text(encoding='ascii')
+    match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *]' + re.escape(archive) + r'\r?\n?', checksum)
+    archive_path = directory / archive
+    if not match or match[1].lower() != sha256(archive_path):
         raise UpdateError('Release archive SHA-256 mismatch')
     if commit_for(tag) != commit:
         raise UpdateError('The tag moved while downloading the release')
-    return commit, archive
+    return commit, archive_path
 
 
 def unpack(archive, destination):
