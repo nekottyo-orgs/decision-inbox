@@ -4208,7 +4208,10 @@ if 'build' in sys.argv:
             ('Linux', 'aarch64'): 'linux-aarch64',
             ('Darwin', 'arm64'): 'darwin-arm64',
         }
-        release_platform = release_platforms[(platform.system(), platform.machine())]
+        try:
+            release_platform = release_platforms[(platform.system(), platform.machine())]
+        except KeyError:
+            self.skipTest('no release archive is published for this host platform')
         res = subprocess.run(
             ['bash', str(pkg_root / 'scripts/package-release.sh'), str(out_dir), release_platform],
             capture_output=True, text=True, env=pkg_env, timeout=30,

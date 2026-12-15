@@ -29,7 +29,10 @@ def load_updater():
 
 
 UPDATER_MODULE = load_updater()
-ARCHIVE_NAME = UPDATER_MODULE.archive_name()
+try:
+    ARCHIVE_NAME = UPDATER_MODULE.archive_name()
+except UPDATER_MODULE.UpdateError:
+    raise unittest.SkipTest('no release archive is published for this host platform')
 FILES = (
     'app.py', 'cue_claims.py', 'cue_gauges.py', 'cue_model.py', 'cue_otel.py', 'cue_store.py', 'cue_tui.py', 'cue_web.py', 'cue-core-adapter', 'assets/demo-flow.svg',
     'frontend/dist/index.html', 'frontend/dist/assets/app.js', 'frontend/dist/assets/app.css',
@@ -81,11 +84,12 @@ elif sys.argv[1] == 'api':
     print('a' * 40)
 elif sys.argv[1:3] == ['release', 'download']:
     target = Path(sys.argv[sys.argv.index('--dir') + 1])
-    for name in ('__ARCHIVE__', '__ARCHIVE__.sha256'):
+    patterns = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '--pattern']
+    for name in patterns:
         shutil.copyfile(root / name, target / name)
 else:
     sys.exit(5)
-'''.replace('__ARCHIVE__', ARCHIVE_NAME))
+''')
         self.stub('herdr', '''
 if sys.argv[1:3] == ['plugin', 'link']:
     destination = str(Path(sys.argv[3]).resolve())
