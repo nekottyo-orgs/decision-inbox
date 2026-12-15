@@ -2,6 +2,25 @@
 set -euo pipefail
 
 output_dir=${1:?Specify the release asset directory}
+platform=${2:-}
+case "$platform" in
+  '')
+    case "$(uname -s)-$(uname -m)" in
+      Linux-x86_64) platform=linux-x86_64 ;;
+      Linux-aarch64) platform=linux-aarch64 ;;
+      Darwin-arm64) platform=darwin-arm64 ;;
+      *)
+        echo "Unsupported platform for a release archive: $(uname -s)-$(uname -m)" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  linux-x86_64 | linux-aarch64 | darwin-arm64) ;;
+  *)
+    echo "Unsupported release platform: $platform" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$output_dir"
 output_dir=$(cd -P -- "$output_dir" && pwd)
 cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -29,7 +48,7 @@ files=(
 )
 test -x app.py
 test -x cue-core-adapter
-asset=decision-inbox.tar.gz
+asset=decision-inbox-${platform}.tar.gz
 # Fixed metadata lets a retry compare the published asset against the same source.
 python3 - "$output_dir/$asset" "${files[@]}" <<'PYTHON'
 import gzip

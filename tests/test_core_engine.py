@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import sqlite3
 import stat
@@ -4202,13 +4203,28 @@ if 'build' in sys.argv:
         )
         out_dir = self.root / 'release-out'
         pkg_env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+        release_platforms = {
+            ('Linux', 'x86_64'): 'linux-x86_64',
+            ('Linux', 'aarch64'): 'linux-aarch64',
+            ('Darwin', 'arm64'): 'darwin-arm64',
+        }
+        try:
+            release_platform = release_platforms[(platform.system(), platform.machine())]
+        except KeyError:
+            self.skipTest('no release archive is published for this host platform')
         res = subprocess.run(
-            ['bash', str(pkg_root / 'scripts/package-release.sh'), str(out_dir)],
+            ['bash', str(pkg_root / 'scripts/package-release.sh'), str(out_dir), release_platform],
             capture_output=True, text=True, env=pkg_env, timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
-        archive = out_dir / 'decision-inbox.tar.gz'
+        rejected = subprocess.run(
+            ['bash', str(pkg_root / 'scripts/package-release.sh'), str(out_dir), 'windows-x86_64'],
+            capture_output=True, text=True, env=pkg_env, timeout=30,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+
+        archive = out_dir / f'decision-inbox-{release_platform}.tar.gz'
         self.assertTrue(archive.is_file())
         with tarfile.open(archive, 'r:gz') as tf:
             modes = {m.name: (m.mode & 0o777) for m in tf.getmembers()}
