@@ -6,6 +6,11 @@
 (cue_otel.py の定数と送出ペイロード) と Rust 側 (cue-core の
 OTEL_DURATION_BUCKETS) の双方が同じ fixture に対してテストされる。
 fixture が読めない・壊れている場合は skip せず失敗させる (fail-closed)。
+
+fixture は単独では固定にならない (fixture だけ書き換えれば追随して通って
+しまう) ため、tick 系列の期待値はこのファイルにもリテラルで持ち、fixture と
+突き合わせる。系列を意図して変える場合は fixture・このリテラル・実装・
+docs/otel-series.md を同じ変更で更新すること。
 """
 import json
 from pathlib import Path
@@ -18,6 +23,30 @@ sys.path.insert(0, str(ROOT))
 import cue_otel
 
 FIXTURE_PATH = ROOT / 'tests' / 'fixtures' / 'otel_series_contract.json'
+
+# tick 系列の期待値アンカー。fixture の tick_metrics はこの集合と一致しなければ
+# ならない (順序は問わない)。prometheus_series は Prometheus 側で実際に
+# 引ける系列名 (histogram は _bucket / _count / _sum に展開される)。
+EXPECTED_TICK_METRICS = {
+    'cue.tick.runs': {
+        'kind': 'sum',
+        'is_monotonic': True,
+        'aggregation_temporality': 1,
+        'attribute_keys': ['status'],
+        'prometheus_series': ['cue_tick_runs_total'],
+    },
+    'cue.tick.duration': {
+        'kind': 'histogram',
+        'unit': 's',
+        'aggregation_temporality': 1,
+        'attribute_keys': ['status'],
+        'prometheus_series': [
+            'cue_tick_duration_seconds_bucket',
+            'cue_tick_duration_seconds_count',
+            'cue_tick_duration_seconds_sum',
+        ],
+    },
+}
 
 
 def _load_contract():
@@ -35,6 +64,26 @@ def _attr_keys(attrs):
 
 
 class OtelSeriesContractTest(unittest.TestCase):
+    def test_fixture_metadata(self):
+        contract = _load_contract()
+        self.assertEqual(contract['version'], 1)
+        for metric in contract['tick_metrics']:
+            if metric['kind'] == 'histogram':
+                self.assertEqual(
+                    metric['explicit_bounds_ref'], 'duration_bounds_seconds',
+                )
+
+    def test_fixture_tick_metrics_match_anchor(self):
+        contract = _load_contract()
+        by_name = {m['otlp_name']: m for m in contract['tick_metrics']}
+        self.assertEqual(set(by_name), set(EXPECTED_TICK_METRICS))
+        for name, expected in EXPECTED_TICK_METRICS.items():
+            metric = by_name[name]
+            for key, value in expected.items():
+                if key == 'prometheus_series':
+                    continue
+                self.assertEqual(metric[key], value, f'{name}.{key}')
+
     def test_fixture_bounds_match_python_constant(self):
         contract = _load_contract()
         self.assertEqual(
@@ -100,23 +149,43 @@ class OtelSeriesContractTest(unittest.TestCase):
                 _attr_keys(points[0]['attributes']),
                 sorted(metric['attribute_keys']),
             )
+            # 属性値は文字列で送られること (移植先が非文字列で送ると
+            # Prometheus 側のラベル値が変わり系列が分断される)。
+            for item in points[0]['attributes']:
+                self.assertEqual(set(item['value']), {'stringValue'})
 
     def test_prometheus_names_follow_derivation_rule(self):
         # Prometheus 側の系列名は OTLP 名からの決定的な変換 (ドット→アンダースコア、
-        # monotonic sum には _total、histogram には単位 s → _seconds) で得られる。
-        # fixture 内の対応付けがこの規則と一致することを固定し、片方だけの
-        # 改名で系列が silently 切り替わることを防ぐ。
+        # monotonic sum には _total、histogram は単位 s → _seconds を基本名とし
+        # _bucket / _count / _sum が付く) で得られる。fixture の対応付けと
+        # アンカーの prometheus_series がこの規則で再現できることを固定し、
+        # 片方だけの改名で系列が silently 切り替わることを防ぐ。
         contract = _load_contract()
-        for metric in contract['tick_metrics']:
-            base = metric['otlp_name'].replace('.', '_')
-            if metric['kind'] == 'sum' and metric['is_monotonic']:
-                expected = base + '_total'
+        by_name = {m['otlp_name']: m for m in contract['tick_metrics']}
+        for name, expected in EXPECTED_TICK_METRICS.items():
+            metric = by_name[name]
+            base = name.replace('.', '_')
+            if metric['kind'] == 'sum':
+                # 単位付き sum は Prometheus 変換で単位サフィックスが付くため、
+                # 規則の対象外として fail-closed にする (現行の tick sum は単位なし)。
+                self.assertNotIn('unit', metric)
+                self.assertTrue(metric['is_monotonic'])
+                derived = [base + '_total']
             elif metric['kind'] == 'histogram':
                 self.assertEqual(metric['unit'], 's')
-                expected = base + '_seconds'
+                root = base + '_seconds'
+                derived = [root + '_bucket', root + '_count', root + '_sum']
             else:
                 self.fail(f"no derivation rule for metric: {metric!r}")
-            self.assertEqual(metric['prometheus_name'], expected)
+            self.assertEqual(derived, expected['prometheus_series'])
+            if metric['kind'] == 'histogram':
+                self.assertEqual(
+                    [metric['prometheus_name'] + suffix
+                     for suffix in ('_bucket', '_count', '_sum')],
+                    derived,
+                )
+            else:
+                self.assertEqual(metric['prometheus_name'], derived[0])
 
 
 if __name__ == '__main__':

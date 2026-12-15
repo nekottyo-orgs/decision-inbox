@@ -1297,6 +1297,7 @@ mod tests {
             .expect("series contract fixture must be readable");
         let doc: serde_json::Value =
             serde_json::from_str(&text).expect("series contract fixture must be valid JSON");
+        assert_eq!(doc["version"].as_i64(), Some(1));
         let bounds: Vec<f64> = doc["duration_bounds_seconds"]
             .as_array()
             .expect("duration_bounds_seconds must be an array")
