@@ -1,0 +1,39 @@
+{
+  "duration_bounds_seconds": [
+    0.1,
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+    300.0
+  ],
+  "scope_name": "cue",
+  "tick_metrics": [
+    {
+      "aggregation_temporality": 1,
+      "attribute_keys": [
+        "status"
+      ],
+      "is_monotonic": true,
+      "kind": "sum",
+      "otlp_name": "cue.tick.runs",
+      "prometheus_name": "cue_tick_runs_total"
+    },
+    {
+      "aggregation_temporality": 1,
+      "attribute_keys": [
+        "status"
+      ],
+      "explicit_bounds_ref": "duration_bounds_seconds",
+      "kind": "histogram",
+      "otlp_name": "cue.tick.duration",
+      "prometheus_name": "cue_tick_duration_seconds",
+      "unit": "s"
+    }
+  ],
+  "version": 1
+}

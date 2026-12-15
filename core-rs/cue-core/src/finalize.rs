@@ -31,7 +31,8 @@ pub const CHECK_RETENTION_DAYS: i64 = 30;
 /// Mirrors `CHECK_PRUNE_BATCH` in `app.py`.
 pub const CHECK_PRUNE_BATCH: usize = 200;
 
-/// Mirrors `OTEL_DURATION_BUCKETS` in `app.py`.
+/// Mirrors `OTEL_DURATION_BUCKETS` in `cue_otel.py`. Both are pinned to
+/// `tests/fixtures/otel_series_contract.json` (see docs/otel-series.md).
 pub const OTEL_DURATION_BUCKETS: [f64; 10] =
     [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
@@ -1279,6 +1280,31 @@ mod tests {
         assert_eq!(otel_duration_bucket_index(301.0), Some(10));
         assert_eq!(otel_duration_bucket_index(-1.0), Some(0));
         assert_eq!(otel_duration_bucket_index(f64::NAN), None);
+    }
+
+    // The bounds are pinned against the shared series contract fixture
+    // (tests/fixtures/otel_series_contract.json), which is also asserted
+    // from the Python side in tests/test_otel_contract.py. A missing or
+    // unreadable fixture fails the test (fail-closed): silently skipping
+    // would defeat the pin. See docs/otel-series.md (#1034).
+    #[test]
+    fn otel_duration_buckets_match_series_contract() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/otel_series_contract.json"
+        );
+        let text = std::fs::read_to_string(path)
+            .expect("series contract fixture must be readable");
+        let doc: serde_json::Value =
+            serde_json::from_str(&text).expect("series contract fixture must be valid JSON");
+        assert_eq!(doc["version"].as_i64(), Some(1));
+        let bounds: Vec<f64> = doc["duration_bounds_seconds"]
+            .as_array()
+            .expect("duration_bounds_seconds must be an array")
+            .iter()
+            .map(|v| v.as_f64().expect("bounds must be numbers"))
+            .collect();
+        assert_eq!(bounds, OTEL_DURATION_BUCKETS.to_vec());
     }
 
     // Source: tests/test_checks.py ::
