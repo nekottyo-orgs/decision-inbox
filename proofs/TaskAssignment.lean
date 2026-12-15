@@ -26,7 +26,8 @@ structure Task where
   decisionSettled : Bool
   /-- 紐付いた判断が引き渡し済みの一括クローズ判断 (choice が bulk_close で、状態が
       processing / blocked / completed) であること。その判断自身を根拠にする done だけ、
-      decisionSettled でなくても書ける (ADR-295 追補 2026-12-11 の --bulk-close)。
+      decisionSettled でなくても書ける (ADR-295 追補 2026-12-11 の一括クローズ経路。
+      Store へは reconcile_lane の bulk_decision_id として渡る)。
       判断の choice と状態は Store が同じ transaction で確認する前提で、ここでは事実として持つ。 -/
   decisionBulkClose : Bool := false
   revision : Nat
