@@ -302,7 +302,7 @@ def run_task(store, args):
             expect_machine=args.expect_machine, expect_run=args.expect_run,
             expect_request=args.expect_request, expect_kind=args.expect_kind,
             expect_remaining=args.expect_remaining, expect_decision_id=args.expect_decision_id,
-            expect_updated_at=args.expect_updated_at,
+            expect_updated_at=args.expect_updated_at, bulk_decision_id=args.bulk_decision,
         )
     if args.task_command == 'update':
         payload = {'title': args.title, 'request': args.request, 'pane': args.pane, 'run': args.run, 'result': args.result, 'remaining': args.remaining, 'decision_id': args.decision, 'kind': args.kind, 'done_when': args.done_when}
@@ -5635,6 +5635,7 @@ def main(argv=None):
             sub.add_argument('--from-remaining', dest='expect_remaining', help='書く前の remaining。空文字も比較する' + snapshot_help)
             sub.add_argument('--from-decision-id', dest='expect_decision_id', help='書く前の decision_id。空文字は関連付けなし' + snapshot_help)
             sub.add_argument('--from-updated-at', dest='expect_updated_at', help='書く前の updated_at' + snapshot_help)
+            sub.add_argument('--bulk-decision', dest='bulk_decision', help='一括クローズの根拠の判断 ID。その判断自身に紐付く task だけ、判断が未完了 (blocked 等) でも done にできる' + snapshot_help)
         if name == 'claim':
             sub.add_argument('--worker', '--by', dest='worker', required=True, help='claim する worker。claimed_by に記録する')
         if name == 'release':

@@ -24,6 +24,12 @@ structure Task where
   remaining : String
   decisionId : Option String
   decisionSettled : Bool
+  /-- 紐付いた判断が引き渡し済みの一括クローズ判断 (choice が bulk_close で、状態が
+      processing / blocked / completed) であること。その判断自身を根拠にする done だけ、
+      decisionSettled でなくても書ける (ADR-295 追補 2026-12-11 の一括クローズ経路。
+      Store へは reconcile_lane の bulk_decision_id として渡る)。
+      判断の choice と状態は Store が同じ transaction で確認する前提で、ここでは事実として持つ。 -/
+  decisionBulkClose : Bool := false
   revision : Nat
   claimedBy : Option String := none
   claimedAt : Option Nat := none
@@ -37,12 +43,13 @@ def completionSnapshot (task : Task) : CompletionSnapshot :=
   ⟨task.remaining, task.decisionId, task.revision⟩
 
 def reconcile (current : Task) (expected replacement : Assignment) (scope : Option Scope := none)
-    (snapshot : Option CompletionSnapshot := none) : Option Task :=
+    (snapshot : Option CompletionSnapshot := none) (bulkDecision : Option String := none) : Option Task :=
   let nextClaimedBy := if replacement.lane = "doing" then current.claimedBy else none
   let nextClaimedAt := if replacement.lane = "doing" then current.claimedAt else none
   if current.assignment = expected ∧ (scope = none ∨ scope = some current.scope) ∧
       (snapshot = none ∨ (snapshot = some (completionSnapshot current) ∧
-        (replacement.lane ≠ "done" ∨ current.decisionId = none ∨ current.decisionSettled = true))) then
+        (replacement.lane ≠ "done" ∨ current.decisionId = none ∨ current.decisionSettled = true ∨
+          (bulkDecision ≠ none ∧ bulkDecision = current.decisionId ∧ current.decisionBulkClose = true)))) then
     if current.assignment = replacement ∧ current.claimedBy = nextClaimedBy ∧ current.claimedAt = nextClaimedAt then
       some current
     else
@@ -72,6 +79,34 @@ theorem unsettledDecisionCannotWriteDone (current : Task) (expected replacement 
     (done : replacement.lane = "done") (linked : current.decisionId ≠ none) (waiting : current.decisionSettled = false) :
     reconcile current expected replacement (some current.scope) (some (completionSnapshot current)) = none := by
   simp [reconcile, done, linked, waiting]
+
+/-- bulk の根拠があっても、根拠の判断と違う判断に紐付く task や、一括クローズ判断でない
+    判断に紐付く task は、未処理のまま done に書けない (免除は根拠の判断自身に限る)。 -/
+theorem nonBulkUnsettledCannotWriteDone (current : Task) (expected replacement : Assignment)
+    (bulkDecision : Option String)
+    (_done : replacement.lane = "done") (linked : current.decisionId ≠ none) (waiting : current.decisionSettled = false)
+    (noMandate : bulkDecision ≠ current.decisionId ∨ current.decisionBulkClose = false) :
+    reconcile current expected replacement (some current.scope) (some (completionSnapshot current)) bulkDecision = none := by
+  rcases noMandate with h | h <;> simp [reconcile, _done, linked, waiting, h]
+
+/-- 引き渡し済みの一括クローズ判断自身に紐付く task は、その判断を根拠に done へ書ける。
+    判断が完了を待つ間 blocked で残るため、decisionSettled を要求すると根拠の作業が進まない。 -/
+theorem bulkMandateCanWriteDone (current : Task) (replacement : Assignment) (decisionId : String)
+    (_done : replacement.lane = "done") (linked : current.decisionId = some decisionId)
+    (bulk : current.decisionBulkClose = true) :
+    (reconcile current current.assignment replacement (some current.scope)
+      (some (completionSnapshot current)) (some decisionId)).isSome = true := by
+  have hcond : current.assignment = current.assignment ∧
+      ((some current.scope) = none ∨ (some current.scope) = some current.scope) ∧
+      ((some (completionSnapshot current)) = none ∨
+        ((some (completionSnapshot current)) = some (completionSnapshot current) ∧
+          (replacement.lane ≠ "done" ∨ current.decisionId = none ∨ current.decisionSettled = true ∨
+            ((some decisionId) ≠ none ∧ (some decisionId) = current.decisionId ∧
+              current.decisionBulkClose = true)))) :=
+    ⟨rfl, Or.inr rfl, Or.inr ⟨rfl, Or.inr (Or.inr (Or.inr ⟨by simp, by rw [linked], bulk⟩))⟩⟩
+  unfold reconcile
+  rw [ite_eq_left hcond]
+  split <;> split <;> rfl
 
 theorem successfulReconcileReplacesOnlyAssignment (current : Task) (expected replacement : Assignment)
     (matched : current.assignment = expected) (changed : current.assignment ≠ replacement) :

@@ -604,7 +604,8 @@ class Store:
 
     def reconcile_lane(self, identifier, lane, machine='', expect=None, *, pane=None, expect_pane=None,
                        expect_machine=None, expect_run=None, expect_request=None, expect_kind=None,
-                       expect_remaining=None, expect_decision_id=None, expect_updated_at=None):
+                       expect_remaining=None, expect_decision_id=None, expect_updated_at=None,
+                       bulk_decision_id=None):
         """reconciler が観測した値が現在も一致する場合だけ、指定された担当の欄をまとめて書く。"""
         for name, value, optional in (('lane', lane, False), ('--from', expect, True)):
             if value not in LANES and not (optional and value is None):
@@ -631,15 +632,32 @@ class Store:
                 raise AppError(400, '--from-remaining、--from-decision-id、--from-updated-at は一緒に指定してください')
             conditions.update(validate_task({'remaining': expect_remaining, 'decision_id': expect_decision_id}))
             conditions['updated_at'] = text(expect_updated_at, '--from-updated-at', 64)
+        if bulk_decision_id is not None:
+            # 一括クローズの根拠は、その判断自身に紐付く task の done でのみ使う (下の SQL で choice と状態を確認する)
+            bulk_decision_id = text(bulk_decision_id, '--bulk-decision', 64)
+            if lane != 'done' or expect_remaining is None:
+                raise AppError(400, '--bulk-decision は --from-remaining と一緒に done への遷移でのみ指定してください')
+            if expect_decision_id != bulk_decision_id:
+                raise AppError(400, '--bulk-decision は --from-decision-id と同じ判断を指定してください')
         where = 'id=?' + ''.join(f' AND {key} IS ?' for key in conditions)
+        extra_params = ()
         if expect_remaining is not None and lane == 'done':
             # 紐付いた判断の状態は task の更新時刻と独立して変わる。
             where += ''' AND (decision_id IS NULL OR EXISTS (
                 SELECT 1 FROM decisions WHERE id=tasks.decision_id AND (status='completed' OR EXISTS (
                     SELECT 1 FROM decision_changes WHERE decision_id=tasks.decision_id AND event='withdraw'
                 ))
-            ))'''
-        params = (identifier, *conditions.values())
+            )'''
+            if bulk_decision_id is not None:
+                # 一括クローズの根拠自身は、閉じる作業の完了を待つ間 blocked で残る (ADR-295 追補)。
+                # 根拠がその判断で choice と状態が合うときだけ未完了でも通す。確認は同じ transaction の SQL で行う
+                where += ''' OR (decision_id=? AND EXISTS (
+                    SELECT 1 FROM decisions WHERE id=tasks.decision_id AND choice='bulk_close'
+                        AND status IN ('processing', 'blocked', 'completed')
+                ))'''
+                extra_params = (bulk_decision_id,)
+            where += ')'
+        params = (identifier, *conditions.values(), *extra_params)
         assignment = {'lane': lane, 'machine': machine}
         # doing 以外に移すときは claim を解除する (claim した行だけが doing と claimed_by / claimed_at を持つ)。
         # result を記録して done にする従来フローでも同じ経路を通る

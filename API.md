@@ -169,7 +169,7 @@ printf '%s\n' '["worker-run/example"]' | python3 app.py --db /tmp/decision-test.
 
 reconciler が lane・pane・machine を同時に更新するときは、`--lane NEW --pane NEW --machine NEW --from OLD --from-pane OLD --from-machine OLD` を指定する。`--pane ''` で担当 pane を解除する。比較する 3 項目の省略は exit 1 (400) になり、`--from-pane ''` と `--from-machine ''` は現在値が空文字であることを要求する。依頼の所属や種類も照合するには `--from-run`、`--from-request`、`--from-kind` を一緒に指定する。3 項目とも省略でき、空文字を指定すると空文字を比較する (`--from-kind ''` は legacy 行に対応)。指定した比較条件はすべて満たす必要があり、1 項目でも違えば JSON の error と exit 3 を返す。task が無い場合は exit 1 (404)。比較と更新は SQLite の同じ書き込み transaction 内で行う。`--pane` を指定していた場合、比較に成功して更新値も現在と同じなら、行や `updated_at` に触れず現在の task を返す。
 
-`--from-remaining`、`--from-decision-id`、`--from-updated-at` を一緒に指定すると、同じ transaction で照合時の残件・判断 ID・更新時刻も比較する。`--from-decision-id ''` は判断の紐付けが無い行に一致する。この 3 項目を指定し、移動先が `done` であれば、紐付いた判断が完了済みか取り下げ済みであることも要求する。条件に合わないと exit 3 を返す。
+`--from-remaining`、`--from-decision-id`、`--from-updated-at` を一緒に指定すると、同じ transaction で照合時の残件・判断 ID・更新時刻も比較する。`--from-decision-id ''` は判断の紐付けが無い行に一致する。この 3 項目を指定し、移動先が `done` であれば、紐付いた判断が完了済みか取り下げ済みであることも要求する。条件に合わないと exit 3 を返す。例外は一括クローズの根拠自身に限る: `--bulk-decision <判断 ID>` (根拠の判断 ID、`--from-decision-id` と同じ判断の指定が必須) を一緒に渡すと、その判断が引き渡し済みの一括クローズ判断 (choice が `bulk_close` で、状態が processing / blocked / completed) であることを同じ transaction で確認したうえで、その判断自身に紐付く task だけ未完了でも done にできる。根拠と違う判断や一括クローズでない判断では従来どおり要求する (ADR-295 追補、agents issue #1410)。
 
 `task delete --id ID` は `BEGIN IMMEDIATE` の同一トランザクション内で `tasks` の該当行に加えて同じ `task_id` の `posts` と (テーブル存在時は) `check_tasks` も削除する (対象 task が無ければ 404)。そのため削除された task は `check event-keys` の照合対象からも外れる。完了済みの `check` 由来のタスクを削除すると次回 `check tick` で同じイベントキーが再起票されうるため、重複抑制を保つ場合は削除せず `done` のまま保持する。
 
