@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.32](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.31...v0.0.32) - 2026-12-15
+
+- OTLP 系列契約 fixture で tick 系列定義を固定する (#1034) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/157
+- cue-core-adapter の release assets を multi-platform 化する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/158
+- fix: 一括クローズの根拠自身に紐付く task を reconcile-lane で done にできるようにする by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/156
+- fix: Python 3.11 未満で起動したとき新しい python へ差し替える by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/160
+
 ## [v0.0.31](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.30...v0.0.31) - 2026-12-14
 
 - refactor: app.py から cue_web.py を切り出す (agents #1142 PR6) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/154
