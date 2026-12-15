@@ -65,6 +65,16 @@ class PythonReexecTest(unittest.TestCase):
         execv.assert_not_called()
         self.assertEqual(code, 'decision-inbox は Python 3.11 以上が必要です')
 
+    def test_import_does_not_reexec(self):
+        # import 側 (cue_tui など) のプロセスを置き換えない。3.9 と同じく tomllib の欠落で止まる
+        with mock.patch.object(sys, 'version_info', (3, 9, 6)), \
+                mock.patch.dict(sys.modules, {'tomllib': None}), \
+                mock.patch('shutil.which', lambda name, path: f'/new/{name}'), \
+                mock.patch('os.execv', side_effect=SystemExit('execv')) as execv, \
+                self.assertRaises(ModuleNotFoundError):
+            runpy.run_path(str(APP), run_name='app')
+        execv.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
