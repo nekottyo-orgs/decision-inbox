@@ -52,11 +52,11 @@ pub const CHECK_STAGNATION_KIND: &str = "stagnation";
 pub const CHECK_STAGNATION_CHECK_NAME: &str = "task-stagnation";
 
 /// Mirrors `CHECK_STAGNATION_TITLE` in `app.py`.
-pub const CHECK_STAGNATION_TITLE: &str = "[task-stagnation] check 由来の todo タスクが滞留しています";
+pub const CHECK_STAGNATION_TITLE: &str = "[task-stagnation] check 由来の未完了タスクが滞留しています";
 
 /// Mirrors `CHECK_STAGNATION_DONE_WHEN` in `app.py`.
 pub const CHECK_STAGNATION_DONE_WHEN: &str =
-    "滞留している check 由来の todo タスクを処理して done にする";
+    "滞留している check 由来の未完了タスクを処理して done にする";
 
 /// Mirrors `TASK_LIMITS['remaining']` in `app.py` (Unicode code points).
 pub const TASK_LIMIT_REMAINING: usize = 2000;
