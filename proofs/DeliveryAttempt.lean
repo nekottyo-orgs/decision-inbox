@@ -159,6 +159,28 @@ theorem deleteTaskRemovesPostsAndCheckTasks (targetId : String) (s s' : InboxSta
     · simp [List.mem_filter]
   · simp at deleted
 
+theorem deleteTaskPreservesOtherRows (targetId tid : String) (s s' : InboxState)
+    (hne : tid ≠ targetId)
+    (deleted : deleteTask targetId s = some s') :
+    (tid ∈ s.tasks → tid ∈ s'.tasks) ∧
+    (∀ p ∈ s.posts, p.taskId = tid → p ∈ s'.posts) ∧
+    (tid ∈ s.checkTasks → tid ∈ s'.checkTasks) := by
+  unfold deleteTask at deleted
+  split at deleted
+  · injection deleted with hs
+    subst hs
+    refine ⟨?_, ?_, ?_⟩
+    · intro h
+      simp only [List.mem_filter, decide_eq_true_eq]
+      exact ⟨h, hne⟩
+    · intro p hp htask
+      simp only [List.mem_filter, decide_eq_true_eq]
+      exact ⟨hp, by rw [htask]; exact hne⟩
+    · intro h
+      simp only [List.mem_filter, decide_eq_true_eq]
+      exact ⟨h, hne⟩
+  · simp at deleted
+
 #guard (do
   let p1 := post 1 "t1" false none 10
   let p2 := post 2 "t2" true none 20
