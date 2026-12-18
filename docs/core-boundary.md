@@ -426,6 +426,7 @@
 **維持している不変条件**
 
 - 候補の age が `threshold_seconds` を厳密に超えたときだけ起票する。境界 (`age == threshold`) では起票しない (`app.py:2638-2639`)。
+- 人待ち lane (`human_decision` / `human_action`) の check 由来タスクも候補に含む (候補は `lane != 'done'` の全般とする決定による)。人待ちのまま `tasks.updated_at` から閾値を超えて止まれば滞留として通知する。
 - 通知自身 (`kind='stagnation'`) と完了済み (`lane='done'`) は候補にしない。manual task は `check_tasks` に載らないため候補外。`doing` / `worker` 等の非 `todo` lane で `tasks.updated_at` が更新され続けている間は、経過が閾値以下に保たれるため誤通知しない。
 - 未完了の通知 (`kind='stagnation'` かつ `tasks.lane != 'done'`) は 1 件だけ保つ。`todo` 以外の lane から滞留が起票された場合や、起票後に候補の lane が変わった場合でも、あれば新規起票せず更新する (`app.py:2654-2670`)。
 - done 後の再通知は、直近 done の `updated_at` から `threshold_seconds` 未満なら抑止する (`app.py:2672-2693`)。

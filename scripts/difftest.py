@@ -184,7 +184,7 @@ def _extract_stagnation_field(text, key):
 
 
 def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
-    """滞留通知 request から検出時刻に依存する値や同着 ID を正規化する。
+    """滞留通知 request から検出時刻に依存する値や、同着時に候補依存になる値を正規化する。
 
     再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、run 経由の
     タスクは再構成時の created_at が近似になり得るため、initial_tasks 由来の exact な場合だけ
@@ -198,6 +198,9 @@ def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
             lines.append('age_seconds=<volatile>')
         elif tie_id and line == f'oldest_task_id={tie_id}':
             lines.append('oldest_task_id=<oldest_task_id>')
+        elif tie_id and line.startswith('oldest_created_at='):
+            # baseline 同着で別候補が選ばれた場合、その created_at も候補依存になる。
+            lines.append('oldest_created_at=<oldest_created_at>')
         else:
             if tie_id and len(tie_id) >= 16:
                 line = line.replace(tie_id, '<oldest_task_id>')

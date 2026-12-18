@@ -486,6 +486,29 @@ class TaskStagnationTests(StoreTestCase):
         self.tick(now)
         self.assertEqual(self.notices(), [], 'unparseable updated_at must fail closed and never fall back to created_at')
 
+    def test_empty_updated_at_on_doing_short_circuits_other_candidates(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # 空文字の updated_at は辞書順で全 ISO 時刻より前に来るため最古候補になり、
+        # 解釈不能として短絡する (健全な滞留候補があっても後続へ倒れない)。
+        self.seed_check_task('doing-empty-ts', now - 500, kind='fault', lane='doing', updated_ts=now - 500)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET updated_at='' WHERE id='doing-empty-ts'")
+        self.seed_check_task('todo-stalled', now - 9999, kind='event', lane='todo')
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res, {'action': 'none', 'reason': 'invalid_created_at'})
+        self.assertEqual(self.notices(), [])
+
+    def test_future_updated_at_on_doing_does_not_notify(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # updated_at が未来なら age は負になり、created_at が古くても通知しない。
+        self.seed_check_task('doing-future', now - 99999, kind='fault', lane='doing', updated_ts=now + 10000)
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res['action'], 'none')
+        self.assertEqual(res['reason'], 'within_threshold')
+        self.assertEqual(self.notices(), [])
+
     def test_cross_lane_dedup_and_renotify_suppression(self):
         now = 1_700_000_000.0
         self.commit_config(self.stagnation_config(threshold=100))
