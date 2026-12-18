@@ -74,8 +74,11 @@ def _collect_cue_task_gauges(connection, now_epoch):
         for check_name in check_names
     }
 
-    # Include every claimant ever seen in tasks (claimed_by <> '') so released/non-doing
-    # claimants emit 0 instead of vanishing into Prometheus lookback staleness.
+    # Include every claimant ever seen in tasks (claimed_by <> '') so claimants whose
+    # doing-count is 0 emit 0 instead of vanishing into Prometheus lookback staleness.
+    # Moving a task out of doing clears claimed_by (cue_store.py), so a claimant with
+    # non-doing rows still carrying claimed_by only exists in legacy DBs from before
+    # that change; those are the rows this 0-count covers.
     claimed_by = {
         claimant: int(count)
         for claimant, count in connection.execute(
