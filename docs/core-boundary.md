@@ -36,7 +36,7 @@
 | (4) | `app.py:3653-3661` | checkout 検査と `checks.toml` の読込・全件検証 | コア C1＋グルー |
 | (5) | `app.py:3670-3682` | `checks` テーブルへの鏡同期 | コア C1 |
 | (6) | `app.py:3684-3751` | due な check の選択、実行、1 件ごとの確定 | コア C2/C3/C4/C5/C6/C7 |
-| (6.5) | `app.py:3753-3774` | check 由来 `todo` タスクの滞留検出 | コア C10 |
+| (6.5) | `app.py:3753-3774` | check 由来未完了 (`lane != 'done'`) タスクの滞留検出 | コア C10 |
 | (7) | `app.py:3776-3797` | 終了時 wake（開始時に失敗した task は skip） | コア C11 |
 | (8) | `app.py:3799-3804` | 30 日超過履歴のバッチ prune | コア C12＋グルー |
 | (9) | `app.py:3810-3815` | `check_ticks` の最終 UPDATE | コア C12 |
@@ -396,7 +396,7 @@
 
 - tick が作る task は必ず `todo` で始まる。
 - `wake` の候補は `todo` かつ `pane=''` かつ `run=''` の task だけ (`app.py:3314-3317`)。lane が進むか pane/run が入ると wake 対象から外れる。
-- `stagnation` の候補は `todo` の check task だけ (`app.py:2624-2626`)。
+- `stagnation` の候補は `lane != 'done'` かつ `kind != 'stagnation'` の check task (`todo` は `ct.created_at`、それ以外の未完了 lane は `t.updated_at` を age 基準にする)。
 
 **I/O からの分離**
 
@@ -413,7 +413,7 @@
 **入力**
 
 - `[task_stagnation]` の `enabled` と `threshold_seconds` (`app.py:2618-2620`)。
-- `check_tasks` と `tasks` の結合。`ct.kind != 'stagnation'` かつ `tasks.lane='todo'` の最古 `ct.created_at` (`app.py:2624-2631`)。
+- `check_tasks` と `tasks` の結合。`ct.kind != 'stagnation'` かつ `tasks.lane != 'done'` の全候補について、`todo` は `ct.created_at`、`doing` / `worker` 等の他 lane は `tasks.updated_at` を基準にした最古行 (基準時刻昇順、`tasks.id` 昇順)。基準時刻が解釈不能な場合はフォールバックせず `action='none'` (`reason='invalid_created_at'`) として fail-closed に倒す (`detect_task_stagnation`)。
 - 未完了の通知 (`kind='stagnation'`, `tasks.lane != 'done'`) の有無 (`app.py:2654-2661`)。
 - 直近に done になった通知の `MAX(tasks.updated_at)` (`app.py:2674-2680`)。
 
@@ -426,8 +426,9 @@
 **維持している不変条件**
 
 - 候補の age が `threshold_seconds` を厳密に超えたときだけ起票する。境界 (`age == threshold`) では起票しない (`app.py:2638-2639`)。
-- 通知自身 (`kind='stagnation'`) は候補にしない (`app.py:2626`)。manual task は `check_tasks` に載らないため候補外。
-- 未完了の通知は 1 件だけ保つ。あれば新規起票しない (`app.py:2654-2670`)。
+- 人待ち lane (`human_decision` / `human_action`) の check 由来タスクも候補に含む (候補は `lane != 'done'` の全般とする決定による)。人待ちのまま `tasks.updated_at` から閾値を超えて止まれば滞留として通知する。
+- 通知自身 (`kind='stagnation'`) と完了済み (`lane='done'`) は候補にしない。manual task は `check_tasks` に載らないため候補外。`doing` / `worker` 等の非 `todo` lane で `tasks.updated_at` が更新され続けている間は、経過が閾値以下に保たれるため誤通知しない。
+- 未完了の通知 (`kind='stagnation'` かつ `tasks.lane != 'done'`) は 1 件だけ保つ。`todo` 以外の lane から滞留が起票された場合や、起票後に候補の lane が変わった場合でも、あれば新規起票せず更新する (`app.py:2654-2670`)。
 - done 後の再通知は、直近 done の `updated_at` から `threshold_seconds` 未満なら抑止する (`app.py:2672-2693`)。
 - 既存通知の `updated_at` は `timestamp_after` で進めるため、同時 writer が進めた時刻を巻き戻さない (`app.py:2667-2669`)。
 
@@ -599,7 +600,7 @@ Als は静的に `interval=3`, `faultThreshold=2` とし、20 件上限や JSONL
 | C6 の `check_event_keys` 照合 | モデルなし |
 | C8 task id / dedup key の生成 | モデルなし。モデルは `dedupKey` を既知の抽象値として扱う |
 | C9 tick の `todo` INSERT と lane 全体の遷移 | `stepCompleteTask` が完了だけを扱う。tick の起票時 lane、claim、reconcile、wake の pane/run 条件はモデルなし |
-| C10 滞留検出 | `CheckRunner.lean` / `.als` ではなく `proofs/TaskStagnation.lean` が扱う。候補 age、open notice、再通知間隔、自己除外をモデル化する (`proofs/TaskStagnation.lean:20-170`) |
+| C10 滞留検出 | `CheckRunner.lean` / `.als` ではなく `proofs/TaskStagnation.lean` が扱う。非 `done` 候補、lane 別 age 基準 (`todo` は `created_at`、それ以外は `updated_at`)、open notice、再通知間隔、自己除外をモデル化する (`proofs/TaskStagnation.lean`) |
 | C11 wake の回収・候補順・`notified_at` | `shouldSendWake` / `wakeDelivered` は配送可否だけ。回収 SQL、候補の並び、成功時の `notified_at` 更新、CB、予算打ち切りはモデルなし |
 | C12 `check_ticks` の status、skip、finalize、prune、読み取り | モデルなし |
 | 予算の実装詳細 | `TickBudget` は期限の単調順を扱うが、実装の finalize / commit の 10% cap や cleanup の比例縮小はモデル化していない |

@@ -644,11 +644,14 @@ def _eval_detect_stagnation(inp, env):
                 req = ''
                 if open_notice is not None and open_notice['task_id'] == tid:
                     req = open_notice['request']
+                updated_at = c.get('updated_at')
+                if updated_at is None:
+                    updated_at = c['created_at']
                 conn.execute(
                     '''INSERT INTO tasks(id, title, request, pane, run, result, remaining,
                                          lane, decision_id, created_at, updated_at, machine, kind, done_when)
                        VALUES(?, ?, ?, '', '', '', '', ?, NULL, ?, ?, '', 'monitor', 'done')''',
-                    (tid, f't {tid}', req, c['lane'], c['created_at'], c['created_at']),
+                    (tid, f't {tid}', req, c['lane'], c['created_at'], updated_at),
                 )
                 conn.execute(
                     '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill,
@@ -2251,16 +2254,31 @@ def _gen_detect_stagnation(rng, rand_count):
             'last_done_at': last_done_at,
         })
 
-    def cand(tid, created_at, *, kind='event', lane='todo'):
-        return {'task_id': tid, 'kind': kind, 'lane': lane, 'created_at': created_at}
+    def cand(tid, created_at, *, kind='event', lane='todo', updated_at=None):
+        return {
+            'task_id': tid,
+            'kind': kind,
+            'lane': lane,
+            'created_at': created_at,
+            'updated_at': created_at if updated_at is None else updated_at,
+        }
 
     # Disabled
     add(False, 7200, now, [cand('t1', _iso_utc(now - 99999))])
-    # No candidates (empty, only doing/done, only stagnation)
+    # No candidates (empty, only done, only stagnation)
     add(True, 7200, now, [])
-    add(True, 7200, now, [cand('d1', _iso_utc(now - 99999), lane='doing'), cand('d2', _iso_utc(now - 99999), lane='done')])
+    add(True, 7200, now, [cand('d2', _iso_utc(now - 99999), lane='done')])
     add(True, 7200, now, [cand('s1', _iso_utc(now - 99999), kind='stagnation', lane='todo')],
         open_notice={'task_id': 's1', 'request': '', 'kind': 'stagnation', 'lane': 'todo'})
+    # doing / worker lanes: active updated_at stays within threshold, stalled updated_at triggers notice
+    add(True, 7200, now, [
+        cand('doing-active', _iso_utc(now - 99999), kind='fault', lane='doing', updated_at=_iso_utc(now - 7200)),
+        cand('worker-active', _iso_utc(now - 99999), kind='fault', lane='worker', updated_at=_iso_utc(now - 10)),
+    ])
+    add(True, 7200, now, [cand('doing-stalled', _iso_utc(now - 99999), kind='fault', lane='doing', updated_at=_iso_utc(now - 7201))])
+    add(True, 7200, now, [cand('worker-stalled', _iso_utc(now - 99999), kind='fault', lane='worker', updated_at=_iso_utc(now - 7201))])
+    add(True, 7200, now, [cand('todo-keeps-created', _iso_utc(now - 10), kind='event', lane='todo', updated_at=_iso_utc(now - 99999))])
+    add(True, 7200, now, [cand('doing-bad-updated', _iso_utc(now - 99999), kind='fault', lane='doing', updated_at='not-a-timestamp')])
     # Exact threshold boundary: age == threshold -> within_threshold; age > threshold -> created
     add(True, 100, now, [cand('at-bound', _iso_utc(now - 100))])
     add(True, 100, now, [cand('over-us', _iso_utc(now - 100.000001))])
@@ -2310,13 +2328,18 @@ def _gen_detect_stagnation(rng, rand_count):
                 tid += '_'
             used.add(tid)
             kind = rng.choice(['event', 'event', 'fault'])
-            lane = rng.choice(['todo', 'todo', 'doing', 'done'])
+            lane = rng.choice(['todo', 'todo', 'doing', 'worker', 'human_decision', 'human_action', 'done'])
             if rng.random() < 0.08:
                 created_at = 'invalid-ts'
             else:
                 age = rng.choice([0, threshold - 1, threshold, threshold + 1, rng.randint(1, threshold * 3)])
                 created_at = _iso_utc(now - age - rng.choice([0.0, 0.25]))
-            cands.append(cand(tid, created_at, kind=kind, lane=lane))
+            if rng.random() < 0.08:
+                updated_at = 'invalid-ts'
+            else:
+                u_age = rng.choice([0, threshold - 1, threshold, threshold + 1, rng.randint(1, threshold * 3)])
+                updated_at = _iso_utc(now - u_age - rng.choice([0.0, 0.25]))
+            cands.append(cand(tid, created_at, kind=kind, lane=lane, updated_at=updated_at))
 
         open_notice = None
         if rng.random() < 0.25:
@@ -2329,7 +2352,7 @@ def _gen_detect_stagnation(rng, rand_count):
                     f'oldest_task_id={cands[0]["task_id"]}',
                     f'oldest_created_at={cands[0]["created_at"]}',
                     f'age_seconds={threshold + 1}',
-                    f'todo_check_tasks={sum(1 for c in cands if c["lane"] == "todo")}',
+                    f'todo_check_tasks={sum(1 for c in cands if c["lane"] != "done")}',
                 ])
             else:
                 req = f'prev-req-{rng.randint(1, 5)}'

@@ -184,7 +184,7 @@ def _extract_stagnation_field(text, key):
 
 
 def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
-    """滞留通知 request から検出時刻に依存する値や同着 ID を正規化する。
+    """滞留通知 request から検出時刻に依存する値や、同着時に候補依存になる値を正規化する。
 
     再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、run 経由の
     タスクは再構成時の created_at が近似になり得るため、initial_tasks 由来の exact な場合だけ
@@ -198,6 +198,9 @@ def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
             lines.append('age_seconds=<volatile>')
         elif tie_id and line == f'oldest_task_id={tie_id}':
             lines.append('oldest_task_id=<oldest_task_id>')
+        elif tie_id and line.startswith('oldest_created_at='):
+            # baseline 同着で別候補が選ばれた場合、その created_at も候補依存になる。
+            lines.append('oldest_created_at=<oldest_created_at>')
         else:
             if tie_id and len(tie_id) >= 16:
                 line = line.replace(tie_id, '<oldest_task_id>')
@@ -999,7 +1002,7 @@ class ScratchLedger:
             self.apply_targets(tick_started_at)
 
     def add_target(self, task_id, lane, updated_at):
-        if lane in ('done', 'doing') and updated_at and task_id:
+        if lane and lane != 'todo' and updated_at and task_id:
             self.targets.append({'task_id': task_id, 'lane': lane, 'at': updated_at})
 
     def apply_targets(self, tick_started_at):
@@ -1511,20 +1514,28 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
             scratch.add_target(mapped, final.get('lane'), final.get('updated_at'))
 
 
-def _is_golden_todo_candidate(task_info, tick_ts):
+def _golden_candidate_baseline_at(task_info, tick_ts):
+    final_lane = task_info.get('final_lane')
+    at_ts = _parse_ts(task_info.get('updated_at'))
+    if final_lane not in (None, 'todo') and at_ts is not None and tick_ts is not None and at_ts <= tick_ts:
+        return task_info.get('updated_at')
+    return task_info.get('created_at')
+
+
+def _is_golden_stagnation_candidate(task_info, tick_ts):
     if not task_info:
         return False
     kind = task_info.get('kind')
     if not kind or kind in (app.CHECK_STAGNATION_KIND, 'manual'):
         return False
-    if task_info.get('final_lane') in ('done', 'doing'):
+    if task_info.get('final_lane') == 'done':
         at_ts = _parse_ts(task_info.get('updated_at'))
         if at_ts is not None and tick_ts is not None and at_ts <= tick_ts:
             return False
     return True
 
 
-def _is_scratch_todo_candidate(connection, task_id):
+def _is_scratch_stagnation_candidate(connection, task_id):
     if not task_id:
         return False
     row = connection.execute(
@@ -1535,7 +1546,7 @@ def _is_scratch_todo_candidate(connection, task_id):
     ).fetchone()
     if row is None:
         return False
-    return row['lane'] == 'todo' and row['kind'] != app.CHECK_STAGNATION_KIND
+    return row['lane'] != 'done' and row['kind'] != app.CHECK_STAGNATION_KIND
 
 
 def _compare_stagnation(scratch, record, action, tick, golden_info, report):
@@ -1548,7 +1559,7 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
         if start is None or finish is None:
             return False
         for target in scratch.targets:
-            if target.get('lane') not in ('done', 'doing'):
+            if target.get('lane') == 'todo':
                 continue
             at_ts = _parse_ts(target.get('at'))
             if at_ts is not None and start < at_ts <= finish:
@@ -1595,8 +1606,8 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
         if not replay_oldest_id:
             replay_oldest_id = _extract_stagnation_field(replay_task.get('request'), 'oldest_task_id')
         golden_oldest_scratch_id = scratch.golden_to_scratch.get(golden_oldest_id)
-        scratch_golden_eligible = _is_scratch_todo_candidate(connection, golden_oldest_scratch_id)
-        scratch_replay_eligible = _is_scratch_todo_candidate(connection, replay_oldest_id)
+        scratch_golden_eligible = _is_scratch_stagnation_candidate(connection, golden_oldest_scratch_id)
+        scratch_replay_eligible = _is_scratch_stagnation_candidate(connection, replay_oldest_id)
     scratch.golden_to_scratch[golden_task.get('task_id')] = replay_task['task_id']
 
     scratch_to_golden = {
@@ -1612,19 +1623,21 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
     tie_eligible = (
         scratch_golden_eligible
         and scratch_replay_eligible
-        and _is_golden_todo_candidate(golden_oldest_info, tick_ts)
-        and _is_golden_todo_candidate(replay_oldest_info, tick_ts)
+        and _is_golden_stagnation_candidate(golden_oldest_info, tick_ts)
+        and _is_golden_stagnation_candidate(replay_oldest_info, tick_ts)
     )
 
     tie_golden_id = None
     tie_replay_id = None
+    golden_baseline = _golden_candidate_baseline_at(golden_oldest_info, tick_ts)
+    replay_baseline = _golden_candidate_baseline_at(replay_oldest_info, tick_ts)
     if (
         tie_eligible
         and golden_oldest_id
         and replay_oldest_golden_id
         and golden_oldest_id != replay_oldest_golden_id
-        and golden_oldest_info.get('created_at') is not None
-        and golden_oldest_info.get('created_at') == replay_oldest_info.get('created_at')
+        and golden_baseline is not None
+        and golden_baseline == replay_baseline
     ):
         tie_golden_id = golden_oldest_scratch_id or golden_oldest_id
         tie_replay_id = replay_oldest_id

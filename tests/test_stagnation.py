@@ -70,14 +70,15 @@ class TaskStagnationTests(StoreTestCase):
             )
         return 'checks = []\n'
 
-    def seed_check_task(self, task_id, created_ts, *, check='c1', kind='event', lane='todo'):
+    def seed_check_task(self, task_id, created_ts, *, check='c1', kind='event', lane='todo', updated_ts=None):
         created = _ts(created_ts)
+        updated = created if updated_ts is None else _ts(updated_ts)
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
                                     created_at, updated_at, machine, kind, done_when)
                    VALUES(?, ?, '', '', '', '', '', ?, NULL, ?, ?, '', 'monitor', 'done')''',
-                (task_id, f'task {task_id}', lane, created, created),
+                (task_id, f'task {task_id}', lane, created, updated),
             )
             conn.execute(
                 '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
@@ -408,6 +409,132 @@ class TaskStagnationTests(StoreTestCase):
         body, rc = run_check_tick(self.db, self.config, now_fn=lambda: 1_700_000_000.0, deliver_fn=lambda c, t: True)
         self.assertEqual((rc, body['status']), (1, 'config_error'))
         self.assertIn('unknown_top', body['error'])
+
+    # --- 非 todo lane (doing / worker 等) への拡張と updated_at 基準 ---
+
+    def test_doing_and_worker_stalled_tasks_create_one_notice_and_boundary(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # doing: created_at は古いが updated_at が閾値未満・ちょうどでは通知されない
+        self.seed_check_task('doing-under', now - 9999, kind='fault', lane='doing', updated_ts=now - 99)
+        self.seed_check_task('worker-at-bound', now - 9999, kind='fault', lane='worker', updated_ts=now - 100)
+        self.seed_check_task('done-old', now - 99999, kind='fault', lane='done', updated_ts=now - 99999)
+        self.tick(now)
+        self.assertEqual(self.notices(), [], 'within/at threshold doing/worker and done must not notify')
+
+        # 1 秒進んで worker-at-bound の updated_at が閾値超過 -> 1 件起票
+        _, delivered = self.tick(now + 1)
+        notices = self.notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn('oldest_task_id=worker-at-bound', notices[0]['request'])
+        self.assertIn('age_seconds=101', notices[0]['request'])
+        self.assertIn('todo_check_tasks=2', notices[0]['request'])
+        self.assertTrue(any(c['kind'] == 'stagnation' and c['task_id'] == notices[0]['id'] for c in delivered))
+
+        # doing が閾値超過で止まったときも同様に通知が立つ
+        with mock.patch('cue_model.utc_now', return_value=_ts(now + 1)):
+            Store(self.db).reconcile_lane('doing-under', 'done')
+            Store(self.db).reconcile_lane('worker-at-bound', 'done')
+            Store(self.db).reconcile_lane(notices[0]['id'], 'done')
+        self.seed_check_task('doing-stalled', now - 500, kind='fault', lane='doing', updated_ts=now - 300)
+        self.tick(now + 102)
+        notices2 = self.notices()
+        self.assertEqual(len(notices2), 1)
+        self.assertIn('oldest_task_id=doing-stalled', notices2[0]['request'])
+
+    def test_active_doing_and_worker_tasks_with_fresh_updated_at_do_not_notify(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        self.seed_check_task('doing-active', now - 9999, kind='fault', lane='doing', updated_ts=now - 10)
+        self.seed_check_task('worker-active', now - 9999, kind='event', lane='worker', updated_ts=now - 20)
+        self.tick(now)
+        self.assertEqual(self.notices(), [], 'actively updated doing/worker tasks must not trigger notice')
+
+        # 作業が進み updated_at が更新され続ければ通知されない
+        with mock.patch('cue_model.utc_now', return_value=_ts(now + 80)):
+            Store(self.db).update_task('doing-active', {'remaining': 'step 2'})
+            Store(self.db).update_task('worker-active', {'remaining': 'step 2'})
+        self.tick(now + 95)
+        self.assertEqual(self.notices(), [])
+
+    def test_todo_keeps_created_at_baseline_and_stagnation_in_doing_is_excluded(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # todo は updated_at が新しくても created_at 基準で従来どおり検知する
+        self.seed_check_task('todo-old-created', now - 101, kind='event', lane='todo', updated_ts=now - 5)
+        # doing に置かれた stagnation 通知自体は候補にならない
+        self.seed_check_task(
+            'doing-notice', now - 99999, check='task-stagnation', kind='stagnation',
+            lane='doing', updated_ts=now - 99999,
+        )
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res['action'], 'updated')
+        self.assertEqual(res['task_id'], 'doing-notice')
+        self.assertEqual(res['oldest_task_id'], 'todo-old-created')
+
+        # 他の候補が無く doing-notice だけ残っている場合は no_candidates
+        Store(self.db).reconcile_lane('todo-old-created', 'done')
+        res2 = detect_task_stagnation(self.db, now + 1, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res2, {'action': 'none', 'reason': 'no_candidates'})
+
+    def test_invalid_updated_at_on_doing_fails_closed_without_created_at_fallback(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        self.seed_check_task('doing-bad-ts', now - 9999, kind='fault', lane='doing', updated_ts=now - 9999)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET updated_at='not-a-timestamp' WHERE id='doing-bad-ts'")
+        self.tick(now)
+        self.assertEqual(self.notices(), [], 'unparseable updated_at must fail closed and never fall back to created_at')
+
+    def test_empty_updated_at_on_doing_short_circuits_other_candidates(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # 空文字の updated_at は辞書順で全 ISO 時刻より前に来るため最古候補になり、
+        # 解釈不能として短絡する (健全な滞留候補があっても後続へ倒れない)。
+        self.seed_check_task('doing-empty-ts', now - 500, kind='fault', lane='doing', updated_ts=now - 500)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET updated_at='' WHERE id='doing-empty-ts'")
+        self.seed_check_task('todo-stalled', now - 9999, kind='event', lane='todo')
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res, {'action': 'none', 'reason': 'invalid_created_at'})
+        self.assertEqual(self.notices(), [])
+
+    def test_future_updated_at_on_doing_does_not_notify(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # updated_at が未来なら age は負になり、created_at が古くても通知しない。
+        self.seed_check_task('doing-future', now - 99999, kind='fault', lane='doing', updated_ts=now + 10000)
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res['action'], 'none')
+        self.assertEqual(res['reason'], 'within_threshold')
+        self.assertEqual(self.notices(), [])
+
+    def test_cross_lane_dedup_and_renotify_suppression(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        self.seed_check_task('doing-fault', now - 500, kind='fault', lane='doing', updated_ts=now - 101)
+        self.tick(now)
+        notices = self.notices()
+        self.assertEqual(len(notices), 1)
+        first_id = notices[0]['id']
+
+        # 別 lane (worker) の別 fault が追加・より古くても、未完了通知があれば 2 件目を作らず更新する
+        self.seed_check_task('worker-older', now - 600, kind='fault', lane='worker', updated_ts=now - 200)
+        self.tick(now + 1)
+        notices2 = self.notices()
+        self.assertEqual([n['id'] for n in notices2], [first_id])
+        self.assertIn('oldest_task_id=worker-older', notices2[0]['request'])
+        self.assertIn('todo_check_tasks=2', notices2[0]['request'])
+
+        # 通知を done にした後、threshold_seconds 未満は doing / worker に対しても再通知抑止が効く
+        done_at = now + 2
+        with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
+            Store(self.db).reconcile_lane(first_id, 'done')
+        self.tick(done_at + 99)
+        self.assertEqual(self.notices(), [])
+
+        self.tick(done_at + 100)
+        self.assertEqual(len(self.notices()), 1)
 
 
 if __name__ == '__main__':
