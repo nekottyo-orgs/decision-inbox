@@ -1008,6 +1008,7 @@ struct StagnationCandidateInput {
     kind: String,
     lane: String,
     created_at: String,
+    updated_at: Option<String>,
 }
 
 impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" {
@@ -1015,6 +1016,7 @@ impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" 
     kind: String = required,
     lane: String = required,
     created_at: String = required,
+    updated_at: Option<String> = optional,
 });
 
 #[derive(Debug)]
@@ -1854,6 +1856,7 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             kind: c.kind,
             lane: c.lane,
             created_at: c.created_at,
+            updated_at: c.updated_at,
         })
         .collect();
     let open_notice_lane = request.open_notice.as_ref().and_then(|n| n.lane.clone());
@@ -4187,6 +4190,50 @@ mod tests {
                 "expected invalid_request for now_ts={bad_now}"
             );
         }
+
+        // 6. Non-todo open candidates use `updated_at` and reject missing/null `updated_at` fail-closed.
+        let active_doing = json!({
+            "op": "detect_stagnation",
+            "config": {"enabled": true, "threshold_seconds": 100},
+            "now_ts": 1700000000.0,
+            "candidates": [{
+                "task_id": "doing-1",
+                "kind": "fault",
+                "lane": "doing",
+                "created_at": "2023-11-14T20:00:00.000000+00:00",
+                "updated_at": "2023-11-14T22:12:00.000000+00:00"
+            }],
+            "open_notice": null,
+            "last_done_at": null
+        });
+        let active_resp = run_str(&active_doing.to_string()).unwrap();
+        assert_eq!(active_resp["action"], "none");
+        assert_eq!(active_resp["reason"], "within_threshold");
+
+        let stalled_worker = json!({
+            "op": "detect_stagnation",
+            "config": {"enabled": true, "threshold_seconds": 100},
+            "now_ts": 1700000000.0,
+            "candidates": [{
+                "task_id": "worker-1",
+                "kind": "fault",
+                "lane": "worker",
+                "created_at": "2023-11-14T20:00:00.000000+00:00",
+                "updated_at": "2023-11-14T22:10:00.000000+00:00"
+            }],
+            "open_notice": null,
+            "last_done_at": null
+        });
+        let stalled_resp = run_str(&stalled_worker.to_string()).unwrap();
+        assert_eq!(stalled_resp["action"], "created");
+        assert_eq!(stalled_resp["oldest_task_id"], "worker-1");
+
+        let mut missing_upd = stalled_worker.clone();
+        missing_upd["candidates"][0].as_object_mut().unwrap().remove("updated_at");
+        assert_eq!(
+            run_str(&missing_upd.to_string()).unwrap_err().code,
+            "invalid_request"
+        );
     }
 
     #[test]

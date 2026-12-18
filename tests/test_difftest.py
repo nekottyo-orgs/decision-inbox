@@ -1372,6 +1372,127 @@ class StagnationEdgeCaseTests(DiffTestFixture):
         self.assertEqual(report['mismatches'][0]['tick_id'], 1)
         self.assertEqual(report['mismatches'][0]['classification'], 'detection_ambiguous')
 
+    def test_stagnation_doing_and_worker_updated_at_golden_replay(self):
+        t_run = '2023-11-14T22:10:00.000000+00:00'
+        t_active = '2023-11-14T22:11:30.000000+00:00'
+        t_tick1 = '2023-11-14T22:12:00.000000+00:00'  # age from t_active = 30s <= 60s
+        t_tick2 = '2023-11-14T22:13:00.000000+00:00'  # age from t_active = 90s > 60s
+        checks = [
+            {'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'interval': 60, 'enabled': 1},
+        ]
+        id_worker = '0000000000000000000000000000000w'
+        records = [
+            self._header(checks=checks),
+            {'type': 'tick', 'tick_id': 1, 'started_at': t_run, 'finished_at': t_run, 'status': 'ok'},
+            {
+                'type': 'run', 'tick_id': 1, 'run_id': 1, 'check_name': 'c1',
+                'started_at': t_run, 'finished_at': t_run, 'exit_code': 0,
+                'outcome': 'fired', 'events_deferred': 0, 'clock_anomaly': 0,
+                'stdout_excerpt': json.dumps({'key': 'k1', 'title': 'k1', 'body': 'b'}),
+                'stderr_excerpt': '',
+                'events': [{'dedup_key': 'k1', 'outcome': 'fired', 'task_id': id_worker, 'suppressed_by_task_id': None}],
+                'tasks_created': [{
+                    'task_id': id_worker, 'kind': 'event', 'dedup_key': 'k1',
+                    'title': 'k1', 'request': 'b', 'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': 'skill:s1 の手順で対応し完了する',
+                    'skill': 's1', 'needs_wake': 1, 'created_at': t_run,
+                }],
+                'tasks_final': [{'task_id': id_worker, 'lane': 'worker', 'updated_at': t_active}],
+                'fault_task_created': False,
+                'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+            },
+            {'type': 'stagnation', 'tick_id': 1, 'created': False},
+            {'type': 'tick', 'tick_id': 2, 'started_at': t_tick1, 'finished_at': t_tick1, 'status': 'ok'},
+            {'type': 'stagnation', 'tick_id': 2, 'created': False},
+            {'type': 'tick', 'tick_id': 3, 'started_at': t_tick2, 'finished_at': t_tick2, 'status': 'ok'},
+            {
+                'type': 'stagnation', 'tick_id': 3, 'created': True,
+                'task': {
+                    'task_id': 'stag1', 'kind': app.CHECK_STAGNATION_KIND, 'dedup_key': '',
+                    'title': app.CHECK_STAGNATION_TITLE,
+                    'request': '\n'.join([
+                        'threshold_seconds=60',
+                        f'oldest_task_id={id_worker}',
+                        f'oldest_created_at={t_run}',
+                        'age_seconds=90',
+                        'todo_check_tasks=1',
+                    ]),
+                    'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
+                },
+                'task_final': {'lane': 'todo', 'updated_at': t_tick2},
+                'fidelity': {'content_maybe_updated': False},
+            },
+        ]
+        self._write_golden(records)
+        result, report = self.replay()
+        self.assertEqual(result.returncode, 0, result.stderr + json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report['mismatches'], [])
+        self.assertEqual(report['summary']['mismatched_cases'], 0)
+
+    def test_stagnation_oldest_task_tie_waiver_rejects_done_lane(self):
+        t_run = '2023-11-14T22:10:00.000000+00:00'
+        t_stag = '2023-11-14T22:12:00.000000+00:00'
+        checks = [
+            {'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'interval': 60, 'enabled': 1},
+            {'name': 'c2', 'skill': 's2', 'fault_threshold': 3, 'interval': 60, 'enabled': 1},
+        ]
+        id_a = '0000000000000000000000000000000a'
+        id_b = '0000000000000000000000000000000b'
+
+        def make_run(run_id, check_name, task_id, key, final_lane):
+            return {
+                'type': 'run', 'tick_id': 1, 'run_id': run_id, 'check_name': check_name,
+                'started_at': t_run, 'finished_at': t_run, 'exit_code': 0,
+                'outcome': 'fired', 'events_deferred': 0, 'clock_anomaly': 0,
+                'stdout_excerpt': json.dumps({'key': key, 'title': key, 'body': 'b'}),
+                'stderr_excerpt': '',
+                'events': [{'dedup_key': key, 'outcome': 'fired', 'task_id': task_id, 'suppressed_by_task_id': None}],
+                'tasks_created': [{
+                    'task_id': task_id, 'kind': 'event', 'dedup_key': key,
+                    'title': key, 'request': 'b', 'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': f'skill:{"s1" if check_name == "c1" else "s2"} の手順で対応し完了する',
+                    'skill': 's1' if check_name == 'c1' else 's2', 'needs_wake': 1,
+                    'created_at': t_run,
+                }],
+                'tasks_final': [{'task_id': task_id, 'lane': final_lane, 'updated_at': t_run}],
+                'fault_task_created': False,
+                'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+            }
+
+        records = [
+            self._header(checks=checks),
+            {'type': 'tick', 'tick_id': 1, 'started_at': t_run, 'finished_at': t_run, 'status': 'ok'},
+            make_run(1, 'c1', id_a, 'k1', 'done'),
+            make_run(2, 'c2', id_b, 'k2', 'todo'),
+            {'type': 'stagnation', 'tick_id': 1, 'created': False},
+            {'type': 'tick', 'tick_id': 2, 'started_at': t_stag, 'finished_at': t_stag, 'status': 'ok'},
+            {
+                'type': 'stagnation', 'tick_id': 2, 'created': True,
+                'task': {
+                    'task_id': 'stag1', 'kind': app.CHECK_STAGNATION_KIND, 'dedup_key': '',
+                    'title': app.CHECK_STAGNATION_TITLE,
+                    'request': '\n'.join([
+                        'threshold_seconds=60',
+                        f'oldest_task_id={id_a}',
+                        f'oldest_created_at={t_run}',
+                        'age_seconds=120',
+                        'todo_check_tasks=1',
+                    ]),
+                    'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
+                },
+                'task_final': {'lane': 'todo', 'updated_at': t_stag},
+                'fidelity': {'content_maybe_updated': False},
+            },
+        ]
+        self._write_golden(records)
+        result, report = self.replay()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report['summary']['mismatched_cases'], 1)
+        self.assertEqual(report['mismatches'][0]['field'], 'request')
+        self.assertEqual(report['mismatches'][0]['classification'], 'unclassified')
+
 
 class LedgerReconstructionAndOrderTests(DiffTestFixture):
     def test_extract_orders_ticks_and_runs_by_ledger_id_not_started_at(self):

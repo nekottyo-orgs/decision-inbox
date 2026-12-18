@@ -389,7 +389,8 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
       "task_id": "old-event",
       "kind": "event",
       "lane": "todo",
-      "created_at": "2023-11-14T20:13:19.000000+00:00"
+      "created_at": "2023-11-14T20:13:19.000000+00:00",
+      "updated_at": "2023-11-14T20:13:19.000000+00:00"
     }
   ],
   "open_notice": null,
@@ -400,7 +401,7 @@ run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` �
 必須項目 (`config`, `now_ts`, `candidates`, `open_notice`, `last_done_at` と
 その内側フィールド) の欠落・型違い・`threshold_seconds < 1`・非有限または
 UTC 日時範囲外 (`-62_135_596_800.0 <= now_ts < 253_402_300_800.0` 外) の `now_ts`・
-`candidates` 内の `task_id` 重複・`open_notice` と `candidates` の不整合
+`candidates` 内の `task_id` 重複・`lane != "todo" && lane != "done" && kind != "stagnation"` 候補の `updated_at` 欠落・`open_notice` と `candidates` の不整合
 (`open_notice` の空/NUL `task_id`、`kind="stagnation" && lane!="done"` 行があるのに
 `open_notice: null`、`open_notice.task_id` が非 `stagnation` または `done` 行と一致、
 任意指定の `open_notice.kind != "stagnation"` / `open_notice.lane == "done"`、
@@ -546,9 +547,9 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - `last_done_at` が `None`・空文字・または ISO-8601 解釈不能のときは、Python 実装の
   「通知を落とさない側 (起票)」に合わせ、`since_done = None` (done 通知なし) として
   扱う (`detect_task_stagnation` → `decide`)。
-- 最古候補の選択は SQL の `ORDER BY ct.created_at ASC, t.id ASC LIMIT 1` (`kind != 'stagnation'`
-  かつ `lane = 'todo'`) と一致させ、最古 1 件の `created_at` が解釈不能なら後続に有効行が
-  あっても `action=none` / `reason=invalid_created_at` とする。
+- 最古候補の選択は SQL の `ORDER BY CASE WHEN t.lane = 'todo' THEN ct.created_at ELSE t.updated_at END ASC, t.id ASC LIMIT 1` (`kind != 'stagnation'`
+  かつ `lane != 'done'`) と一致させ、最古 1 件の基準時刻が解釈不能なら後続に有効行が
+  あっても `action=none` / `reason=invalid_created_at` とする。`doing` / `worker` 等で `updated_at` が不正な場合に `created_at` へフォールバックして誤通知しない。
 - 未完了通知 (`open_notice`) がある場合は再通知間隔より更新が優先し、`request_changed`
   フラグを返す (グルーは変化時のみ `request` と `updated_at` を更新し、`remaining` は上書きしない)。
 
@@ -568,6 +569,8 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 | `oldestCandidateAge_example` | `c10_lean_oldest_candidate_age_example` |
 | 全経路例 (`TaskStagnation.lean:157`) | `c10_lean_full_pipeline_example` |
 | `stagnation_notice_is_not_candidate` | `c10_lean_stagnation_notice_is_not_candidate` |
+| `done_task_is_not_candidate` | `c10_done_task_is_not_candidate` |
+| `doing_or_worker_active_no_action` / `doing_or_worker_stalled_creates` | `c10_doing_and_worker_use_updated_at_baseline` |
 | `stagnation_only_never_fires` | `c10_lean_stagnation_only_never_fires` |
 | 境界例 (L180 / L185 / L189 / L194) | `c10_lean_boundary_examples` |
 

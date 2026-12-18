@@ -388,7 +388,7 @@ CHECK_FAILURE_OUTCOMES = ('failed_exit', 'failed_timeout', 'failed_output')
 CHECK_ALL_OUTCOMES = (*CHECK_SUCCESS_OUTCOMES, *CHECK_FAILURE_OUTCOMES, 'aborted')
 CHECK_ALLOWED_KEYS = frozenset({'name', 'interval', 'command', 'timeout', 'skill', 'env', 'fault_threshold', 'enabled'})
 # check 由来タスクの滞留検出。設定が無ければ無効で、閾値だけ既定 2 時間。tasks / check_tasks へ行を足すだけで
-# 既存の表・user_version は変えない。候補は check 由来の todo タスク (通知そのものは候補にしない)。
+# 既存の表・user_version は変えない。候補は check 由来の未完了タスク (lane != 'done'、通知そのものは候補にしない)。
 CHECK_STAGNATION_KIND = 'stagnation'
 CHECK_STAGNATION_CHECK_NAME = 'task-stagnation'
 CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC = 7200
@@ -2067,8 +2067,9 @@ def detect_task_stagnation(
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
     deadline=None, mono_fn=time.monotonic, engine='python',
 ):
-    """check 由来の todo タスク (通知を除く) で最古の age が閾値を超えたら滞留通知を 1 件だけ保つ。
+    """check 由来の未完了タスク (lane != 'done'、通知を除く) で最古の age が閾値を超えたら滞留通知を 1 件だけ保つ。
 
+    age 基準は todo が check_tasks.created_at、doing / worker 等の他 lane は tasks.updated_at。
     無効設定・候補なし・閾値以内は何もしない。未完了の通知があれば新規起票せず内容だけ更新する。
     直近の通知が done になり threshold_seconds 未満しか経っていなければ起票しない (再通知の間隔)。
     通知そのもの (kind=stagnation) は候補から外し、自己を滞留と誤認しない。
@@ -2088,9 +2089,10 @@ def detect_task_stagnation(
                     'kind': row['kind'],
                     'lane': row['lane'],
                     'created_at': row['created_at'],
+                    'updated_at': row['updated_at'],
                 }
                 for row in connection.execute(
-                    '''SELECT ct.task_id, ct.kind, t.lane, ct.created_at
+                    '''SELECT ct.task_id, ct.kind, t.lane, ct.created_at, t.updated_at
                        FROM check_tasks ct
                        JOIN tasks t ON t.id = ct.task_id
                        WHERE t.lane != 'done'
@@ -2218,16 +2220,18 @@ def detect_task_stagnation(
         connection.execute('BEGIN IMMEDIATE')
         candidate_sql = '''FROM check_tasks ct
             JOIN tasks t ON t.id = ct.task_id
-            WHERE ct.kind != ? AND t.lane = 'todo' '''
+            WHERE ct.kind != ? AND t.lane != 'done' '''
+        baseline_expr = "CASE WHEN t.lane = 'todo' THEN ct.created_at ELSE t.updated_at END"
         oldest = connection.execute(
-            'SELECT t.id AS task_id, ct.check_name, ct.kind, ct.created_at ' + candidate_sql +
-            'ORDER BY ct.created_at ASC, t.id ASC LIMIT 1',
+            f'SELECT t.id AS task_id, ct.check_name, ct.kind, ct.created_at, {baseline_expr} AS baseline_at '
+            + candidate_sql
+            + f'ORDER BY {baseline_expr} ASC, t.id ASC LIMIT 1',
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
         if oldest is None:
             return {'action': 'none', 'reason': 'no_candidates'}
         try:
-            age = float(now_ts) - _parse_iso_ts(oldest['created_at'])
+            age = float(now_ts) - _parse_iso_ts(oldest['baseline_at'])
         except (TypeError, ValueError, OverflowError):
             return {'action': 'none', 'reason': 'invalid_created_at'}
         if age <= threshold:
@@ -4700,7 +4704,7 @@ def run_check_tick(
                     tick_status = 'aborted'
                     break
 
-        # (6.5) check 由来 todo タスクの滞留検出 (step (6) が ok の残り予算内で行う)
+        # (6.5) check 由来未完了タスク (lane != 'done') の滞留検出 (step (6) が ok の残り予算内で行う)
         # 検出より先に終了時 wake の予算 (wake_pass_budget) を確保し、検出はその手前までに制限する。
         # 確保分しか残っていない tick では検出を次の tick に回す (候補は残るので通知は失われない)。
         stagnation_failed = None

@@ -26,7 +26,7 @@ def withinRenotify (cfg : Config) : Option Nat → Bool
   | none => false
   | some elapsed => elapsed < cfg.thresholdSeconds
 
-/-- 候補 (check 由来の todo タスク) の最古 age、未完了の通知タスクの有無、
+/-- 候補 (check 由来の未完了タスク: `lane != done`) の最古 age、未完了の通知タスクの有無、
     直近に done になった通知からの経過から 1 tick の行動を決める。
     無効設定では候補を読まずに何もしない。未完了の通知があれば再通知の間隔より
     「今ある通知を更新する」を優先する。 -/
@@ -49,16 +49,34 @@ inductive Kind where
   | stagnation
   deriving DecidableEq, Repr
 
-structure TaskRecord where
-  inTodo : Bool
-  kind : Kind
-  ageSeconds : Nat
+inductive Lane where
+  | todo
+  | doing
+  | worker
+  | humanDecision
+  | humanAction
+  | done
   deriving DecidableEq, Repr
 
-/-- 滞留検出の候補は check 由来の todo タスク (event / fault)。
-    滞留通知そのもの (stagnation) は候補にしない。 -/
+structure TaskRecord where
+  lane : Lane
+  kind : Kind
+  createdAgeSeconds : Nat
+  updatedAgeSeconds : Nat
+  deriving DecidableEq, Repr
+
+/-- 候補 1 件の age 基準。
+    todo は従来の起票時刻 (`created_at`) からの経過を使い、
+    doing / worker 等の他 lane は最終更新時刻 (`updated_at`) からの経過を使う。 -/
+def effectiveAge (t : TaskRecord) : Nat :=
+  match t.lane with
+  | .todo => t.createdAgeSeconds
+  | _ => t.updatedAgeSeconds
+
+/-- 滞留検出の候補は check 由来の未完了タスク (`lane != done`, `event` / `fault`)。
+    滞留通知そのもの (`stagnation`) は候補にしない。 -/
 def candidateAges (tasks : List TaskRecord) : List Nat :=
-  (tasks.filter (fun t => t.inTodo && t.kind != .stagnation)).map (fun t => t.ageSeconds)
+  (tasks.filter (fun t => t.lane != .done && t.kind != .stagnation)).map effectiveAge
 
 /-- 2 つの age の大きい方。 -/
 def maxAge (a b : Nat) : Nat := if a ≤ b then b else a
@@ -157,24 +175,72 @@ theorem oldestCandidateAge_example : oldestCandidateAge [1, 100, 50] = some 100 
 example :
     decide ⟨true, 7200⟩
       (oldestCandidateAge (candidateAges [
-        { inTodo := true, kind := .event, ageSeconds := 7201 },
-        { inTodo := true, kind := .fault, ageSeconds := 10 }
+        { lane := .todo, kind := .event, createdAgeSeconds := 7201, updatedAgeSeconds := 7201 },
+        { lane := .todo, kind := .fault, createdAgeSeconds := 10, updatedAgeSeconds := 10 }
       ])) false none = .create := by
   decide
 
-/-- 滞留通知は候補ではない。 -/
-theorem stagnation_notice_is_not_candidate :
-    candidateAges [{ inTodo := true, kind := .stagnation, ageSeconds := 9999 }] = [] := rfl
+/-- 滞留通知はどの open lane でも候補ではない。 -/
+theorem stagnation_notice_is_not_candidate (lane : Lane) (c u : Nat) :
+    candidateAges [{ lane := lane, kind := .stagnation, createdAgeSeconds := c, updatedAgeSeconds := u }] = [] := by
+  cases lane <;> rfl
+
+/-- done lane のタスクは event / fault でも候補ではない。 -/
+theorem done_task_is_not_candidate (kind : Kind) (c u : Nat) :
+    candidateAges [{ lane := .done, kind := kind, createdAgeSeconds := c, updatedAgeSeconds := u }] = [] := by
+  cases kind <;> rfl
 
 /-- 滞留通知だけがある状態では、いくら古くても滞留検出は何もしない。 -/
 theorem stagnation_only_never_fires (cfg : Config) (noticeOpen : Bool) (sinceDone : Option Nat) :
     decide cfg
-      (oldestCandidateAge (candidateAges [{ inTodo := true, kind := .stagnation, ageSeconds := 9999 }]))
+      (oldestCandidateAge (candidateAges [
+        { lane := .todo, kind := .stagnation, createdAgeSeconds := 9999, updatedAgeSeconds := 9999 }
+      ]))
       noticeOpen sinceDone = .none := by
-  have hnone : oldestCandidateAge (candidateAges [{ inTodo := true, kind := .stagnation, ageSeconds := 9999 }]) = none := by
+  have hnone : oldestCandidateAge (candidateAges [
+      { lane := .todo, kind := .stagnation, createdAgeSeconds := 9999, updatedAgeSeconds := 9999 }
+    ]) = none := by
     simp [oldestCandidateAge, candidateAges]
   rw [hnone]
   exact no_candidates_no_action cfg noticeOpen sinceDone
+
+/-- doing / worker は created_at が閾値を超えていても updated_at が閾値以下なら起票しない。 -/
+theorem doing_or_worker_active_no_action (cfg : Config) (t : TaskRecord)
+    (noticeOpen : Bool) (sinceDone : Option Nat)
+    (hLane : t.lane = .doing ∨ t.lane = .worker)
+    (hKind : t.kind ≠ .stagnation)
+    (hActive : t.updatedAgeSeconds ≤ cfg.thresholdSeconds) :
+    decide cfg (oldestCandidateAge (candidateAges [t])) noticeOpen sinceDone = .none := by
+  have hEff : effectiveAge t = t.updatedAgeSeconds := by
+    rcases hLane with h | h <;> simp [effectiveAge, h]
+  have hNotDone : (t.lane != .done) = true := by
+    rcases hLane with h | h <;> simp [h]
+  have hNotStag : (t.kind != .stagnation) = true := by
+    cases hk : t.kind <;> simp_all
+  have hAge : oldestCandidateAge (candidateAges [t]) = some t.updatedAgeSeconds := by
+    simp [candidateAges, hNotDone, hNotStag, oldestCandidateAge, hEff]
+  rw [hAge]
+  exact within_threshold_no_action cfg t.updatedAgeSeconds noticeOpen sinceDone hActive
+
+/-- doing / worker で updated_at からの経過が閾値を超え、open 通知も抑止も無ければ起票する。 -/
+theorem doing_or_worker_stalled_creates (cfg : Config) (t : TaskRecord)
+    (sinceDone : Option Nat)
+    (hEnabled : cfg.enabled = true)
+    (hLane : t.lane = .doing ∨ t.lane = .worker)
+    (hKind : t.kind ≠ .stagnation)
+    (hStalled : cfg.thresholdSeconds < t.updatedAgeSeconds)
+    (hSince : withinRenotify cfg sinceDone = false) :
+    decide cfg (oldestCandidateAge (candidateAges [t])) false sinceDone = .create := by
+  have hEff : effectiveAge t = t.updatedAgeSeconds := by
+    rcases hLane with h | h <;> simp [effectiveAge, h]
+  have hNotDone : (t.lane != .done) = true := by
+    rcases hLane with h | h <;> simp [h]
+  have hNotStag : (t.kind != .stagnation) = true := by
+    cases hk : t.kind <;> simp_all
+  have hAge : oldestCandidateAge (candidateAges [t]) = some t.updatedAgeSeconds := by
+    simp [candidateAges, hNotDone, hNotStag, oldestCandidateAge, hEff]
+  rw [hAge]
+  exact exceeded_without_notice_creates cfg t.updatedAgeSeconds sinceDone hEnabled hStalled hSince
 
 /-- 例: 有効・閾値 7200・候補 age 7200 は起票しない。 -/
 example : decide ⟨true, 7200⟩ (some 7200) false none = .none := by

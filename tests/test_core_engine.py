@@ -4080,6 +4080,40 @@ fault_threshold = 2
         )
         self.assertEqual(stag['action'], 'created')
 
+        # Active doing task (recent updated_at) does not notify; stalled worker fault does notify (engine='rust')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            t_old = app._iso_utc(clock.now() - 500)
+            t_fresh = app._iso_utc(clock.now() - 10)
+            t_stalled = app._iso_utc(clock.now() - 70)
+            conn.execute("UPDATE tasks SET lane='done', updated_at=? WHERE id IN ('live-wake', ?)", (t_old, stag['task_id']))
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('doing-fresh', 't', 'r', '', '', '', '', 'doing', NULL, ?, ?, '', 'monitor', 'd')",
+                (t_old, t_fresh),
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('doing-fresh', 'c1', 'fault', '', 's1', 0, NULL, NULL, ?)",
+                (t_old,),
+            )
+        stag_active = app.detect_task_stagnation(
+            self.db, clock.now(), {'enabled': True, 'threshold_seconds': 60}, engine='rust',
+        )
+        self.assertEqual(stag_active, {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': 'doing-fresh'})
+
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('worker-stalled', 't', 'r', '', '', '', '', 'worker', NULL, ?, ?, '', 'monitor', 'd')",
+                (t_old, t_stalled),
+            )
+            conn.execute(
+                "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('worker-stalled', 'c1', 'fault', '', 's1', 0, NULL, NULL, ?)",
+                (t_old,),
+            )
+        stag_stalled = app.detect_task_stagnation(
+            self.db, clock.now(), {'enabled': True, 'threshold_seconds': 60}, engine='rust',
+        )
+        self.assertEqual(stag_stalled['action'], 'created')
+        self.assertEqual(stag_stalled['oldest_task_id'], 'worker-stalled')
+
     def test_f6_commit_bounds_open_tasks_and_handles_over_3600_open_tasks(self):
         app.ensure_check_schema(self.db)
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
