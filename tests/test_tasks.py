@@ -571,6 +571,20 @@ class TaskCliTests(StoreTestCase):
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertEqual(json.loads(applied.stdout)['lane'], 'done')
 
+    def test_require_no_remaining_は残件がある_task_の_done_遷移を原子的に拒否する(self):
+        store = Store(self.db)
+        store.add_task({**TASK_DEFAULTS, 'id': 't-rem', 'title': '後続検証つき', 'remaining': 'stg デプロイ後の疎通確認'})
+        res = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'done', '--from', 'todo', '--require-no-remaining')
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertEqual(store.tasks()[0]['lane'], 'todo')
+        bad = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'worker', '--require-no-remaining')
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        # check-event-task-reconcile 互換 (--require-no-remaining 無しの --from-remaining CAS) は壊さない
+        store.update_task('t-rem', {'remaining': 'なし'})
+        ok = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'done', '--from', 'todo', '--require-no-remaining')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(store.tasks()[0]['lane'], 'done')
+
     def test_時計が進まなくても_task_の変更前の時刻では完了できない(self):
         store = Store(self.db)
         with patch('cue_model.utc_now', return_value='2026-11-29T00:00:00.000000+00:00'):

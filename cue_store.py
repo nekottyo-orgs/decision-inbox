@@ -605,7 +605,7 @@ class Store:
     def reconcile_lane(self, identifier, lane, machine='', expect=None, *, pane=None, expect_pane=None,
                        expect_machine=None, expect_run=None, expect_request=None, expect_kind=None,
                        expect_remaining=None, expect_decision_id=None, expect_updated_at=None,
-                       bulk_decision_id=None):
+                       bulk_decision_id=None, require_no_remaining=False):
         """reconciler が観測した値が現在も一致する場合だけ、指定された担当の欄をまとめて書く。"""
         for name, value, optional in (('lane', lane, False), ('--from', expect, True)):
             if value not in LANES and not (optional and value is None):
@@ -639,7 +639,11 @@ class Store:
                 raise AppError(400, '--bulk-decision は --from-remaining と一緒に done への遷移でのみ指定してください')
             if expect_decision_id != bulk_decision_id:
                 raise AppError(400, '--bulk-decision は --from-decision-id と同じ判断を指定してください')
+        if require_no_remaining and lane != 'done':
+            raise AppError(400, '--require-no-remaining は done への遷移でのみ指定してください')
         where = 'id=?' + ''.join(f' AND {key} IS ?' for key in conditions)
+        if require_no_remaining:
+            where += " AND (TRIM(remaining) = '' OR remaining LIKE 'なし%')"
         extra_params = ()
         if expect_remaining is not None and lane == 'done':
             # 紐付いた判断の状態は task の更新時刻と独立して変わる。
