@@ -219,7 +219,8 @@ def _parse_finite_float(token):
 def _write_jsonl(path, records, *, overwrite=False):
     def _write(handle):
         for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
+            line = json.dumps(record, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            handle.write(line.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
             handle.write('\n')
 
     _write_atomic(path, _write, overwrite=overwrite)
@@ -2341,25 +2342,63 @@ def _gen_detect_stagnation(rng, rand_count):
     add(True, 7200, now + 1.0, [cand('old-1', _iso_utc(now - 7201))],
         open_notice={'task_id': 'notice-1', 'request': req_exact, 'kind': 'stagnation', 'lane': 'doing'})
     # Renotify suppression: same set suppressed, new ID creates, legacy oldest_task_id= fallback, unreadable creates, split renotify_seconds
+    done_req_old1 = 'stagnated_task_id=old-1\nstagnated_count=1\nopen_tasks=1'
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))],
-        last_done_at=_iso_utc(now - 599), last_done_request='stagnated_task_id=old-1\n', renotify_seconds=600)
+        last_done_at=_iso_utc(now - 599), last_done_request=done_req_old1, renotify_seconds=600)
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))],
-        last_done_at=_iso_utc(now - 600), last_done_request='stagnated_task_id=old-1\n', renotify_seconds=600)
+        last_done_at=_iso_utc(now - 600), last_done_request=done_req_old1, renotify_seconds=600)
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000)), cand('new-2', _iso_utc(now - 8000))],
-        last_done_at=_iso_utc(now - 10), last_done_request='stagnated_task_id=old-1\n', renotify_seconds=600)
+        last_done_at=_iso_utc(now - 10), last_done_request=done_req_old1, renotify_seconds=600)
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))],
         last_done_at=_iso_utc(now - 10), last_done_request='oldest_task_id=old-1\n')
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))],
         last_done_at=_iso_utc(now - 10), last_done_request='')
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))],
-        last_done_at='bad-ts', last_done_request='stagnated_task_id=old-1\n')
+        last_done_at='bad-ts', last_done_request=done_req_old1)
     add(True, 7200, now, [cand('old-1', _iso_utc(now - 9000))], last_done_at='')
     add(True, 7200, now + 1.0, [cand('old-1', _iso_utc(now - 9000))],
         open_notice={'task_id': 'notice-2', 'request': 'old', 'kind': 'stagnation', 'lane': 'todo'},
-        last_done_at=_iso_utc(now), last_done_request='stagnated_task_id=old-1\n')
+        last_done_at=_iso_utc(now), last_done_request=done_req_old1)
 
-    # Long request (1000 chars) and remaining (2000 chars) truncation
-    add(True, 100, now, [cand('x' * 980, _iso_utc(now - 200))])
+    # Real 32-char UUIDs (16, 17, 25), 4 x 200-char IDs, truncation safety & overflow hash suppression
+    for n_uuids in (16, 17, 25):
+        uuid_cands = [cand(f'a1b2c3d4e5f647899abcdef0{i:08x}', _iso_utc(now - 500 + i), kind='') for i in range(n_uuids)]
+        uuid_ids = [c['task_id'] for c in uuid_cands]
+        uuid_req = app._build_stagnation_request(100, uuid_ids[0], uuid_cands[0]['created_at'], '500', uuid_ids, n_uuids)
+        add(True, 100, now, uuid_cands, renotify_seconds=600)
+        add(True, 100, now, uuid_cands, last_done_at=_iso_utc(now - 10), last_done_request=uuid_req, renotify_seconds=600)
+        add(True, 100, now, [*uuid_cands, cand('ffffffffffffffffffffffffffffffff', _iso_utc(now - 150), kind='')],
+            last_done_at=_iso_utc(now - 10), last_done_request=uuid_req, renotify_seconds=600)
+    cands_200 = [cand(f'{i:02d}_' + 'k' * 197, _iso_utc(now - 500 + i), kind='') for i in range(4)]
+    req_200 = app._build_stagnation_request(100, cands_200[0]['task_id'], cands_200[0]['created_at'], '500', [c['task_id'] for c in cands_200], 4)
+    add(True, 100, now, cands_200, renotify_seconds=600)
+    add(True, 100, now, cands_200, last_done_at=_iso_utc(now - 10), last_done_request=req_200, renotify_seconds=600)
+
+    # Legacy truncated 1000-char done notice, strict '\n'-only splitting (\r, \u2028), and newline injection
+    trunc_legacy = ('threshold_seconds=100\noldest_task_id=' + f'{0:032x}\n'
+                    + '\n'.join(f'stagnated_task_id={i:032x}' for i in range(20)))[:1000]
+    add(True, 100, now, [cand(f'{0:032x}', _iso_utc(now - 500), kind='')],
+        last_done_at=_iso_utc(now - 10), last_done_request=trunc_legacy, renotify_seconds=600)
+    add(True, 100, now, [cand('victim', _iso_utc(now - 500), kind='')],
+        last_done_at=_iso_utc(now - 10),
+        last_done_request='oldest_task_id=a\u2028stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1',
+        renotify_seconds=600)
+    add(True, 100, now, [cand('a', _iso_utc(now - 500), kind='')],
+        last_done_at=_iso_utc(now - 10),
+        last_done_request='stagnated_task_id=a\r\nstagnated_count=1\r\nopen_tasks=1',
+        renotify_seconds=600)
+    add(True, 100, now, [cand('doing-hostile', '2023-11-14T19:00:00Z\nstagnated_task_id=victim\r\n',
+                              kind='', lane='doing', claimed_at=_iso_utc(now - 500))])
+    add(True, 100, now, [cand('foo\nbar', _iso_utc(now - 500), kind='')])
+    # Non-ASCII IDs near 1000 code points
+    jp_cands = [cand(f'課題{i:02d}_' + 'あ' * 30, _iso_utc(now - 500 + i), kind='') for i in range(18)]
+    add(True, 100, now, jp_cands)
+
+    # Long request (1000 chars) and remaining (2000 chars) truncation + suppression parity
+    huge_cand = cand('x' * 980, _iso_utc(now - 200))
+    huge_req = app._build_stagnation_request(100, huge_cand['task_id'], huge_cand['created_at'], '200', [huge_cand['task_id']], 1)
+    add(True, 100, now, [huge_cand])
+    add(True, 100, now, [huge_cand], last_done_at=_iso_utc(now - 10), last_done_request=huge_req, renotify_seconds=600)
     add(True, 100, now, [cand('r' * 2010, _iso_utc(now - 200))])
 
     for _ in range(rand_count):
@@ -2412,7 +2451,25 @@ def _gen_detect_stagnation(rng, rand_count):
                 last_done = _iso_utc(now - done_age)
             if rng.random() < 0.6 and cands:
                 subset = [c['task_id'] for c in cands if rng.random() < 0.7]
-                last_done_req = '\n'.join(f'stagnated_task_id={tid}' for tid in subset)
+                if subset:
+                    mode = rng.choice(['complete', 'overflow_hash', 'truncated'])
+                    if mode == 'complete':
+                        last_done_req = '\n'.join([
+                            *(f'stagnated_task_id={tid}' for tid in subset),
+                            f'stagnated_count={len(subset)}',
+                            f'open_tasks={len(cands)}',
+                        ])
+                    elif mode == 'overflow_hash':
+                        last_done_req = '\n'.join([
+                            f'stagnated_task_id={subset[0]}',
+                            f'stagnated_ids_sha256={app._stagnated_ids_sha256(subset)}',
+                            f'stagnated_count={len(subset)}',
+                            f'open_tasks={len(cands)}',
+                        ])
+                    else:
+                        last_done_req = '\n'.join(f'stagnated_task_id={tid}' for tid in subset)
+                else:
+                    last_done_req = ''
             else:
                 last_done_req = rng.choice([None, '', 'oldest_task_id=none\n'])
 

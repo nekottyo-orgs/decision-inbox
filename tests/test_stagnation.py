@@ -13,8 +13,12 @@ from app import (
     CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
     CHECK_STAGNATION_DONE_WHEN,
     CHECK_STAGNATION_TITLE,
+    TASK_LIMITS,
     CheckConfigError,
     Store,
+    _build_stagnation_request,
+    _parse_stagnation_notified_request,
+    _stagnated_ids_sha256,
     detect_task_stagnation,
     ensure_check_schema,
     load_and_validate_checks_config,
@@ -804,6 +808,464 @@ class TaskStagnationTests(StoreTestCase):
 
         self.tick(done_at + 100)
         self.assertEqual(len(self.notices()), 1)
+
+    # --- 32 文字 UUID 切り詰め防止・末尾保持・done 後の再通知抑止・境界値 ---
+
+    def _find_adapter_binary(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        return next(
+            (p for p in (
+                repo_root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
+                repo_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
+                repo_root / 'cue-core-adapter',
+            ) if p.is_file()),
+            None,
+        )
+
+    def test_real_uuid_request_truncation_safety_and_renotify_suppression(self):
+        import os
+        import uuid
+
+        adapter = self._find_adapter_binary()
+        engines = ('python', 'rust') if adapter is not None else ('python',)
+        limit = TASK_LIMITS['request']
+        now = 1_700_000_000.0
+        cfg = {
+            'enabled': True,
+            'threshold_seconds': 100,
+            'active_threshold_seconds': 100,
+            'renotify_seconds': 600,
+        }
+
+        for count in (16, 17, 21, 25):
+            # 実運用と同等の 32 文字 UUID を生成 (固定シード相当の決定的な 32 桁 hex UUID + uuid4 検証)
+            uuids = [uuid.UUID(int=(0x1234567890abcdef0123456789ab0000 + i)).hex for i in range(count)]
+            self.assertTrue(all(len(u) == 32 for u in uuids))
+            requests_by_engine = {}
+
+            for engine in engines:
+                db_path = self.root / f'uuid-{count}-{engine}.sqlite3'
+                Store(db_path)
+                ensure_check_schema(db_path)
+                with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+                    for i, uid in enumerate(uuids):
+                        ts = _ts(now - 500 + i)
+                        conn.execute(
+                            '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                                created_at, updated_at, machine, kind, done_when, claimed_at)
+                               VALUES(?, ?, '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                            (uid, f'task {i}', ts, ts),
+                        )
+
+                env_patch = {'DECISION_INBOX_CORE_ADAPTER': str(adapter)} if adapter is not None else {}
+                with mock.patch.dict(os.environ, env_patch):
+                    res1 = detect_task_stagnation(db_path, now, cfg, engine=engine)
+                    self.assertEqual(res1['action'], 'created', (count, engine, res1))
+                    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                        req = conn.execute('SELECT request FROM tasks WHERE id=?', (res1['task_id'],)).fetchone()[0]
+                    requests_by_engine[engine] = req
+
+                    # (a) 本文は上限以内、途中切れ ID 行ゼロ、末尾 2 行が完全
+                    self.assertLessEqual(len(req), limit, (count, engine, len(req)))
+                    lines = req.split('\n')
+                    listed = [
+                        line[len('stagnated_task_id='):]
+                        for line in lines
+                        if line.startswith('stagnated_task_id=')
+                    ]
+                    expected_set = set(uuids)
+                    for tid in listed:
+                        self.assertEqual(len(tid), 32, f'partial UUID line: {tid!r}')
+                        self.assertIn(tid, expected_set)
+                    self.assertEqual(listed, uuids[:len(listed)])
+                    self.assertEqual(lines[-2], f'stagnated_count={count}')
+                    self.assertEqual(lines[-1], f'open_tasks={count}')
+                    if count == 16:
+                        self.assertEqual(len(listed), 16)
+                        self.assertNotIn('stagnated_ids_sha256=', req)
+                    else:
+                        self.assertGreater(len(listed), 0)
+                        self.assertLess(len(listed), count)
+                        self.assertEqual(
+                            lines[-3],
+                            f'stagnated_ids_sha256={_stagnated_ids_sha256(uuids)}',
+                        )
+
+                    # (b) done 後の次 tick は新規滞留なしなら renotify_seconds 内で抑止される
+                    done_at = now + 10.0
+                    with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
+                        Store(db_path).reconcile_lane(res1['task_id'], 'done')
+                    res2 = detect_task_stagnation(db_path, done_at + 1.0, cfg, engine=engine)
+                    self.assertEqual(res2['action'], 'suppressed', (count, engine, res2))
+                    res3 = detect_task_stagnation(db_path, done_at + 599.0, cfg, engine=engine)
+                    self.assertEqual(res3['action'], 'suppressed', (count, engine, res3))
+
+                    # 間隔ちょうどでは再起票する
+                    res_after = detect_task_stagnation(db_path, done_at + 600.0, cfg, engine=engine)
+                    self.assertEqual(res_after['action'], 'created', (count, engine, res_after))
+                    with mock.patch('cue_model.utc_now', return_value=_ts(done_at + 601.0)):
+                        Store(db_path).reconcile_lane(res_after['task_id'], 'done')
+
+                    # 未列挙枠の後ろに新規 UUID を 1 件追加すれば、間隔内でも即再起票 (誤抑止しない)
+                    new_uid = uuid.UUID(int=0xffffffffffffffffffffffffffffffff).hex
+                    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+                        ts_new = _ts(done_at + 602.0 - 200.0)
+                        conn.execute(
+                            '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                                created_at, updated_at, machine, kind, done_when, claimed_at)
+                               VALUES(?, 'new', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                            (new_uid, ts_new, ts_new),
+                        )
+                    res_new = detect_task_stagnation(db_path, done_at + 602.0, cfg, engine=engine)
+                    self.assertEqual(res_new['action'], 'created', (count, engine, res_new))
+                    with mock.patch('cue_model.utc_now', return_value=_ts(done_at + 603.0)):
+                        Store(db_path).reconcile_lane(res_new['task_id'], 'done')
+
+                    # 省略が発生したケースで「未列挙の 1 件完了 + 新規 1 件追加」(総件数・先頭列挙が同一) でも再起票
+                    if count > len(listed):
+                        Store(db_path).reconcile_lane(new_uid, 'done')
+                        swapped_uid = uuid.UUID(int=0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee).hex
+                        with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+                            ts_sw = _ts(done_at + 604.0 - 200.0)
+                            conn.execute(
+                                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                                    created_at, updated_at, machine, kind, done_when, claimed_at)
+                                   VALUES(?, 'swapped', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                                (swapped_uid, ts_sw, ts_sw),
+                            )
+                        res_swap = detect_task_stagnation(db_path, done_at + 604.0, cfg, engine=engine)
+                        self.assertEqual(res_swap['action'], 'created', (count, engine, res_swap))
+
+            if len(requests_by_engine) == 2:
+                self.assertEqual(
+                    requests_by_engine['python'],
+                    requests_by_engine['rust'],
+                    f'count={count}: Python/Rust request body mismatch',
+                )
+
+    def test_request_exact_limit_boundaries_and_200_char_ids(self):
+        import os
+
+        adapter = self._find_adapter_binary()
+        limit = TASK_LIMITS['request']
+        now = 1_700_000_000.0
+        ts = _ts(now - 500)
+        cfg = {'enabled': True, 'threshold_seconds': 100, 'active_threshold_seconds': 100, 'renotify_seconds': 600}
+
+        # 1. 200-char IDs x 4: no partial ID, tail intact, done -> next tick suppresses
+        ids_200 = [f'{i:02d}_' + 'k' * 197 for i in range(4)]
+        self.assertTrue(all(len(tid) == 200 for tid in ids_200))
+        self.commit_config(self.stagnation_config(threshold=100, renotify=600))
+        for i, tid in enumerate(ids_200):
+            self.seed_manual_task(tid, now - 500 + i)
+        self.tick(now)
+        notice = self.notices()[0]
+        req = notice['request']
+        self.assertLessEqual(len(req), limit)
+        lines = req.split('\n')
+        listed = [l[len('stagnated_task_id='):] for l in lines if l.startswith('stagnated_task_id=')]
+        self.assertEqual(listed, ids_200[:2])
+        self.assertEqual(lines[-3], f'stagnated_ids_sha256={_stagnated_ids_sha256(ids_200)}')
+        self.assertEqual(lines[-2], 'stagnated_count=4')
+        self.assertEqual(lines[-1], 'open_tasks=4')
+
+        done_at = now + 10.0
+        with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
+            Store(self.db).reconcile_lane(notice['id'], 'done')
+        self.tick(done_at + 1.0)
+        self.assertEqual(self.notices(), [], '4 x 200-char IDs must suppress on next tick after done')
+
+        # 2. Fast-path exact 1000 vs 1001 boundary
+        fixed_15 = [f'{i:032x}' for i in range(15)]
+        probe = _build_stagnation_request(100, fixed_15[0], ts, '500', [*fixed_15, 'z'], 16)
+        extra = limit - len(probe)
+        exact_ids = [*fixed_15, 'z' * (1 + extra)]
+        over_ids = [*fixed_15, 'z' * (2 + extra)]
+
+        req_exact = _build_stagnation_request(100, exact_ids[0], ts, '500', exact_ids, 16)
+        self.assertEqual(len(req_exact), 1000)
+        self.assertNotIn('stagnated_ids_sha256=', req_exact)
+        self.assertTrue(req_exact.endswith('stagnated_count=16\nopen_tasks=16'))
+        self.assertEqual(
+            [l[len('stagnated_task_id='):] for l in req_exact.split('\n') if l.startswith('stagnated_task_id=')],
+            exact_ids,
+        )
+
+        req_over = _build_stagnation_request(100, over_ids[0], ts, '500', over_ids, 16)
+        self.assertLessEqual(len(req_over), 1000)
+        self.assertIn('stagnated_ids_sha256=', req_over)
+        self.assertTrue(req_over.endswith('stagnated_count=16\nopen_tasks=16'))
+        over_listed = [l[len('stagnated_task_id='):] for l in req_over.split('\n') if l.startswith('stagnated_task_id=')]
+        self.assertTrue(all(tid in set(over_ids) for tid in over_listed))
+
+        # 3. Overflow-path exact 1000 vs 1001 boundary
+        ov_13 = [f'{i:032x}' for i in range(13)]
+        ov_tail = [f'{i:032x}' for i in range(14, 21)]
+        ov_13_len = len(_build_stagnation_request(100, ov_13[0], ts, '500', [*ov_13, 'q' * 300, *ov_tail], 21))
+        exact_14_len = (limit - ov_13_len) - (1 + len('stagnated_task_id='))
+        req_ov_exact = _build_stagnation_request(100, ov_13[0], ts, '500', [*ov_13, 'm' * exact_14_len, *ov_tail], 21)
+        self.assertEqual(len(req_ov_exact), 1000)
+        self.assertEqual(sum(1 for l in req_ov_exact.split('\n') if l.startswith('stagnated_task_id=')), 14)
+        self.assertTrue(req_ov_exact.endswith('stagnated_count=21\nopen_tasks=21'))
+
+        req_ov_over = _build_stagnation_request(100, ov_13[0], ts, '500', [*ov_13, 'm' * (exact_14_len + 1), *ov_tail], 21)
+        self.assertEqual(len(req_ov_over), ov_13_len)
+        self.assertEqual(sum(1 for l in req_ov_over.split('\n') if l.startswith('stagnated_task_id=')), 13)
+        self.assertTrue(req_ov_over.endswith('stagnated_count=21\nopen_tasks=21'))
+
+        # 4. Extreme 980-char ID: tail intact, suppresses exact ID, never suppresses truncated prefix
+        huge_id = 'h' * 980
+        db_huge = self.root / 'huge.sqlite3'
+        Store(db_huge)
+        ensure_check_schema(db_huge)
+        with contextlib.closing(sqlite3.connect(db_huge)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                    created_at, updated_at, machine, kind, done_when, claimed_at)
+                   VALUES(?, 'huge', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                (huge_id, ts, ts),
+            )
+        res_h = detect_task_stagnation(db_huge, now, cfg, engine='python')
+        self.assertEqual(res_h['action'], 'created')
+        with contextlib.closing(sqlite3.connect(db_huge)) as conn:
+            huge_req = conn.execute('SELECT request FROM tasks WHERE id=?', (res_h['task_id'],)).fetchone()[0]
+        self.assertEqual(len(huge_req), 1000)
+        self.assertNotIn('stagnated_task_id=', huge_req)
+        self.assertTrue(huge_req.endswith('stagnated_count=1\nopen_tasks=1'))
+        with mock.patch('cue_model.utc_now', return_value=_ts(now + 1)):
+            Store(db_huge).reconcile_lane(res_h['task_id'], 'done')
+        self.assertEqual(detect_task_stagnation(db_huge, now + 2, cfg, engine='python')['action'], 'suppressed')
+
+        # Prefix collision check: a task whose ID equals the truncated oldest_task_id must NOT be suppressed
+        trunc_prefix = next(l[len('oldest_task_id='):] for l in huge_req.split('\n') if l.startswith('oldest_task_id='))
+        self.assertLess(len(trunc_prefix), len(huge_id))
+        Store(db_huge).reconcile_lane(huge_id, 'done')
+        with contextlib.closing(sqlite3.connect(db_huge)) as conn, conn:
+            conn.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                    created_at, updated_at, machine, kind, done_when, claimed_at)
+                   VALUES(?, 'prefix', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                (trunc_prefix, ts, ts),
+            )
+        self.assertEqual(detect_task_stagnation(db_huge, now + 3, cfg, engine='python')['action'], 'created')
+
+        # 5. Multi-byte UTF-8 IDs parity between Python and Rust
+        if adapter is not None:
+            jp_ids = [f'課題{i:02d}_' + 'あ' * 30 for i in range(18)]
+            db_jp_py = self.root / 'jp-py.sqlite3'
+            db_jp_rs = self.root / 'jp-rs.sqlite3'
+            for db_jp in (db_jp_py, db_jp_rs):
+                Store(db_jp)
+                ensure_check_schema(db_jp)
+                with contextlib.closing(sqlite3.connect(db_jp)) as conn, conn:
+                    for i, tid in enumerate(jp_ids):
+                        t = _ts(now - 500 + i)
+                        conn.execute(
+                            '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                                created_at, updated_at, machine, kind, done_when, claimed_at)
+                               VALUES(?, 'jp', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                            (tid, t, t),
+                        )
+            with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(adapter)}):
+                r_py = detect_task_stagnation(db_jp_py, now, cfg, engine='python')
+                r_rs = detect_task_stagnation(db_jp_rs, now, cfg, engine='rust')
+            with contextlib.closing(sqlite3.connect(db_jp_py)) as c_py, contextlib.closing(sqlite3.connect(db_jp_rs)) as c_rs:
+                req_py = c_py.execute('SELECT request FROM tasks WHERE id=?', (r_py['task_id'],)).fetchone()[0]
+                req_rs = c_rs.execute('SELECT request FROM tasks WHERE id=?', (r_rs['task_id'],)).fetchone()[0]
+            self.assertEqual(req_py, req_rs)
+            self.assertLessEqual(len(req_py), 1000)
+
+    def test_legacy_truncated_done_notice_fails_closed_without_wrong_suppression(self):
+        import os
+
+        adapter = self._find_adapter_binary()
+        engines = ('python', 'rust') if adapter is not None else ('python',)
+        now = 1_700_000_000.0
+        cfg = {'enabled': True, 'threshold_seconds': 100, 'active_threshold_seconds': 100, 'renotify_seconds': 600}
+
+        # Pre-fix [:1000] truncation cutting the 17th UUID mid-line and dropping tail lines
+        legacy_lines = [
+            'threshold_seconds=100',
+            f'oldest_task_id={0:032x}',
+            f'oldest_created_at={_ts(now - 500)}',
+            'age_seconds=500',
+            *(f'stagnated_task_id={i:032x}' for i in range(17)),
+            'stagnated_count=17',
+            'open_tasks=17',
+        ]
+        truncated_req = '\n'.join(legacy_lines)[:1000]
+        self.assertEqual(len(truncated_req), 1000)
+        last_line = truncated_req.split('\n')[-1]
+        self.assertTrue(last_line.startswith('stagnated_task_id='))
+        cut_fragment = last_line[len('stagnated_task_id='):]
+        self.assertTrue(0 < len(cut_fragment) < 32)
+        self.assertIsNone(_parse_stagnation_notified_request(truncated_req))
+
+        # Also check mid-stagnated_count, mid-oldest_task_id, and mid-key-prefix truncations
+        self.assertIsNone(_parse_stagnation_notified_request(
+            'threshold_seconds=100\noldest_task_id=a\nstagnated_task_id=a\nstagnated_count=1'
+        ))
+        self.assertIsNone(_parse_stagnation_notified_request(
+            ('threshold_seconds=100\noldest_task_id=' + 'q' * 990)[:1000]
+        ))
+        prefix_cut = (
+            'threshold_seconds=100\noldest_task_id='
+            + 'p' * (1000 - len('threshold_seconds=100\noldest_task_id=\noldest_created_at=2023-11-14T20:00:00Z\nage_seconds=500\nstagnated_ta'))
+            + '\noldest_created_at=2023-11-14T20:00:00Z\nage_seconds=500\nstagnated_ta'
+        )
+        self.assertEqual(len(prefix_cut), 1000)
+        self.assertIsNone(_parse_stagnation_notified_request(prefix_cut))
+
+        for engine in engines:
+            db_path = self.root / f'legacy-trunc-{engine}.sqlite3'
+            Store(db_path)
+            ensure_check_schema(db_path)
+            with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+                # Victim task whose ID equals the truncated 17th UUID fragment
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES(?, 'victim', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                    (cut_fragment, _ts(now - 500), _ts(now - 500)),
+                )
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES('done-trunc', 'done', ?, '', '', '', '', 'done', NULL, ?, ?, '', 'monitor', 'done', '')''',
+                    (truncated_req, _ts(now - 10), _ts(now - 10)),
+                )
+                conn.execute(
+                    '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
+                                               notified_at, last_wake_attempt_at, created_at)
+                       VALUES('done-trunc', 'task-stagnation', 'stagnation', '', '', 0, NULL, NULL, ?)''',
+                    (_ts(now - 10),),
+                )
+            env_patch = {'DECISION_INBOX_CORE_ADAPTER': str(adapter)} if adapter is not None else {}
+            with mock.patch.dict(os.environ, env_patch):
+                res = detect_task_stagnation(db_path, now, cfg, engine=engine)
+            self.assertEqual(
+                res['action'], 'created',
+                f'{engine}: truncated done notice must fail closed and never wrongly suppress {cut_fragment!r}',
+            )
+
+    def test_newline_injection_and_strict_lf_line_splitting_parity(self):
+        import os
+
+        adapter = self._find_adapter_binary()
+        engines = ('python', 'rust') if adapter is not None else ('python',)
+        now = 1_700_000_000.0
+        cfg = {'enabled': True, 'threshold_seconds': 100, 'active_threshold_seconds': 100, 'renotify_seconds': 600}
+
+        # Strict '\n'-only splitting: \u2028 / \u2029 / \r / \x85 must NOT forge lines
+        for bad_req in (
+            'oldest_task_id=a\u2028stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1',
+            'oldest_task_id=a\u2029stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1',
+            'oldest_task_id=a\x85stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1',
+            'stagnated_task_id=victim\r\nstagnated_count=1\r\nopen_tasks=1',
+        ):
+            self.assertIsNone(_parse_stagnation_notified_request(bad_req), repr(bad_req))
+
+        for engine in engines:
+            env_patch = {'DECISION_INBOX_CORE_ADAPTER': str(adapter)} if adapter is not None else {}
+
+            # 1. Hostile created_at on doing task (baseline uses valid claimed_at)
+            db_ca = self.root / f'hostile-ca-{engine}.sqlite3'
+            Store(db_ca)
+            ensure_check_schema(db_ca)
+            with contextlib.closing(sqlite3.connect(db_ca)) as conn, conn:
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES('doing-1', 't', '', '', '', '', '', 'doing', NULL, ?, ?, '', 'implement', 'done', ?)''',
+                    ('2023-11-14T19:00:00Z\nstagnated_task_id=victim\r\nopen_tasks=99', _ts(now - 1), _ts(now - 500)),
+                )
+            with mock.patch.dict(os.environ, env_patch):
+                res = detect_task_stagnation(db_ca, now, cfg, engine=engine)
+            self.assertEqual(res['action'], 'created', engine)
+            with contextlib.closing(sqlite3.connect(db_ca)) as conn:
+                req = conn.execute('SELECT request FROM tasks WHERE id=?', (res['task_id'],)).fetchone()[0]
+            self.assertNotIn('\r', req)
+            self.assertNotIn('\x00', req)
+            self.assertNotIn('stagnated_task_id=victim', req.split('\n'))
+            self.assertTrue(req.endswith('stagnated_count=1\nopen_tasks=1'))
+
+            # 2. Hostile task_id containing '\n': no line injection, no collision with 'foobar', exact match suppresses
+            db_tid = self.root / f'hostile-tid-{engine}.sqlite3'
+            Store(db_tid)
+            ensure_check_schema(db_tid)
+            with contextlib.closing(sqlite3.connect(db_tid)) as conn, conn:
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES(?, 't', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                    ('foo\nbar', _ts(now - 500), _ts(now - 500)),
+                )
+            with mock.patch.dict(os.environ, env_patch):
+                res_tid = detect_task_stagnation(db_tid, now, cfg, engine=engine)
+            self.assertEqual(res_tid['action'], 'created', engine)
+            with contextlib.closing(sqlite3.connect(db_tid)) as conn:
+                req_tid, rem_tid = conn.execute(
+                    'SELECT request, remaining FROM tasks WHERE id=?', (res_tid['task_id'],)
+                ).fetchone()
+            self.assertNotIn('\r', req_tid)
+            self.assertNotIn('\n', rem_tid)
+            self.assertNotIn('\r', rem_tid)
+            self.assertNotIn('stagnated_task_id=foobar', req_tid)
+            self.assertIn('stagnated_ids_sha256=', req_tid)
+
+            with mock.patch('cue_model.utc_now', return_value=_ts(now + 1)):
+                Store(db_tid).reconcile_lane(res_tid['task_id'], 'done')
+            with mock.patch.dict(os.environ, env_patch):
+                self.assertEqual(
+                    detect_task_stagnation(db_tid, now + 2, cfg, engine=engine)['action'],
+                    'suppressed',
+                    engine,
+                )
+            # Different task 'foobar' must NOT be wrongly suppressed
+            Store(db_tid).reconcile_lane('foo\nbar', 'done')
+            with contextlib.closing(sqlite3.connect(db_tid)) as conn, conn:
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES('foobar', 't', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                    (_ts(now - 500), _ts(now - 500)),
+                )
+            with mock.patch.dict(os.environ, env_patch):
+                self.assertEqual(
+                    detect_task_stagnation(db_tid, now + 3, cfg, engine=engine)['action'],
+                    'created',
+                    engine,
+                )
+
+            # 3. \u2028 in last_done_request must NOT suppress 'victim' in either engine
+            db_u2028 = self.root / f'u2028-{engine}.sqlite3'
+            Store(db_u2028)
+            ensure_check_schema(db_u2028)
+            with contextlib.closing(sqlite3.connect(db_u2028)) as conn, conn:
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES('victim', 't', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                    (_ts(now - 500), _ts(now - 500)),
+                )
+                conn.execute(
+                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                        created_at, updated_at, machine, kind, done_when, claimed_at)
+                       VALUES('done-u2028', 'done', ?, '', '', '', '', 'done', NULL, ?, ?, '', 'monitor', 'done', '')''',
+                    ('oldest_task_id=a\u2028stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1', _ts(now - 10), _ts(now - 10)),
+                )
+                conn.execute(
+                    '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake,
+                                               notified_at, last_wake_attempt_at, created_at)
+                       VALUES('done-u2028', 'task-stagnation', 'stagnation', '', '', 0, NULL, NULL, ?)''',
+                    (_ts(now - 10),),
+                )
+            with mock.patch.dict(os.environ, env_patch):
+                self.assertEqual(
+                    detect_task_stagnation(db_u2028, now, cfg, engine=engine)['action'],
+                    'created',
+                    engine,
+                )
 
 
 if __name__ == '__main__':

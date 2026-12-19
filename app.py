@@ -24,6 +24,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -2087,24 +2088,242 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
     return checkout_root, config_dir, validated, stagnation_cfg, core_engine_cfg
 
 
-def _extract_stagnation_notified_ids(request_text):
-    """直近 done 通知の request から滞留 ID 集合を読む。無ければ oldest_task_id= の 1 件。"""
+_STAGNATION_IDS_HASH_DOMAIN = b'cue-stagnation-ids-v1\n'
+
+
+def _sanitize_stagnation_value(value):
+    return value.replace('\x00', '').replace('\r', '').replace('\n', '')
+
+
+def _is_listable_stagnation_id(task_id):
+    return (
+        bool(task_id)
+        and ('\x00' not in task_id)
+        and ('\r' not in task_id)
+        and ('\n' not in task_id)
+    )
+
+
+def _stagnated_ids_sha256(stagnated_ids):
+    hasher = hashlib.sha256()
+    hasher.update(_STAGNATION_IDS_HASH_DOMAIN)
+    for tid in sorted(set(stagnated_ids)):
+        encoded = tid.encode('utf-8')
+        hasher.update(f'{len(encoded)}:'.encode('ascii'))
+        hasher.update(encoded)
+        hasher.update(b'\n')
+    return hasher.hexdigest()
+
+
+def _parse_positive_ascii_i64(val):
+    if not val or not val.isascii() or not val.isdigit():
+        return None
+    n = int(val)
+    if n < 1 or n > SQLITE_INT64_MAX:
+        return None
+    return n
+
+
+def _is_lower_hex_64(val):
+    return len(val) == 64 and all(('0' <= ch <= '9') or ('a' <= ch <= 'f') for ch in val)
+
+
+def _parse_stagnation_notified_request(request_text):
+    """直近 done 通知の request を '\\n' のみで分割して読み戻す (fail-closed)。
+
+    戻り値は (ids_set, ids_sha256_or_none)、読めない・切り詰め・不正時は None。
+    """
     if not isinstance(request_text, str) or not request_text:
-        return set()
-    ids = set()
+        return None
+    lines = request_text.split('\n')
+    stagnated_ids = set()
     oldest_fallback = None
-    for line in request_text.splitlines():
+    saw_oldest_task_id = False
+    ids_sha256 = None
+    stagnated_count = None
+    open_tasks = None
+
+    saw_stagnated_id = False
+    saw_ids_sha256 = False
+    saw_stagnated_count = False
+    saw_open_tasks = False
+    saw_todo_check_tasks = False
+
+    for idx, line in enumerate(lines):
+        if saw_open_tasks:
+            if line:
+                return None
+            continue
         if line.startswith('stagnated_task_id='):
-            value = line[len('stagnated_task_id='):]
-            if value:
-                ids.add(value)
-        elif line.startswith('oldest_task_id=') and oldest_fallback is None:
-            value = line[len('oldest_task_id='):]
-            if value:
-                oldest_fallback = value
-    if ids:
-        return ids
-    return {oldest_fallback} if oldest_fallback is not None else set()
+            saw_stagnated_id = True
+            val = line[len('stagnated_task_id='):]
+            if (
+                not val
+                or '\r' in val
+                or '\x00' in val
+                or saw_ids_sha256
+                or saw_stagnated_count
+            ):
+                return None
+            stagnated_ids.add(val)
+        elif line.startswith('stagnated_ids_sha256='):
+            val = line[len('stagnated_ids_sha256='):]
+            if saw_ids_sha256 or saw_stagnated_count or not _is_lower_hex_64(val):
+                return None
+            saw_ids_sha256 = True
+            ids_sha256 = val
+        elif line.startswith('stagnated_count='):
+            if saw_stagnated_count:
+                return None
+            saw_stagnated_count = True
+            stagnated_count = _parse_positive_ascii_i64(line[len('stagnated_count='):])
+            if stagnated_count is None:
+                return None
+        elif line.startswith('open_tasks='):
+            if not saw_stagnated_count:
+                return None
+            saw_open_tasks = True
+            open_tasks = _parse_positive_ascii_i64(line[len('open_tasks='):])
+            if open_tasks is None:
+                return None
+        elif line.startswith('oldest_task_id='):
+            if not saw_oldest_task_id:
+                saw_oldest_task_id = True
+                val = line[len('oldest_task_id='):]
+                if val and '\r' not in val and '\x00' not in val:
+                    oldest_fallback = (val, idx)
+        elif line.startswith('todo_check_tasks='):
+            if _parse_positive_ascii_i64(line[len('todo_check_tasks='):]) is not None:
+                saw_todo_check_tasks = True
+
+    is_modern = saw_stagnated_id or saw_ids_sha256 or saw_stagnated_count or saw_open_tasks
+    if is_modern:
+        if stagnated_count is None or open_tasks is None:
+            return None
+        if open_tasks < stagnated_count:
+            return None
+        if ids_sha256 is None and not stagnated_ids:
+            return None
+        if len(stagnated_ids) > stagnated_count:
+            return None
+        return (stagnated_ids, ids_sha256)
+
+    if oldest_fallback is not None:
+        val, idx = oldest_fallback
+        if idx + 1 >= len(lines):
+            return None
+        if len(request_text) >= TASK_LIMITS['request'] and not saw_todo_check_tasks:
+            return None
+        return ({val}, None)
+
+    return None
+
+
+def _extract_stagnation_notified_ids(request_text):
+    """直近 done 通知の request から滞留 ID 集合を読む。読めない・切り詰め時は空集合 (fail-closed)。"""
+    parsed = _parse_stagnation_notified_request(request_text)
+    return parsed[0] if parsed is not None else set()
+
+
+def _has_new_stagnated_id(stagnated_ids, prev_record):
+    if prev_record is None:
+        return True
+    if not stagnated_ids:
+        return False
+    prev_ids, prev_hash = prev_record
+    if prev_hash is not None and _stagnated_ids_sha256(stagnated_ids) == prev_hash:
+        return False
+    if prev_ids and all(tid in prev_ids for tid in stagnated_ids):
+        return False
+    return True
+
+
+def _build_stagnation_request(
+    threshold_seconds, oldest_task_id, oldest_created_at, age_seconds, stagnated_ids, open_tasks,
+):
+    """TASK_LIMITS['request'] 以内で末尾件数を必ず保持し、行の途中切り詰めを起こさない通知本文を構築する。"""
+    limit = TASK_LIMITS['request']
+    id_val = _sanitize_stagnation_value(oldest_task_id)
+    ts_val = _sanitize_stagnation_value(oldest_created_at)
+    age_val = _sanitize_stagnation_value(str(age_seconds))
+
+    h0 = f'threshold_seconds={int(threshold_seconds)}'
+    h1 = f'oldest_task_id={id_val}'
+    h2 = f'oldest_created_at={ts_val}'
+    h3 = f'age_seconds={age_val}'
+    t_count = f'stagnated_count={len(stagnated_ids)}'
+    t_open = f'open_tasks={int(open_tasks)}'
+
+    if (
+        len(stagnated_ids) <= CHECK_STAGNATION_MAX_LISTED
+        and all(_is_listable_stagnation_id(tid) for tid in stagnated_ids)
+    ):
+        full_lines = [h0, h1, h2, h3]
+        for tid in stagnated_ids:
+            full_lines.append(f'stagnated_task_id={tid}')
+        full_lines.append(t_count)
+        full_lines.append(t_open)
+        full_body = '\n'.join(full_lines)
+        if len(full_body) <= limit:
+            return full_body
+
+    t_hash = f'stagnated_ids_sha256={_stagnated_ids_sha256(stagnated_ids)}'
+    tail_str = f'{t_hash}\n{t_count}\n{t_open}'
+    tail_chars = len(tail_str)
+
+    header_str = f'{h0}\n{h1}\n{h2}\n{h3}'
+    base_chars = len(header_str) + 1 + tail_chars
+
+    if base_chars <= limit:
+        budget = limit - base_chars
+        listed_lines = []
+        for tid in stagnated_ids[:CHECK_STAGNATION_MAX_LISTED]:
+            if not _is_listable_stagnation_id(tid):
+                continue
+            line = f'stagnated_task_id={tid}'
+            cost = 1 + len(line)
+            if cost <= budget:
+                listed_lines.append(line)
+                budget -= cost
+            else:
+                break
+        return '\n'.join([h0, h1, h2, h3, *listed_lines, t_hash, t_count, t_open])
+
+    fixed_chars = (
+        len(h0)
+        + 1
+        + len('oldest_task_id=')
+        + 1
+        + len('oldest_created_at=')
+        + 1
+        + len(h3)
+        + 1
+        + tail_chars
+    )
+    header_val_budget = max(0, limit - fixed_chars)
+    ts_reserved = min(len(ts_val), 64, header_val_budget)
+    id_keep = min(len(id_val), header_val_budget - ts_reserved)
+    ts_keep = min(len(ts_val), header_val_budget - id_keep)
+
+    raw = '\n'.join([
+        h0,
+        f'oldest_task_id={id_val[:id_keep]}',
+        f'oldest_created_at={ts_val[:ts_keep]}',
+        h3,
+        t_hash,
+        t_count,
+        t_open,
+    ])
+    return raw[:limit]
+
+
+def _build_stagnation_remaining(oldest_task_id, age_seconds, stagnated_count, open_tasks):
+    id_val = _sanitize_stagnation_value(oldest_task_id)
+    age_val = _sanitize_stagnation_value(str(age_seconds))
+    return (
+        f'oldest={id_val} age={age_val}s '
+        f'stagnated={int(stagnated_count)} open={int(open_tasks)}'
+    )[:TASK_LIMITS['remaining']]
 
 
 def detect_task_stagnation(
@@ -2324,22 +2543,19 @@ def detect_task_stagnation(
         oldest, oldest_age, oldest_threshold = stagnated[0]
         stagnated_ids = [row['task_id'] for row, _, _ in stagnated]
         total = len(rows)
-        # check 名やタスク題名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数だけにする。
-        request_lines = [
-            f'threshold_seconds={oldest_threshold}',
-            f'oldest_task_id={oldest["task_id"]}',
-            f'oldest_created_at={oldest["created_at"]}',
-            f'age_seconds={int(oldest_age)}',
-        ]
-        for tid in stagnated_ids[:CHECK_STAGNATION_MAX_LISTED]:
-            request_lines.append(f'stagnated_task_id={tid}')
-        request_lines.append(f'stagnated_count={len(stagnated_ids)}')
-        request_lines.append(f'open_tasks={int(total)}')
-        request = '\n'.join(request_lines).replace('\x00', '')[:TASK_LIMITS['request']]
-        remaining = (
-            f'oldest={oldest["task_id"]} age={int(oldest_age)}s '
-            f'stagnated={len(stagnated_ids)} open={int(total)}'
-        )[:TASK_LIMITS['remaining']]
+        age_str = str(int(oldest_age))
+        # check 名やタスク題名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数・ハッシュだけにする。
+        request = _build_stagnation_request(
+            oldest_threshold,
+            oldest['task_id'],
+            oldest['created_at'],
+            age_str,
+            stagnated_ids,
+            total,
+        )
+        remaining = _build_stagnation_remaining(
+            oldest['task_id'], age_str, len(stagnated_ids), total,
+        )
 
         open_notice = connection.execute(
             '''SELECT t.id AS task_id, t.request, t.updated_at
@@ -2372,8 +2588,8 @@ def detect_task_stagnation(
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
         if last_done is not None and last_done['done_at']:
-            prev_ids = _extract_stagnation_notified_ids(last_done['request'])
-            has_new = (not prev_ids) or any(tid not in prev_ids for tid in stagnated_ids)
+            prev_record = _parse_stagnation_notified_request(last_done['request'])
+            has_new = _has_new_stagnated_id(stagnated_ids, prev_record)
             if not has_new:
                 try:
                     since_done = float(now_ts) - _parse_iso_ts(last_done['done_at'])
