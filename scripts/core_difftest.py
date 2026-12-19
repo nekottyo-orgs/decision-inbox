@@ -2319,10 +2319,16 @@ def _gen_detect_stagnation(rng, rand_count):
     add(True, 100, now, [cand('at-bound', _iso_utc(now - 100))])
     add(True, 100, now, [cand('over-us', _iso_utc(now - 100.000001))])
     add(True, 100, now, [cand('over-1s', _iso_utc(now - 101))])
-    # Oldest-only invalid baseline rule (HoL preserved)
+    # Skip-and-continue invalid baseline rule: unparseable candidates are skipped (still counted
+    # in open_tasks); invalid_created_at is returned only when all eligible candidates fail to parse.
     add(True, 100, now, [cand('bad-ts', 'not-a-timestamp'), cand('valid-old', _iso_utc(now - 500))])
     add(True, 100, now, [cand('bad-oldest', '0000-not-a-timestamp'), cand('valid-old', _iso_utc(now - 500))])
-    add(True, 100, now, [cand('b-bad', '2020-01-01T00:00:00+00:00'), cand('a-bad', '2019-bad')])
+    add(True, 100, now, [cand('empty-ts', ''), cand('valid-old', _iso_utc(now - 500))])
+    add(True, 100, now, [cand('bad-doing-claim', _iso_utc(now - 9999), kind='fault', lane='doing', claimed_at='0000-bad'),
+                         cand('valid-at-bound', _iso_utc(now - 50)),
+                         cand('tz-later-str', '2023-11-14T23:11:40+01:00')])
+    add(True, 100, now, [cand('b-valid', '2020-01-01T00:00:00+00:00'), cand('a-bad', '2019-bad')])
+    add(True, 100, now, [cand('bad-1', '0000-not-a-timestamp'), cand('bad-2', 'not-a-timestamp')])
     # Tie-breaker on baseline ASC, task_id ASC
     add(True, 100, now, [cand('t-b', _iso_utc(now - 200)), cand('t-a', _iso_utc(now - 200))])
     # > 20 stagnated items capped at 20 listed lines

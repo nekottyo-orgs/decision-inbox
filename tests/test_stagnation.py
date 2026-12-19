@@ -577,10 +577,79 @@ class TaskStagnationTests(StoreTestCase):
         self.seed_check_task('doing-bad-ts', now - 9999, kind='fault', lane='doing', claimed_ts=now - 9999)
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE tasks SET claimed_at='0000-not-a-timestamp' WHERE id='doing-bad-ts'")
-        self.seed_manual_task('todo-stalled', now - 9999)
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res, {'action': 'none', 'reason': 'invalid_created_at'})
+        self.assertEqual(self.notices(), [], 'unparseable claimed_at must never fall back to created_at')
+
+    def test_invalid_claimed_at_on_doing_is_skipped_for_later_stalled_candidate(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # 非空で解釈不能な claimed_at は辞書順で全 ISO 時刻より前に来るが、created_at へフォールバックせず
+        # 読み飛ばして後続の有効な滞留候補を検知する。open_tasks 件数は読み飛ばした行も含む。
+        self.seed_check_task('doing-bad-claim', now - 9999, kind='fault', lane='doing', claimed_ts=now - 500)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET claimed_at='0000-bad' WHERE id='doing-bad-claim'")
+        self.seed_manual_task('todo-stalled', now - 500, lane='todo')
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res['action'], 'created')
+        self.assertEqual(res['oldest_task_id'], 'todo-stalled')
+        notices = self.notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn('oldest_task_id=todo-stalled', notices[0]['request'])
+        self.assertIn('stagnated_count=1', notices[0]['request'])
+        self.assertIn('open_tasks=2', notices[0]['request'])
+
+    def test_invalid_created_at_oldest_todo_is_skipped_for_later_stalled_todo(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # "0000-bad" は辞書順で "2023-..." より前に来るが、読み飛ばして後続の滞留 todo を検知する。
+        self.seed_check_task('todo-bad-ts', now - 500, kind='event', lane='todo')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET created_at='0000-bad' WHERE id='todo-bad-ts'")
+        self.seed_check_task('todo-stalled', now - 200, kind='event', lane='todo')
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res['action'], 'created')
+        self.assertEqual(res['oldest_task_id'], 'todo-stalled')
+        notices = self.notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn('oldest_task_id=todo-stalled', notices[0]['request'])
+        self.assertIn('stagnated_count=1', notices[0]['request'])
+        self.assertIn('open_tasks=2', notices[0]['request'])
+
+    def test_invalid_oldest_with_valid_within_threshold_uses_string_order(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        # 空文字をスキップし、辞書順で次に来る解釈可能な候補 (age == 50) で within_threshold になる。
+        # 辞書順で後ろの別 TZ 文字列は UTC では age == 100 (より古い) だが再ソートしない。
+        self.seed_check_task('todo-empty-ts', now - 500, kind='event', lane='todo')
+        self.seed_check_task('todo-at-bound', now - 50, kind='event', lane='todo')
+        self.seed_check_task('todo-tz-later-str', now - 100, kind='event', lane='todo')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET created_at='' WHERE id='todo-empty-ts'")
+            conn.execute(
+                "UPDATE tasks SET created_at='2023-11-14T23:11:40+01:00' WHERE id='todo-tz-later-str'"
+            )
+        res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
+        self.assertEqual(res, {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': 'todo-at-bound'})
+        self.assertEqual(self.notices(), [])
+
+    def test_all_invalid_candidates_return_invalid_created_at_without_notice(self):
+        now = 1_700_000_000.0
+        self.commit_config(self.stagnation_config(threshold=100))
+        self.seed_check_task('todo-bad-ts', now - 500, kind='event', lane='todo')
+        self.seed_check_task('doing-bad-claim', now - 9999, kind='fault', lane='doing', claimed_ts=now - 9999)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET created_at='0000-bad' WHERE id='todo-bad-ts'")
+            conn.execute("UPDATE tasks SET claimed_at='0001-bad' WHERE id='doing-bad-claim'")
         res = detect_task_stagnation(self.db, now, {'enabled': True, 'threshold_seconds': 100})
         self.assertEqual(res, {'action': 'none', 'reason': 'invalid_created_at'})
         self.assertEqual(self.notices(), [])
+
+    def test_invalid_now_ts_fails_fast_instead_of_invalid_created_at(self):
+        self.commit_config(self.stagnation_config(threshold=100))
+        self.seed_check_task('todo-valid', 1_699_999_500.0, kind='event', lane='todo')
+        with self.assertRaises((TypeError, ValueError)):
+            detect_task_stagnation(self.db, 'not-a-timestamp', {'enabled': True, 'threshold_seconds': 100})
 
     def test_future_claimed_at_and_created_at_do_not_notify(self):
         now = 1_700_000_000.0
