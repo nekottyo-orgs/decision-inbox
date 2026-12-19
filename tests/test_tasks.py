@@ -576,14 +576,137 @@ class TaskCliTests(StoreTestCase):
         store.add_task({**TASK_DEFAULTS, 'id': 't-rem', 'title': '後続検証つき', 'remaining': 'stg デプロイ後の疎通確認'})
         res = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'done', '--from', 'todo', '--require-no-remaining')
         self.assertEqual(res.returncode, 3, res.stderr)
+        err = json.loads(res.stderr)['error']
+        self.assertNotIn('lane が違う', err)
+        self.assertEqual(err, 'task が比較条件と一致しないため書きませんでした')
         self.assertEqual(store.tasks()[0]['lane'], 'todo')
         bad = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'worker', '--require-no-remaining')
         self.assertEqual(bad.returncode, 1, bad.stderr)
-        # check-event-task-reconcile 互換 (--require-no-remaining 無しの --from-remaining CAS) は壊さない
+        # フラグ無しでの非空 remaining 完了 (従来互換) は壊さない
+        compat_plain = store.add_task({**TASK_DEFAULTS, 'id': 't-compat-plain', 'title': '互換1', 'remaining': 'stg デプロイ後の疎通確認'})
+        ok_plain = self.cli('reconcile-lane', '--id', compat_plain['id'], '--lane', 'done', '--from', 'todo')
+        self.assertEqual(ok_plain.returncode, 0, ok_plain.stderr)
+        self.assertEqual(json.loads(ok_plain.stdout)['lane'], 'done')
+        compat_cas = store.add_task({**TASK_DEFAULTS, 'id': 't-compat-cas', 'title': '互換2', 'remaining': 'stg デプロイ後の疎通確認'})
+        ok_cas = self.cli('reconcile-lane', '--id', compat_cas['id'], '--lane', 'done', '--from', 'todo',
+                          '--from-remaining', compat_cas['remaining'], '--from-decision-id', '',
+                          '--from-updated-at', compat_cas['updated_at'])
+        self.assertEqual(ok_cas.returncode, 0, ok_cas.stderr)
+        self.assertEqual(json.loads(ok_cas.stdout)['lane'], 'done')
         store.update_task('t-rem', {'remaining': 'なし'})
         ok = self.cli('reconcile-lane', '--id', 't-rem', '--lane', 'done', '--from', 'todo', '--require-no-remaining')
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertEqual(store.tasks()[0]['lane'], 'done')
+        self.assertEqual(json.loads(ok.stdout)['lane'], 'done')
+
+    def test_require_no_remaining_の残件境界と改行や自由記述の拒否(self):
+        store = Store(self.db)
+        allowed = (
+            '', '   ', '\t', '　', 'なし', 'なし (確認済)', 'なし(確認済)',
+            'なし（確認済）', 'なし[確認済]', 'なし【確認済】', 'なし。', 'なし、確認済',
+            'なし　確認済', 'なし.', 'なし, 確認済',
+        )
+        for index, value in enumerate(allowed):
+            with self.subTest(allowed=value):
+                task_id = f't-allow-{index}'
+                store.add_task({**TASK_DEFAULTS, 'id': task_id, 'title': '許可境界', 'remaining': value})
+                res = self.cli('reconcile-lane', '--id', task_id, '--lane', 'done', '--from', 'todo', '--require-no-remaining')
+                self.assertEqual(res.returncode, 0, (value, res.stderr))
+                self.assertEqual(json.loads(res.stdout)['lane'], 'done')
+
+        rejected = (
+            '残件なし',
+            'なし\n残件: stg 確認',
+            'なし (確認済)\n残件: stg 確認',
+            'なし\r\n残件: stg 確認',
+            'なし\r残件: stg 確認',
+            'なしでは完了不可',
+            'なし崩し',
+            'なし%',
+            'なし: stg 確認',
+            'なし/要確認',
+            ' なし',
+            '  \n  ',
+        )
+        for index, value in enumerate(rejected):
+            with self.subTest(rejected=value):
+                task_id = f't-reject-{index}'
+                store.add_task({**TASK_DEFAULTS, 'id': task_id, 'title': '拒否境界', 'remaining': value})
+                res = self.cli('reconcile-lane', '--id', task_id, '--lane', 'done', '--from', 'todo', '--require-no-remaining')
+                self.assertEqual(res.returncode, 3, (value, res.stderr))
+                err = json.loads(res.stderr)['error']
+                self.assertNotIn('lane が違う', err)
+                self.assertEqual(err, 'task が比較条件と一致しないため書きませんでした')
+                lanes = {task['id']: task['lane'] for task in store.tasks()}
+                self.assertEqual(lanes[task_id], 'todo')
+
+    def test_require_no_remaining_は_from_不一致と他条件併用を原子的に拒否する(self):
+        store = Store(self.db)
+        # remaining='なし' かつ --from 不一致の拒否 (別 task 共存下; 括弧脱落変異で他行や自 task が通らないことを検証)
+        store.add_task({**TASK_DEFAULTS, 'id': 't-target', 'title': '対象', 'remaining': 'なし'})
+        store.add_task({**TASK_DEFAULTS, 'id': 't-other', 'title': '別task', 'remaining': 'なし'})
+        store.reconcile_lane('t-other', 'worker')
+        store.add_task({**TASK_DEFAULTS, 'id': 't-note', 'title': '注釈つき', 'remaining': 'なし (確認済)'})
+        for task_id in ('t-target', 't-note'):
+            with self.subTest(from_mismatch=task_id):
+                res = self.cli('reconcile-lane', '--id', task_id, '--lane', 'done', '--from', 'worker', '--require-no-remaining')
+                self.assertEqual(res.returncode, 3, res.stderr)
+                err = json.loads(res.stderr)['error']
+                self.assertNotIn('lane が違う', err)
+                self.assertEqual(err, 'task が比較条件と一致しないため書きませんでした')
+                lanes = {task['id']: task['lane'] for task in store.tasks()}
+                self.assertEqual((lanes['t-target'], lanes['t-other'], lanes['t-note']), ('todo', 'worker', 'todo'))
+
+        # --bulk-decision + --require-no-remaining 併用での残件あり拒否と残件なし許可
+        bulk_options = [
+            {'id': 'bulk_close', 'title': '一括で閉じる', 'benefits': '滞留が解ける', 'concerns': '個別確認が減る'},
+            {'id': 'keep', 'title': '閉じない', 'benefits': '個別に確認できる', 'concerns': '滞留が残る'},
+        ]
+        decision = store.add(request_payload(options=bulk_options, recommended='bulk_close'))
+        store.answer(decision['id'], {'choice': 'bulk_close', 'memo': ''})
+        token = store.claim('bulk-worker')['token']
+        store.report(decision['id'], {'token': token, 'status': 'blocked', 'reason': '理由', 'next_step': '次の一手'})
+        bulk_task = store.add_task({
+            **TASK_DEFAULTS, 'id': 't-bulk', 'title': '一括対象',
+            'remaining': 'stg デプロイ後の疎通確認', 'decision_id': decision['id'],
+        })
+        bulk_refused = self.cli(
+            'reconcile-lane', '--id', 't-bulk', '--lane', 'done', '--machine', '人の一括クローズ決定',
+            '--from', 'todo', '--from-remaining', bulk_task['remaining'],
+            '--from-decision-id', decision['id'], '--from-updated-at', bulk_task['updated_at'],
+            '--bulk-decision', decision['id'], '--require-no-remaining',
+        )
+        self.assertEqual(bulk_refused.returncode, 3, bulk_refused.stderr)
+        self.assertEqual(json.loads(bulk_refused.stderr)['error'], 'task が比較条件と一致しないため書きませんでした')
+        self.assertEqual({task['id']: task['lane'] for task in store.tasks()}['t-bulk'], 'todo')
+        bulk_cleared = store.update_task('t-bulk', {'remaining': 'なし'})
+        bulk_ok = self.cli(
+            'reconcile-lane', '--id', 't-bulk', '--lane', 'done', '--machine', '人の一括クローズ決定',
+            '--from', 'todo', '--from-remaining', 'なし',
+            '--from-decision-id', decision['id'], '--from-updated-at', bulk_cleared['updated_at'],
+            '--bulk-decision', decision['id'], '--require-no-remaining',
+        )
+        self.assertEqual(bulk_ok.returncode, 0, bulk_ok.stderr)
+        self.assertEqual(json.loads(bulk_ok.stdout)['lane'], 'done')
+
+        # --pane + --require-no-remaining 併用での残件あり拒否と残件なし許可
+        store.add_task({**TASK_DEFAULTS, 'id': 't-pane', 'title': '担当つき', 'pane': 'w1:p1', 'remaining': 'stg デプロイ後の疎通確認'})
+        store.reconcile_lane('t-pane', 'worker', '受理', 'todo')
+        pane_refused = self.cli(
+            'reconcile-lane', '--id', 't-pane', '--lane', 'done', '--pane', '', '--machine', '完了',
+            '--from', 'worker', '--from-pane', 'w1:p1', '--from-machine', '受理', '--require-no-remaining',
+        )
+        self.assertEqual(pane_refused.returncode, 3, pane_refused.stderr)
+        self.assertEqual(json.loads(pane_refused.stderr)['error'], 'task が比較条件と一致しないため書きませんでした')
+        pane_row = next(task for task in store.tasks() if task['id'] == 't-pane')
+        self.assertEqual((pane_row['lane'], pane_row['pane'], pane_row['machine']), ('worker', 'w1:p1', '受理'))
+        store.update_task('t-pane', {'remaining': 'なし'})
+        pane_ok = self.cli(
+            'reconcile-lane', '--id', 't-pane', '--lane', 'done', '--pane', '', '--machine', '完了',
+            '--from', 'worker', '--from-pane', 'w1:p1', '--from-machine', '受理', '--require-no-remaining',
+        )
+        self.assertEqual(pane_ok.returncode, 0, pane_ok.stderr)
+        pane_after = json.loads(pane_ok.stdout)
+        self.assertEqual((pane_after['lane'], pane_after['pane'], pane_after['machine']), ('done', '', '完了'))
 
     def test_時計が進まなくても_task_の変更前の時刻では完了できない(self):
         store = Store(self.db)

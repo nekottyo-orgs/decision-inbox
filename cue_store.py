@@ -100,6 +100,16 @@ def prefix_clause(key_prefix):
     return ' AND substr(request_key,1,?)=?', (len(key_prefix), key_prefix)
 
 
+# 残件なしとみなす「なし」直後の区切り文字 (空白・括弧・句読点)。改行は別途拒否する
+NO_REMAINING_DELIMITERS = (' ', '　', '\t', '(', '（', '[', '【', '。', '、', '.', ',')
+# LIKE はワイルドカードの扱いが紛れるため prefix_clause と同様に substr で前方一致を取る
+NO_REMAINING_SQL = (
+    " AND instr(remaining, char(10)) = 0 AND instr(remaining, char(13)) = 0"
+    " AND (TRIM(remaining, ' ' || char(9) || '　') = '' OR remaining = 'なし'"
+    f" OR (substr(remaining, 1, 2) = 'なし' AND substr(remaining, 3, 1) IN ({','.join('?' for _ in NO_REMAINING_DELIMITERS)})))"
+)
+
+
 # run-inbox.sh の publish が作る "<prio>-<micros>-<tag>-<from>-<rand>.msg"
 MSG_NAME = re.compile(r'[01]-[0-9]+-([a-z]+)-([A-Za-z0-9:_.]+)-([A-Za-z0-9]+)\.msg')
 MSG_STATES = ('new', 'held', 'done')
@@ -642,9 +652,10 @@ class Store:
         if require_no_remaining and lane != 'done':
             raise AppError(400, '--require-no-remaining は done への遷移でのみ指定してください')
         where = 'id=?' + ''.join(f' AND {key} IS ?' for key in conditions)
+        extra_params = []
         if require_no_remaining:
-            where += " AND (TRIM(remaining) = '' OR remaining LIKE 'なし%')"
-        extra_params = ()
+            where += NO_REMAINING_SQL
+            extra_params.extend(NO_REMAINING_DELIMITERS)
         if expect_remaining is not None and lane == 'done':
             # 紐付いた判断の状態は task の更新時刻と独立して変わる。
             where += ''' AND (decision_id IS NULL OR EXISTS (
@@ -659,7 +670,7 @@ class Store:
                     SELECT 1 FROM decisions WHERE id=tasks.decision_id AND choice='bulk_close'
                         AND status IN ('processing', 'blocked', 'completed')
                 ))'''
-                extra_params = (bulk_decision_id,)
+                extra_params.append(bulk_decision_id)
             where += ')'
         params = (identifier, *conditions.values(), *extra_params)
         assignment = {'lane': lane, 'machine': machine}
@@ -678,7 +689,7 @@ class Store:
                 current = connection.execute('SELECT lane FROM tasks WHERE id=?', (identifier,)).fetchone()
                 if not current:
                     raise AppError(404, 'task が見つかりません')
-                if conditions.keys() == {'lane'}:
+                if conditions.keys() == {'lane'} and not require_no_remaining:
                     raise LaneConflict(409, f'lane が違うため書きませんでした (今は {current["lane"]}、--from は {expect})')
                 raise LaneConflict(409, 'task が比較条件と一致しないため書きませんでした')
             # 再試行で同じ担当を書き込む場合は活動時刻を進めない。

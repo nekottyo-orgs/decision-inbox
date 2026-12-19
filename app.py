@@ -5659,7 +5659,7 @@ def main(argv=None):
             sub.add_argument('--from-decision-id', dest='expect_decision_id', help='書く前の decision_id。空文字は関連付けなし' + snapshot_help)
             sub.add_argument('--from-updated-at', dest='expect_updated_at', help='書く前の updated_at' + snapshot_help)
             sub.add_argument('--bulk-decision', dest='bulk_decision', help='一括クローズの根拠の判断 ID。その判断自身に紐付く task だけ、判断が未完了 (blocked 等) でも done にできる' + snapshot_help)
-            sub.add_argument('--require-no-remaining', action='store_true', help='remaining が空または「なし」始まりのときだけ done への遷移を許可する (残件があれば競合 exit 3)')
+            sub.add_argument('--require-no-remaining', action='store_true', help='remaining が空または「なし」(完全一致・区切り文字後続、改行なし) のときだけ done への遷移を許可する (残件があれば競合 exit 3)')
         if name == 'claim':
             sub.add_argument('--worker', '--by', dest='worker', required=True, help='claim する worker。claimed_by に記録する')
         if name == 'release':
