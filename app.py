@@ -2335,8 +2335,8 @@ def detect_task_stagnation(
 
     age 基準は updated_at を使わない: todo / worker は tasks.created_at、
     doing は tasks.claimed_at が非空なら claimed_at (空なら tasks.created_at)。
-    候補は baseline 昇順・task_id 昇順で走査し、最古候補の baseline がパース不能なら
-    従来どおり none / invalid_created_at で全体を止める。
+    候補は baseline 昇順・task_id 昇順で走査し、baseline が解釈不能な候補は読み飛ばして次候補へ進む。
+    有効候補が 1 件以上あるのに全て解釈不能のときだけ none / invalid_created_at を返す。
     閾値は todo が threshold_seconds、doing / worker が active_threshold_seconds (未指定時は同値)。
     直近の done 通知に含まれていない新規滞留 ID が 1 件でもあれば renotify_seconds 内でも新規起票する。
     """
@@ -2500,7 +2500,8 @@ def detect_task_stagnation(
                 return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest_id}
             raise CoreAdapterError(f'detect_stagnation returned unexpected action {action!r}')
 
-    now_iso = _iso_utc(now_ts)
+    now_ts_f = float(now_ts)
+    now_iso = _iso_utc(now_ts_f)
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
         rows = connection.execute(
@@ -2518,27 +2519,26 @@ def detect_task_stagnation(
         ).fetchall()
         if not rows:
             return {'action': 'none', 'reason': 'no_candidates'}
-        try:
-            first_baseline_ts = _parse_iso_ts(rows[0]['baseline_at'])
-        except (TypeError, ValueError, OverflowError):
-            return {'action': 'none', 'reason': 'invalid_created_at'}
 
+        first_parseable = None
         stagnated = []
-        for idx, row in enumerate(rows):
-            if idx == 0:
-                baseline_ts = first_baseline_ts
-            else:
-                try:
-                    baseline_ts = _parse_iso_ts(row['baseline_at'])
-                except (TypeError, ValueError, OverflowError):
-                    continue
-            age = float(now_ts) - baseline_ts
+        for row in rows:
+            try:
+                baseline_ts = _parse_iso_ts(row['baseline_at'])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if first_parseable is None:
+                first_parseable = row
+            age = now_ts_f - baseline_ts
             lane_th = threshold if row['lane'] == 'todo' else active_threshold
             if age > lane_th:
                 stagnated.append((row, age, lane_th))
 
+        if first_parseable is None:
+            return {'action': 'none', 'reason': 'invalid_created_at'}
+
         if not stagnated:
-            return {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': rows[0]['task_id']}
+            return {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': first_parseable['task_id']}
 
         oldest, oldest_age, oldest_threshold = stagnated[0]
         stagnated_ids = [row['task_id'] for row, _, _ in stagnated]

@@ -547,9 +547,10 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
 - `last_done_at` が `None`・空文字・または ISO-8601 解釈不能のときは、Python 実装の
   「通知を落とさない側 (起票)」に合わせ、`since_done = None` (done 通知なし) として
   扱う (`detect_task_stagnation` → `decide`)。
-- 最古候補の選択は SQL の `ORDER BY CASE WHEN t.lane = 'todo' THEN ct.created_at ELSE t.updated_at END ASC, t.id ASC LIMIT 1` (`kind != 'stagnation'`
-  かつ `lane != 'done'`) と一致させ、最古 1 件の基準時刻が解釈不能なら後続に有効行が
-  あっても `action=none` / `reason=invalid_created_at` とする。`doing` / `worker` 等で `updated_at` が不正な場合に `created_at` へフォールバックして誤通知しない。
+- 候補走査は SQL (`tasks t LEFT JOIN check_tasks ct ON ct.task_id = t.id`、`t.lane IN ('todo', 'doing', 'worker') AND COALESCE(ct.kind, '') != 'stagnation'`) の
+  `ORDER BY CASE WHEN t.lane = 'doing' AND t.claimed_at != '' THEN t.claimed_at ELSE t.created_at END ASC, t.id ASC` と一致させ、基準時刻が解釈不能な候補は読み飛ばして次候補へ進む。
+  有効候補が 1 件以上あるのに全て解釈不能なときだけ `action=none` / `reason=invalid_created_at` を返す。
+  `open_tasks` 件数は読み飛ばした候補を含めた全有効候補数を数え、`doing` で `claimed_at` が非空かつ不正な場合に `created_at` へフォールバックして誤通知しない。
 - 未完了通知 (`open_notice`) がある場合は再通知間隔より更新が優先し、`request_changed`
   フラグを返す (グルーは変化時のみ `request` と `updated_at` を更新し、`remaining` は上書きしない)。
 

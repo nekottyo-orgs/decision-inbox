@@ -14,9 +14,12 @@
 //!   - `todo`: `tasks.created_at`
 //!   - `doing`: `tasks.claimed_at` when non-empty, otherwise `tasks.created_at`
 //!   - `worker`: `tasks.created_at`
-//! - Candidates are ordered by `(baseline_at ASC, task_id ASC)`. If the oldest
-//!   candidate's baseline timestamp cannot be parsed, the whole detection returns
-//!   `none` (`invalid_created_at`) to preserve the existing HoL behavior.
+//! - Candidates are ordered by `(baseline_at ASC, task_id ASC)`. Every candidate
+//!   whose baseline timestamp cannot be parsed is skipped and scanning continues
+//!   (without re-sorting by parsed time or falling back from `claimed_at` to
+//!   `created_at`). `none` (`invalid_created_at`) is returned only when at least
+//!   one eligible candidate exists and none is parseable. `open_tasks` still
+//!   counts all eligible candidates, including skipped ones.
 //! - Each candidate is checked strictly against its lane threshold
 //!   (`threshold_seconds` for `todo`, `active_threshold_seconds` for `doing` / `worker`).
 //! - When `last_done_at` or `last_done_request` is absent, empty, truncated, or
@@ -385,6 +388,9 @@ pub fn ordered_candidates(candidates: &[StagnationCandidate]) -> Vec<&Stagnation
 }
 
 /// Select the oldest eligible candidate using `(baseline_at ASC, task_id ASC)` and return `(oldest, total_count)`.
+///
+/// For stagnation detection, [`detect_task_stagnation`] iterates all eligible
+/// candidates in this same order and skips any whose `baseline_at` cannot be parsed.
 pub fn select_oldest_candidate(
     candidates: &[StagnationCandidate],
 ) -> Option<(&StagnationCandidate, usize)> {
@@ -888,32 +894,22 @@ pub fn detect_task_stagnation(
 
     let ordered = ordered_candidates(input.candidates);
     let total = ordered.len();
-    let Some(&first) = ordered.first() else {
+    if ordered.is_empty() {
         return Ok(StagnationDecision::None {
             reason: StagnationNoneReason::NoCandidates,
             oldest_task_id: None,
         });
-    };
+    }
 
-    // Preserve #1777 HoL semantics: if the oldest candidate's baseline is unparseable,
-    // stop the whole detection with `invalid_created_at`.
-    let Ok(first_baseline_ts) = parse_iso_ts(first.baseline_at()) else {
-        return Ok(StagnationDecision::None {
-            reason: StagnationNoneReason::InvalidCreatedAt,
-            oldest_task_id: None,
-        });
-    };
-
+    let mut first_parseable: Option<&StagnationCandidate> = None;
     let mut stagnated: Vec<(&StagnationCandidate, f64, i64)> = Vec::new();
-    for (idx, &cand) in ordered.iter().enumerate() {
-        let baseline_ts = if idx == 0 {
-            first_baseline_ts
-        } else {
-            let Ok(ts) = parse_iso_ts(cand.baseline_at()) else {
-                continue;
-            };
-            ts
+    for &cand in &ordered {
+        let Ok(baseline_ts) = parse_iso_ts(cand.baseline_at()) else {
+            continue;
         };
+        if first_parseable.is_none() {
+            first_parseable = Some(cand);
+        }
         let age = input.now_ts - baseline_ts;
         if !age.is_finite() {
             return Err(StagnationError::NonFiniteNumber { field: "age" });
@@ -924,10 +920,17 @@ pub fn detect_task_stagnation(
         }
     }
 
+    let Some(first_parseable) = first_parseable else {
+        return Ok(StagnationDecision::None {
+            reason: StagnationNoneReason::InvalidCreatedAt,
+            oldest_task_id: None,
+        });
+    };
+
     if stagnated.is_empty() {
         return Ok(StagnationDecision::None {
             reason: StagnationNoneReason::WithinThreshold,
-            oldest_task_id: Some(first.task_id.clone()),
+            oldest_task_id: Some(first_parseable.task_id.clone()),
         });
     }
 
@@ -969,7 +972,7 @@ pub fn detect_task_stagnation(
     match action {
         StagnationCoreAction::None => Ok(StagnationDecision::None {
             reason: StagnationNoneReason::WithinThreshold,
-            oldest_task_id: Some(first.task_id.clone()),
+            oldest_task_id: Some(first_parseable.task_id.clone()),
         }),
         StagnationCoreAction::Update => {
             let open = input
@@ -2118,48 +2121,144 @@ mod tests {
         assert!(parse_notified_stagnation_request(cr_req).is_none());
     }
 
-    // 6. HoL invalid baseline preserved & fail-closed validation
+    // 6. Skip-and-continue invalid baseline & fail-closed validation
 
     #[test]
-    fn c10_invalid_oldest_baseline_stops_detection_and_later_bad_skipped() {
+    fn c10_oldest_invalid_baseline_is_skipped_and_later_valid_stalled_creates() {
         let c = cfg(true, 100);
-        let bad_oldest = [
-            cand_full("bad", "0000-not-ts".into(), None, None, "", "todo"),
-            cand("valid-old", NOW_I64 - 500, "", "todo"),
+        // "0000-bad" on todo created_at and "0001-bad" on doing claimed_at sort before "2023-..."
+        // in ORDER BY baseline_at ASC. Both are skipped without falling back from claimed_at
+        // to created_at, while open_tasks still counts all eligible candidates.
+        let candidates = [
+            cand("valid-old", NOW_I64 - 500, "event", "todo"),
+            cand_full("invalid-first", "0000-bad".into(), None, None, "event", "todo"),
+            cand_full(
+                "invalid-doing-claim",
+                iso_utc_from_epoch(NOW_I64 - 9999),
+                None,
+                Some("0001-bad".into()),
+                "fault",
+                "doing",
+            ),
         ];
+        let res = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap();
+        match res {
+            StagnationDecision::Created {
+                oldest_task_id,
+                task,
+            } => {
+                assert_eq!(oldest_task_id, "valid-old");
+                assert!(task.request.contains("oldest_task_id=valid-old\n"));
+                assert!(task.request.contains("stagnated_count=1\n"));
+                assert!(task.request.ends_with("\nopen_tasks=3"));
+                assert_eq!(
+                    task.remaining,
+                    "oldest=valid-old age=500s stagnated=1 open=3"
+                );
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+
+        // If a later candidate has an unparseable baseline, it is skipped and counted too.
+        let later_bad = [
+            cand("valid-old", NOW_I64 - 500, "", "todo"),
+            cand_full("bad-later", "not-a-timestamp".into(), None, None, "", "todo"),
+        ];
+        match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &later_bad,
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created {
+                oldest_task_id,
+                task,
+            } => {
+                assert_eq!(oldest_task_id, "valid-old");
+                assert!(task.request.contains("stagnated_count=1\n"));
+                assert!(task.request.ends_with("\nopen_tasks=2"));
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn c10_all_invalid_candidates_return_invalid_created_at() {
+        let c = cfg(true, 100);
+        let candidates = [
+            cand_full("invalid-1", "0000-bad".into(), None, None, "event", "todo"),
+            cand_full(
+                "invalid-2",
+                iso_utc_from_epoch(NOW_I64 - 9999),
+                None,
+                Some("0001-bad".into()),
+                "fault",
+                "doing",
+            ),
+        ];
+        let res = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap();
         assert_eq!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &bad_oldest,
-                open_notice: None,
-                last_done_at: None,
-                last_done_request: None,
-            })
-            .unwrap(),
+            res,
             StagnationDecision::None {
                 reason: StagnationNoneReason::InvalidCreatedAt,
                 oldest_task_id: None,
             }
         );
+    }
 
-        // If a later candidate has an unparseable baseline, it is skipped without failing.
-        let later_bad = [
-            cand("valid-old", NOW_I64 - 500, "", "todo"),
-            cand_full("bad-later", "not-a-timestamp".into(), None, None, "", "todo"),
+    #[test]
+    fn c10_oldest_invalid_with_valid_within_threshold_returns_within_threshold() {
+        let c = cfg(true, 100);
+        let candidates = [
+            cand_full("invalid-first", String::new(), None, None, "event", "todo"),
+            // Within threshold (age == 50) sorts lexicographically before later TZ-offset string
+            // whose UTC instant is older (age == 100 <= threshold), verifying no UTC re-sort.
+            cand("valid-at-bound", NOW_I64 - 50, "event", "todo"),
+            cand_full(
+                "later-str-older-utc",
+                "2023-11-14T23:11:40+01:00".into(),
+                None,
+                None,
+                "event",
+                "todo",
+            ),
         ];
-        assert!(matches!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &later_bad,
-                open_notice: None,
-                last_done_at: None,
-                last_done_request: None,
-            })
-            .unwrap(),
-            StagnationDecision::Created { ref oldest_task_id, .. } if oldest_task_id == "valid-old"
-        ));
+        let res = detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &candidates,
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap();
+        assert_eq!(
+            res,
+            StagnationDecision::None {
+                reason: StagnationNoneReason::WithinThreshold,
+                oldest_task_id: Some("valid-at-bound".to_string()),
+            }
+        );
     }
 
     #[test]

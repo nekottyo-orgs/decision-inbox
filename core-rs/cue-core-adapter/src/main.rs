@@ -4043,6 +4043,24 @@ mod tests {
         assert_eq!(invalid_ts["action"], "none");
         assert_eq!(invalid_ts["reason"], "invalid_created_at");
 
+        // Multi-candidate skip-and-continue: invalid first candidate is skipped,
+        // valid stalled candidate is selected, and open_tasks keeps counting both.
+        let mut skip_invalid_req = base_req.clone();
+        skip_invalid_req["candidates"] = json!([
+            {
+                "task_id": "invalid-first",
+                "check_name": "c0",
+                "kind": "event",
+                "lane": "todo",
+                "created_at": "0000-bad"
+            },
+            base_req["candidates"][0].clone()
+        ]);
+        let skipped = run_str(&skip_invalid_req.to_string()).unwrap();
+        assert_eq!(skipped["action"], "created");
+        assert_eq!(skipped["oldest_task_id"], "old-event");
+        assert_eq!(skipped["task"]["remaining"], "oldest=old-event age=7201s stagnated=1 open=2");
+
         let mut disabled_req = base_req.clone();
         disabled_req["config"]["enabled"] = json!(false);
         let disabled = run_str(&disabled_req.to_string()).unwrap();
