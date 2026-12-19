@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.34](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.33...v0.0.34) - 2026-12-19
+
+- chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.22 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/166
+- feat(store): reconcile-lane に --require-no-remaining を追加 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/168
+- feat(stagnation): DI-2.2 滞留検知の死角 3 件を解消 (#1771) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/169
+- fix(stagnation): skip unparseable baselines instead of short-circuiting (#1777) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/170
+
 ## [v0.0.33](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.32...v0.0.33) - 2026-12-18
 
 - fix(pool-nits): deleteTask frame 定理と claimed_by コメント by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/161
