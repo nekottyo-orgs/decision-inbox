@@ -183,7 +183,7 @@ def _extract_stagnation_field(text, key):
     return None
 
 
-def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
+def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None, tie_pair=None):
     """滞留通知 request から検出時刻に依存する値や、同着時に候補依存になる値を正規化する。
 
     再生も detector と同じく tick 開始時刻を now として呼ぶ (仕様 §2.2) が、run 経由の
@@ -192,7 +192,10 @@ def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
     """
     if not isinstance(text, str):
         return text
+    tied_ids = {t for t in (tie_pair or ()) if t}
     lines = []
+    stagnated_lines = []
+    stagnated_insert_idx = None
     for line in text.splitlines():
         if not keep_age and line.startswith('age_seconds='):
             lines.append('age_seconds=<volatile>')
@@ -201,10 +204,19 @@ def _normalize_stagnation_request(text, *, keep_age=False, tie_id=None):
         elif tie_id and line.startswith('oldest_created_at='):
             # baseline 同着で別候補が選ばれた場合、その created_at も候補依存になる。
             lines.append('oldest_created_at=<oldest_created_at>')
+        elif tied_ids and line.startswith('stagnated_task_id='):
+            if stagnated_insert_idx is None:
+                stagnated_insert_idx = len(lines)
+            val = line[len('stagnated_task_id='):]
+            if val in tied_ids:
+                line = 'stagnated_task_id=<tied_task_id>'
+            stagnated_lines.append(line)
         else:
             if tie_id and len(tie_id) >= 16:
                 line = line.replace(tie_id, '<oldest_task_id>')
             lines.append(line)
+    if stagnated_insert_idx is not None:
+        lines[stagnated_insert_idx:stagnated_insert_idx] = sorted(stagnated_lines)
     return '\n'.join(lines)
 
 
@@ -226,6 +238,8 @@ def _load_stagnation_config(config_path):
     return {
         'enabled': bool(parsed['enabled']),
         'threshold_seconds': int(parsed['threshold_seconds']),
+        'active_threshold_seconds': int(parsed['active_threshold_seconds']),
+        'renotify_seconds': int(parsed['renotify_seconds']),
         'assumed': True,
     }
 
@@ -1516,9 +1530,8 @@ def _compare_run(scratch, run, decision, golden_info, report, *, fault_state_unk
 
 def _golden_candidate_baseline_at(task_info, tick_ts):
     final_lane = task_info.get('final_lane')
-    at_ts = _parse_ts(task_info.get('updated_at'))
-    if final_lane not in (None, 'todo') and at_ts is not None and tick_ts is not None and at_ts <= tick_ts:
-        return task_info.get('updated_at')
+    if final_lane == 'doing' and task_info.get('claimed_at'):
+        return task_info.get('claimed_at')
     return task_info.get('created_at')
 
 
@@ -1526,9 +1539,12 @@ def _is_golden_stagnation_candidate(task_info, tick_ts):
     if not task_info:
         return False
     kind = task_info.get('kind')
-    if not kind or kind in (app.CHECK_STAGNATION_KIND, 'manual'):
+    if kind == app.CHECK_STAGNATION_KIND:
         return False
-    if task_info.get('final_lane') == 'done':
+    final_lane = task_info.get('final_lane')
+    if final_lane in ('human_decision', 'human_action'):
+        return False
+    if final_lane == 'done':
         at_ts = _parse_ts(task_info.get('updated_at'))
         if at_ts is not None and tick_ts is not None and at_ts <= tick_ts:
             return False
@@ -1539,14 +1555,14 @@ def _is_scratch_stagnation_candidate(connection, task_id):
     if not task_id:
         return False
     row = connection.execute(
-        '''SELECT t.lane, ct.kind
-           FROM tasks t JOIN check_tasks ct ON ct.task_id = t.id
+        '''SELECT t.lane, COALESCE(ct.kind, '') AS kind
+           FROM tasks t LEFT JOIN check_tasks ct ON ct.task_id = t.id
            WHERE t.id = ? LIMIT 1''',
         (task_id,),
     ).fetchone()
     if row is None:
         return False
-    return row['lane'] != 'done' and row['kind'] != app.CHECK_STAGNATION_KIND
+    return row['lane'] in ('todo', 'doing', 'worker') and row['kind'] != app.CHECK_STAGNATION_KIND
 
 
 def _compare_stagnation(scratch, record, action, tick, golden_info, report):
@@ -1647,17 +1663,20 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
         and (not replay_oldest_golden_id or replay_oldest_info.get('source') == 'initial')
     )
 
+    tie_pair = (tie_golden_id, tie_replay_id) if (tie_golden_id and tie_replay_id) else None
     golden_item = dict(golden_task)
     golden_item['request'] = _normalize_stagnation_request(
         _remap_text(golden_item.get('request'), scratch.golden_to_scratch),
         keep_age=keep_age,
         tie_id=tie_golden_id,
+        tie_pair=tie_pair,
     )
     replay_task = dict(replay_task)
     replay_task['request'] = _normalize_stagnation_request(
         replay_task.get('request'),
         keep_age=keep_age,
         tie_id=tie_replay_id,
+        tie_pair=tie_pair,
     )
 
     content_maybe_updated = bool((record.get('fidelity') or {}).get('content_maybe_updated'))
@@ -1919,9 +1938,12 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                     report['summary']['compared_cases'] += 1
                     before = len(report['mismatches'])
                     now_ts = _parse_ts(tick.get('started_at') or tick.get('finished_at'))
+                    threshold = int(stagnation_config.get('threshold_seconds'))
                     config = {
                         'enabled': bool(stagnation_config.get('enabled')),
-                        'threshold_seconds': int(stagnation_config.get('threshold_seconds')),
+                        'threshold_seconds': threshold,
+                        'active_threshold_seconds': int(stagnation_config.get('active_threshold_seconds', threshold)),
+                        'renotify_seconds': int(stagnation_config.get('renotify_seconds', threshold)),
                     }
                     action = app.detect_task_stagnation(scratch.path, now_ts, config)
                     _compare_stagnation(scratch, record, action, tick, golden_info, report)

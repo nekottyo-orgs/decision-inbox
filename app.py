@@ -388,15 +388,20 @@ CHECK_SUCCESS_OUTCOMES = ('ok_silent', 'fired', 'suppressed', 'mixed')
 CHECK_FAILURE_OUTCOMES = ('failed_exit', 'failed_timeout', 'failed_output')
 CHECK_ALL_OUTCOMES = (*CHECK_SUCCESS_OUTCOMES, *CHECK_FAILURE_OUTCOMES, 'aborted')
 CHECK_ALLOWED_KEYS = frozenset({'name', 'interval', 'command', 'timeout', 'skill', 'env', 'fault_threshold', 'enabled'})
-# check 由来タスクの滞留検出。設定が無ければ無効で、閾値だけ既定 2 時間。tasks / check_tasks へ行を足すだけで
-# 既存の表・user_version は変えない。候補は check 由来の未完了タスク (lane != 'done'、通知そのものは候補にしない)。
+# 未完了タスクの滞留検出。設定が無ければ無効で、閾値だけ既定 2 時間。tasks / check_tasks へ行を足すだけで
+# 既存の表・user_version は変えない。候補は todo / doing / worker の未完了タスク全体 (人待ち・done・通知自身を除く)。
 CHECK_STAGNATION_KIND = 'stagnation'
 CHECK_STAGNATION_CHECK_NAME = 'task-stagnation'
 CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC = 7200
 CHECK_STAGNATION_MAX_THRESHOLD_SEC = (1 << 63) - 1
-CHECK_STAGNATION_ALLOWED_KEYS = frozenset({'enabled', 'threshold_seconds'})
-CHECK_STAGNATION_TITLE = '[task-stagnation] check 由来の未完了タスクが滞留しています'
-CHECK_STAGNATION_DONE_WHEN = '滞留している check 由来の未完了タスクを処理して done にする'
+CHECK_STAGNATION_MAX_LISTED = 20
+CHECK_STAGNATION_ALLOWED_KEYS = frozenset({
+    'enabled', 'threshold_seconds', 'active_threshold_seconds', 'renotify_seconds',
+})
+CHECK_STAGNATION_CANDIDATE_LANES = ('todo', 'doing', 'worker')
+assert not (set(CHECK_STAGNATION_CANDIDATE_LANES) & set(WAITING_LANES))
+CHECK_STAGNATION_TITLE = '[task-stagnation] 未完了タスクが滞留しています'
+CHECK_STAGNATION_DONE_WHEN = '滞留している未完了タスクを処理して done にする'
 CORE_ENGINE_KEYS = ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')
 CORE_ENGINE_VALUES = frozenset({'python', 'rust'})
 CHECK_ADAPTER_TIMEOUT_SEC = 30.0
@@ -479,7 +484,13 @@ def load_core_engine_config(config_path):
 def parse_task_stagnation_config(raw):
     """checks.toml の [task_stagnation] を検査する。無ければ無効・既定閾値。"""
     if raw is None:
-        return {'enabled': False, 'threshold_seconds': CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC}
+        default = CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC
+        return {
+            'enabled': False,
+            'threshold_seconds': default,
+            'active_threshold_seconds': default,
+            'renotify_seconds': default,
+        }
     if not isinstance(raw, dict):
         raise CheckConfigError('checks.toml の task_stagnation はテーブルである必要があります')
     unknown_keys = set(raw) - CHECK_STAGNATION_ALLOWED_KEYS
@@ -490,15 +501,26 @@ def parse_task_stagnation_config(raw):
     if not isinstance(enabled, bool):
         raise CheckConfigError('task_stagnation.enabled は真偽値である必要があります')
 
-    threshold = raw.get('threshold_seconds', CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC)
-    if (
-        isinstance(threshold, bool) or not isinstance(threshold, int)
-        or not (1 <= threshold <= CHECK_STAGNATION_MAX_THRESHOLD_SEC)
-    ):
-        raise CheckConfigError(
-            f'task_stagnation.threshold_seconds は 1 以上 {CHECK_STAGNATION_MAX_THRESHOLD_SEC} 以下の整数である必要があります'
-        )
-    return {'enabled': enabled, 'threshold_seconds': threshold}
+    def _require_pos_int(key, default_value):
+        value = raw.get(key, default_value)
+        if (
+            isinstance(value, bool) or not isinstance(value, int)
+            or not (1 <= value <= CHECK_STAGNATION_MAX_THRESHOLD_SEC)
+        ):
+            raise CheckConfigError(
+                f'task_stagnation.{key} は 1 以上 {CHECK_STAGNATION_MAX_THRESHOLD_SEC} 以下の整数である必要があります'
+            )
+        return value
+
+    threshold = _require_pos_int('threshold_seconds', CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC)
+    active_threshold = _require_pos_int('active_threshold_seconds', threshold)
+    renotify_seconds = _require_pos_int('renotify_seconds', threshold)
+    return {
+        'enabled': enabled,
+        'threshold_seconds': threshold,
+        'active_threshold_seconds': active_threshold,
+        'renotify_seconds': renotify_seconds,
+    }
 
 
 def _parse_check_now_env():
@@ -1941,6 +1963,8 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
         stag_val = _adapter_require_dict(resp.get('task_stagnation'), 'validate_config.task_stagnation')
         _adapter_require_bool(stag_val.get('enabled'), 'validate_config.task_stagnation.enabled')
         _adapter_require_int(stag_val.get('threshold_seconds'), 'validate_config.task_stagnation.threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
+        _adapter_require_int(stag_val.get('active_threshold_seconds'), 'validate_config.task_stagnation.active_threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
+        _adapter_require_int(stag_val.get('renotify_seconds'), 'validate_config.task_stagnation.renotify_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
         ce_val = _adapter_validate_core_engine(resp.get('core_engine'))
 
         return checkout_root, config_dir, checks_val, stag_val, ce_val
@@ -2063,23 +2087,49 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
     return checkout_root, config_dir, validated, stagnation_cfg, core_engine_cfg
 
 
+def _extract_stagnation_notified_ids(request_text):
+    """直近 done 通知の request から滞留 ID 集合を読む。無ければ oldest_task_id= の 1 件。"""
+    if not isinstance(request_text, str) or not request_text:
+        return set()
+    ids = set()
+    oldest_fallback = None
+    for line in request_text.splitlines():
+        if line.startswith('stagnated_task_id='):
+            value = line[len('stagnated_task_id='):]
+            if value:
+                ids.add(value)
+        elif line.startswith('oldest_task_id=') and oldest_fallback is None:
+            value = line[len('oldest_task_id='):]
+            if value:
+                oldest_fallback = value
+    if ids:
+        return ids
+    return {oldest_fallback} if oldest_fallback is not None else set()
+
+
 def detect_task_stagnation(
     db_path, now_ts, config, *,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
     deadline=None, mono_fn=time.monotonic, engine='python',
 ):
-    """check 由来の未完了タスク (lane != 'done'、通知を除く) で最古の age が閾値を超えたら滞留通知を 1 件だけ保つ。
+    """todo / doing / worker の未完了タスク全体 (人待ち・done・通知自身を除く) で閾値超過があれば滞留通知を 1 件だけ保つ。
 
-    age 基準は todo が check_tasks.created_at、doing / worker 等の他 lane は tasks.updated_at。
-    無効設定・候補なし・閾値以内は何もしない。未完了の通知があれば新規起票せず内容だけ更新する。
-    直近の通知が done になり threshold_seconds 未満しか経っていなければ起票しない (再通知の間隔)。
-    通知そのもの (kind=stagnation) は候補から外し、自己を滞留と誤認しない。
+    age 基準は updated_at を使わない: todo / worker は tasks.created_at、
+    doing は tasks.claimed_at が非空なら claimed_at (空なら tasks.created_at)。
+    候補は baseline 昇順・task_id 昇順で走査し、最古候補の baseline がパース不能なら
+    従来どおり none / invalid_created_at で全体を止める。
+    閾値は todo が threshold_seconds、doing / worker が active_threshold_seconds (未指定時は同値)。
+    直近の done 通知に含まれていない新規滞留 ID が 1 件でもあれば renotify_seconds 内でも新規起票する。
     """
     _validate_core_engine_arg(engine)
     if not config['enabled']:
         return {'action': 'disabled'}
+    threshold = int(config['threshold_seconds'])
+    active_threshold = int(config.get('active_threshold_seconds', threshold))
+    renotify_seconds = int(config.get('renotify_seconds', threshold))
+    lane_placeholders = ', '.join('?' for _ in CHECK_STAGNATION_CANDIDATE_LANES)
+    baseline_expr = "CASE WHEN t.lane = 'doing' AND t.claimed_at != '' THEN t.claimed_at ELSE t.created_at END"
     if engine == 'rust':
-        threshold = int(config['threshold_seconds'])
         now_iso = _iso_utc(float(now_ts))
         real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
         with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
@@ -2091,13 +2141,22 @@ def detect_task_stagnation(
                     'lane': row['lane'],
                     'created_at': row['created_at'],
                     'updated_at': row['updated_at'],
+                    'claimed_at': row['claimed_at'],
+                    'is_stagnation_notice': bool(row['is_stagnation_notice']),
                 }
                 for row in connection.execute(
-                    '''SELECT ct.task_id, ct.kind, t.lane, ct.created_at, t.updated_at
-                       FROM check_tasks ct
-                       JOIN tasks t ON t.id = ct.task_id
-                       WHERE t.lane != 'done'
-                       ORDER BY ct.created_at ASC, t.id ASC'''
+                    f'''SELECT t.id AS task_id,
+                               COALESCE(ct.kind, '') AS kind,
+                               t.lane,
+                               t.created_at,
+                               t.updated_at,
+                               t.claimed_at,
+                               CASE WHEN ct.kind = ? THEN 1 ELSE 0 END AS is_stagnation_notice
+                        FROM tasks t
+                        LEFT JOIN check_tasks ct ON ct.task_id = t.id
+                        WHERE t.lane IN ({lane_placeholders})
+                        ORDER BY {baseline_expr} ASC, t.id ASC''',
+                    (CHECK_STAGNATION_KIND, *CHECK_STAGNATION_CANDIDATE_LANES),
                 )
             ]
             open_row = connection.execute(
@@ -2119,13 +2178,16 @@ def detect_task_stagnation(
                 else None
             )
             last_done = connection.execute(
-                '''SELECT MAX(t.updated_at) AS done_at
+                '''SELECT t.updated_at AS done_at, t.request AS request
                    FROM check_tasks ct
                    JOIN tasks t ON t.id = ct.task_id
-                   WHERE ct.kind = ? AND t.lane = 'done' ''',
+                   WHERE ct.kind = ? AND t.lane = 'done'
+                   ORDER BY t.updated_at DESC, t.id DESC
+                   LIMIT 1''',
                 (CHECK_STAGNATION_KIND,),
             ).fetchone()
             last_done_at = last_done['done_at'] if (last_done is not None and last_done['done_at']) else None
+            last_done_request = last_done['request'] if last_done is not None else None
 
             adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
             if deadline is not None:
@@ -2137,11 +2199,17 @@ def detect_task_stagnation(
             resp = _invoke_core_adapter(
                 {
                     'op': 'detect_stagnation',
-                    'config': {'enabled': bool(config['enabled']), 'threshold_seconds': threshold},
+                    'config': {
+                        'enabled': bool(config['enabled']),
+                        'threshold_seconds': threshold,
+                        'active_threshold_seconds': active_threshold,
+                        'renotify_seconds': renotify_seconds,
+                    },
                     'now_ts': float(now_ts),
                     'candidates': candidates,
                     'open_notice': open_notice,
                     'last_done_at': last_done_at,
+                    'last_done_request': last_done_request,
                 },
                 op='detect_stagnation',
                 timeout=adapter_timeout,
@@ -2213,43 +2281,65 @@ def detect_task_stagnation(
                 return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest_id}
             raise CoreAdapterError(f'detect_stagnation returned unexpected action {action!r}')
 
-    if not config['enabled']:
-        return {'action': 'disabled'}
-    threshold = int(config['threshold_seconds'])
     now_iso = _iso_utc(now_ts)
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
-        candidate_sql = '''FROM check_tasks ct
-            JOIN tasks t ON t.id = ct.task_id
-            WHERE ct.kind != ? AND t.lane != 'done' '''
-        baseline_expr = "CASE WHEN t.lane = 'todo' THEN ct.created_at ELSE t.updated_at END"
-        oldest = connection.execute(
-            f'SELECT t.id AS task_id, ct.check_name, ct.kind, ct.created_at, {baseline_expr} AS baseline_at '
-            + candidate_sql
-            + f'ORDER BY {baseline_expr} ASC, t.id ASC LIMIT 1',
-            (CHECK_STAGNATION_KIND,),
-        ).fetchone()
-        if oldest is None:
+        rows = connection.execute(
+            f'''SELECT t.id AS task_id,
+                       COALESCE(ct.kind, '') AS kind,
+                       t.lane,
+                       t.created_at,
+                       t.claimed_at,
+                       {baseline_expr} AS baseline_at
+                FROM tasks t
+                LEFT JOIN check_tasks ct ON ct.task_id = t.id
+                WHERE t.lane IN ({lane_placeholders}) AND COALESCE(ct.kind, '') != ?
+                ORDER BY {baseline_expr} ASC, t.id ASC''',
+            (*CHECK_STAGNATION_CANDIDATE_LANES, CHECK_STAGNATION_KIND),
+        ).fetchall()
+        if not rows:
             return {'action': 'none', 'reason': 'no_candidates'}
         try:
-            age = float(now_ts) - _parse_iso_ts(oldest['baseline_at'])
+            first_baseline_ts = _parse_iso_ts(rows[0]['baseline_at'])
         except (TypeError, ValueError, OverflowError):
             return {'action': 'none', 'reason': 'invalid_created_at'}
-        if age <= threshold:
-            return {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': oldest['task_id']}
 
-        total = connection.execute(
-            'SELECT COUNT(*) ' + candidate_sql, (CHECK_STAGNATION_KIND,),
-        ).fetchone()[0]
-        # check 名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数だけにする。
-        request = '\n'.join((
-            f'threshold_seconds={threshold}',
+        stagnated = []
+        for idx, row in enumerate(rows):
+            if idx == 0:
+                baseline_ts = first_baseline_ts
+            else:
+                try:
+                    baseline_ts = _parse_iso_ts(row['baseline_at'])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            age = float(now_ts) - baseline_ts
+            lane_th = threshold if row['lane'] == 'todo' else active_threshold
+            if age > lane_th:
+                stagnated.append((row, age, lane_th))
+
+        if not stagnated:
+            return {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': rows[0]['task_id']}
+
+        oldest, oldest_age, oldest_threshold = stagnated[0]
+        stagnated_ids = [row['task_id'] for row, _, _ in stagnated]
+        total = len(rows)
+        # check 名やタスク題名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数だけにする。
+        request_lines = [
+            f'threshold_seconds={oldest_threshold}',
             f'oldest_task_id={oldest["task_id"]}',
             f'oldest_created_at={oldest["created_at"]}',
-            f'age_seconds={int(age)}',
-            f'todo_check_tasks={int(total)}',
-        )).replace('\x00', '')[:TASK_LIMITS['request']]
-        remaining = f'oldest={oldest["task_id"]} age={int(age)}s todo={int(total)}'[:TASK_LIMITS['remaining']]
+            f'age_seconds={int(oldest_age)}',
+        ]
+        for tid in stagnated_ids[:CHECK_STAGNATION_MAX_LISTED]:
+            request_lines.append(f'stagnated_task_id={tid}')
+        request_lines.append(f'stagnated_count={len(stagnated_ids)}')
+        request_lines.append(f'open_tasks={int(total)}')
+        request = '\n'.join(request_lines).replace('\x00', '')[:TASK_LIMITS['request']]
+        remaining = (
+            f'oldest={oldest["task_id"]} age={int(oldest_age)}s '
+            f'stagnated={len(stagnated_ids)} open={int(total)}'
+        )[:TASK_LIMITS['remaining']]
 
         open_notice = connection.execute(
             '''SELECT t.id AS task_id, t.request, t.updated_at
@@ -2269,28 +2359,34 @@ def detect_task_stagnation(
                 )
             return {'action': 'updated', 'task_id': open_notice['task_id'], 'oldest_task_id': oldest['task_id']}
 
-        # 再通知の間隔: 直近に done になった通知の完了時刻 (done への遷移で進む tasks.updated_at) から
-        # threshold_seconds 未満なら、同じ滞留状態に対して新しい通知を起票しない。専用の設定や列は持たない。
+        # 再通知条件: 直近 done 通知の滞留 ID 集合 (無ければ oldest_task_id=) に含まれない
+        # 新規滞留 ID が 1 件でもあれば renotify_seconds の間隔内でも起票する。
+        # 既存集合に含まれるときだけ renotify_seconds 未満を抑止する。
         last_done = connection.execute(
-            '''SELECT MAX(t.updated_at) AS done_at
+            '''SELECT t.updated_at AS done_at, t.request AS request
                FROM check_tasks ct
                JOIN tasks t ON t.id = ct.task_id
-               WHERE ct.kind = ? AND t.lane = 'done' ''',
+               WHERE ct.kind = ? AND t.lane = 'done'
+               ORDER BY t.updated_at DESC, t.id DESC
+               LIMIT 1''',
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
         if last_done is not None and last_done['done_at']:
-            try:
-                since_done = float(now_ts) - _parse_iso_ts(last_done['done_at'])
-            except (TypeError, ValueError, OverflowError):
-                # done 時刻が読めないときは通知を落とさない側に倒す (起票する)
-                since_done = None
-            if since_done is not None and since_done < threshold:
-                return {
-                    'action': 'suppressed',
-                    'reason': 'renotify_interval',
-                    'last_done_at': last_done['done_at'],
-                    'oldest_task_id': oldest['task_id'],
-                }
+            prev_ids = _extract_stagnation_notified_ids(last_done['request'])
+            has_new = (not prev_ids) or any(tid not in prev_ids for tid in stagnated_ids)
+            if not has_new:
+                try:
+                    since_done = float(now_ts) - _parse_iso_ts(last_done['done_at'])
+                except (TypeError, ValueError, OverflowError):
+                    # done 時刻が読めないときは通知を落とさない側に倒す (起票する)
+                    since_done = None
+                if since_done is not None and since_done < renotify_seconds:
+                    return {
+                        'action': 'suppressed',
+                        'reason': 'renotify_interval',
+                        'last_done_at': last_done['done_at'],
+                        'oldest_task_id': oldest['task_id'],
+                    }
 
         task_id = uuid.uuid4().hex
         connection.execute(

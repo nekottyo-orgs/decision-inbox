@@ -193,19 +193,20 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 
 
-## check 由来タスクの滞留検出
+## 未完了タスクの滞留検出
 
-[TaskStagnation.lean](TaskStagnation.lean) は、`app.py check tick` が持つ滞留検出の行動を検査する。候補は check が起票した未完了タスク (`lane != 'done'`、種別は `event` / `fault`) で、通知そのもの (`kind=stagnation`) は候補にしない。age の基準は `todo` が起票時刻 (`created_at`)、`doing` / `worker` 等の他 lane は最終更新時刻 (`updated_at`) とし、作業中の誤通知を抑える。候補の最古 age が閾値を厳密に超えたときだけ、無効設定では何もせず、未完了の通知が無ければ 1 件起票し、既にあれば起票せず同じタスクを更新する。境界 (`age = threshold`) と回復 (`age <= threshold`) では起票しない。起票後の次の tick も同じ候補が閾値超過なら更新だけになり、二件目は作られない。通知を `done` にした後は、done への遷移時刻から `thresholdSeconds` (再通知の間隔) 未満の間は起票せず (`suppress`)、間隔ちょうどから再起票する。未完了の通知がある間は再通知の間隔より「今ある通知の更新」を優先する。
+[TaskStagnation.lean](TaskStagnation.lean) は、`app.py check tick` が持つ滞留検出の行動を検査する。候補は `todo` / `doing` / `worker` の未完了タスク全体 (check 由来に限定しない) で、人待ちレーン (`human_decision` / `human_action`)、`done`、および通知そのもの (`kind=stagnation`) は候補にしない。age の基準は `updated_at` を使わず、`todo` / `worker` は `tasks.created_at`、`doing` は `tasks.claimed_at` が非空なら `claimed_at` (空なら `tasks.created_at`) とする。閾値は `todo` が `thresholdSeconds`、`doing` / `worker` が `activeThresholdSeconds` (未指定時は `thresholdSeconds` と同値)。候補のうち自レーンの閾値を厳密に超えたタスクが 1 件以上あるとき、無効設定では何もせず、未完了の通知が無ければ 1 件起票し、既にあれば起票せず同じタスクの `request` を更新する。境界 (`age = threshold`) と回復 (`age <= threshold`) では起票しない。通知を `done` にした後は、直近 `done` 通知の `request` に含まれる滞留 ID 集合 (無ければ `oldest_task_id=`) を現在の滞留集合が完全に含まれるときだけ、`done` からの経過が `renotifySeconds` (未指定時は `thresholdSeconds` と同値) 未満の間は起票せず (`suppress`)、間隔ちょうどから再起票する。現在の滞留集合に前回未通知のタスク ID が 1 件でもあれば、再通知間隔内でも新規起票する。未完了の通知がある間は再通知の間隔より「今ある通知の更新」を優先する。
 
 | モデル | 実装 |
 | --- | --- |
-| `decide` / `isExceeded` / `withinRenotify` | `detect_task_stagnation` が `task_stagnation.enabled` と `threshold_seconds`、最古候補の age、未完了通知の有無、直近の done 通知からの経過を照合し、`disabled` / `none` / `create` / `update` / `suppressed` を決める |
-| `effectiveAge` / `candidateAges` / `oldestCandidateAge` | `detect_task_stagnation` が `check_tasks.kind != 'stagnation'` と `tasks.lane != 'done'` を結合し、`todo` は `ct.created_at`、それ以外は `t.updated_at` を基準に最古行を 1 件引く。`kind='stagnation'` と `lane='done'` は候補から外す |
-| `doing_or_worker_active_no_action` / `doing_or_worker_stalled_creates` | `doing` / `worker` は `created_at` ではなく `tasks.updated_at` で滞留判定するため、更新が続いている作業中タスクは起票せず、更新が閾値を超えて止まった場合だけ起票する |
-| `exceeded_without_notice_creates` | `tasks` と `check_tasks(kind='stagnation', needs_wake=1)` を同じ `BEGIN IMMEDIATE` で挿入する |
-| `exceeded_with_notice_updates` / `open_notice_updates_within_interval` | 未完了の `kind='stagnation'` があれば `tasks.request` と `updated_at` だけを更新し、処理者が書く `remaining` は保持する。新規起票も再 wake もしない |
-| `done_within_interval_suppresses` / `done_within_interval_no_create` | `check_tasks.kind='stagnation'` かつ `tasks.lane='done'` の `MAX(tasks.updated_at)` を done 時刻とし、`now - done_at < threshold_seconds` なら行を追加しない |
-| `done_after_interval_creates` | 経過 `>= threshold_seconds` なら同じ滞留状態に 1 件だけ起票する (境界は再起票側) |
-| `recovery_no_create` / `within_threshold_no_action` | age が閾値以下なら行を追加しない |
+| `decide` / `decideFromTasks` / `withinRenotify` / `hasNewStagnatedId` | `detect_task_stagnation` が `task_stagnation.enabled`、`threshold_seconds`、`active_threshold_seconds`、`renotify_seconds`、滞留集合、未完了通知の有無、直近 done 通知の時刻・`request` から `disabled` / `none` / `create` / `update` / `suppressed` を決める |
+| `isCandidate` / `laneThreshold` / `effectiveAge` / `isTaskStagnated` | `detect_task_stagnation` が `tasks LEFT JOIN check_tasks` で `t.lane IN ('todo', 'doing', 'worker') AND COALESCE(ct.kind, '') != 'stagnation'` を引き、`doing` かつ `claimed_at != ''` なら `claimed_at`、それ以外は `t.created_at` を基準に baseline 昇順・ID 昇順で走査する |
+| `waiting_and_done_lanes_not_candidate` / `stagnation_notice_is_not_candidate` | `human_decision` / `human_action` / `done` および滞留通知自身を候補から外す |
+| `effectiveAge_ignores_updated_at` / `doing_with_claim_uses_claimed_at` / `doing_without_claim_uses_created_at` / `todo_or_worker_uses_created_at` | `updated_at` を基準に使わないため、メモやメタデータ更新だけ繰り返すタスクも滞留検知する |
+| `open_notice_updates_within_interval` | 未完了の `kind='stagnation'` があれば `tasks.request` と `updated_at` だけを更新し、処理者が書く `remaining` は保持する。新規起票も再 wake もしない |
+| `new_id_creates_within_interval` | 現在の滞留集合に前回通知に含まれない ID が 1 件でもあれば、再通知間隔内でも新規起票する |
+| `subset_within_interval_suppresses` / `subset_within_interval_no_create` | 滞留集合が前回通知に含まれるときだけ、`now - done_at < renotify_seconds` で抑止する |
+| `done_after_interval_creates` / `no_done_history_creates` | 経過 `>= renotify_seconds`、または done 通知が無い / 時刻・`request` が読めないときは起票する |
+| `within_lane_threshold_not_stagnated` | 各タスクの age が自レーンの閾値以下なら滞留に含めない |
 
-前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age は `todo` では `check_tasks.created_at`、それ以外の未完了 lane (`doing` / `worker` 等) では `tasks.updated_at` と tick 開始時刻の差で、タイムゾーン付き ISO 8601 の UTC 比較にする。再通知の起点は `done` への遷移で進む `tasks.updated_at` で、専用の列や設定は持たず `threshold_seconds` を間隔に使う。done 時刻が読めないときは起票する側 (通知を落とさない)、未来のときは経過が負になるため抑止する側 (重複を出さない) に倒す。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名など外部由来の文章を混ぜない。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。設定は `checks.toml` の `[task_stagnation]` (`enabled`、既定 `false`、`threshold_seconds`、既定 7200) で、既存の `tasks` / `check_tasks` の列や `PRAGMA user_version = 2` は変えない。閾値の境界、無効・未設定、回復、全 check の横断、manual タスクの除外、通知の自己除外、done 後の再通知間隔、空の todo での tick、doing / worker の `updated_at` 基準と停止時通知、設定検証、通知の wake は `tests/test_stagnation.py` で検査する。OS の時計巻き戻り、`check_tasks.created_at` / `tasks.updated_at` の破損 (破損時は通知しない fail-closed)、`updated_at` 欠落、done 後に別 writer が同じ行の `updated_at` を進める場合はモデルの対象外 (後者は間隔を延ばす方向にだけ働く)。
+前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age はタイムゾーン付き ISO 8601 の UTC 比較にする。再通知の起点は直近 `done` 通知の `tasks.updated_at` と `tasks.request` で、列や `PRAGMA user_version = 2` は変えない。done 時刻・`request` が読めないときは起票する側 (通知を落とさない)、未来の時刻は経過が負になるため既存集合のみなら抑止する側に倒す。通知本文は静的な項目と ID・時刻・件数だけで、タスクの題名や check 名など外部由来の文章を混ぜない。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。最古候補の baseline がパース不能な場合は従来どおり `none` / `invalid_created_at` で全体を停止する (別 issue の範囲)。設定は `checks.toml` の `[task_stagnation]` (`enabled` 既定 `false`、`threshold_seconds` 既定 7200、任意の `active_threshold_seconds` と `renotify_seconds` は未指定時 `threshold_seconds` と同値)。OS の時計巻き戻り、最古候補の破損タイムスタンプ、21 件以上の滞留 ID の本文列挙省略 (総件数は `stagnated_count` に保持)、1000 文字上限による本文切り詰め、done 後に別 writer が同じ行の `updated_at` を進める場合はモデルの対象外。
