@@ -41,7 +41,12 @@ pub const CHECK_ALLOWED_KEYS: [&str; 8] = [
 ];
 
 /// Allowed keys on `[task_stagnation]` (`app.py::CHECK_STAGNATION_ALLOWED_KEYS`).
-pub const CHECK_STAGNATION_ALLOWED_KEYS: [&str; 2] = ["enabled", "threshold_seconds"];
+pub const CHECK_STAGNATION_ALLOWED_KEYS: [&str; 4] = [
+    "enabled",
+    "threshold_seconds",
+    "active_threshold_seconds",
+    "renotify_seconds",
+];
 
 /// Allowed keys on `[core_engine]` (`app.py::CORE_ENGINE_KEYS`).
 pub const CORE_ENGINE_ALLOWED_KEYS: [&str; 7] =
@@ -141,6 +146,8 @@ pub struct CommandResolutionContext {
 pub struct TaskStagnationConfig {
     pub enabled: bool,
     pub threshold_seconds: i64,
+    pub active_threshold_seconds: i64,
+    pub renotify_seconds: i64,
 }
 
 impl Default for TaskStagnationConfig {
@@ -148,6 +155,8 @@ impl Default for TaskStagnationConfig {
         Self {
             enabled: false,
             threshold_seconds: CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
+            active_threshold_seconds: CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
+            renotify_seconds: CHECK_STAGNATION_DEFAULT_THRESHOLD_SEC,
         }
     }
 }
@@ -213,6 +222,8 @@ pub enum ConfigError {
     UnknownTaskStagnationKey { keys: Vec<String> },
     InvalidTaskStagnationEnabled,
     InvalidTaskStagnationThreshold,
+    InvalidTaskStagnationActiveThreshold,
+    InvalidTaskStagnationRenotify,
     CoreEngineNotATable,
     UnknownCoreEngineKey { keys: Vec<String> },
     InvalidCoreEngineValue { key: String },
@@ -252,6 +263,10 @@ impl ConfigError {
             ConfigError::UnknownTaskStagnationKey { .. } => "unknown_task_stagnation_key",
             ConfigError::InvalidTaskStagnationEnabled => "invalid_task_stagnation_enabled",
             ConfigError::InvalidTaskStagnationThreshold => "invalid_task_stagnation_threshold",
+            ConfigError::InvalidTaskStagnationActiveThreshold => {
+                "invalid_task_stagnation_active_threshold"
+            }
+            ConfigError::InvalidTaskStagnationRenotify => "invalid_task_stagnation_renotify",
             ConfigError::CoreEngineNotATable => "invalid_core_engine",
             ConfigError::UnknownCoreEngineKey { .. } => "unknown_core_engine_key",
             ConfigError::InvalidCoreEngineValue { .. } => "invalid_core_engine_value",
@@ -301,6 +316,14 @@ impl fmt::Display for ConfigError {
             ConfigError::InvalidTaskStagnationThreshold => write!(
                 f,
                 "task_stagnation.threshold_seconds must be an integer in 1..={CHECK_STAGNATION_MAX_THRESHOLD_SEC}"
+            ),
+            ConfigError::InvalidTaskStagnationActiveThreshold => write!(
+                f,
+                "task_stagnation.active_threshold_seconds must be an integer in 1..={CHECK_STAGNATION_MAX_THRESHOLD_SEC}"
+            ),
+            ConfigError::InvalidTaskStagnationRenotify => write!(
+                f,
+                "task_stagnation.renotify_seconds must be an integer in 1..={CHECK_STAGNATION_MAX_THRESHOLD_SEC}"
             ),
             ConfigError::CoreEngineNotATable => {
                 write!(f, "checks.toml core_engine must be a table")
@@ -405,9 +428,27 @@ pub fn parse_task_stagnation_config(
             .ok_or(ConfigError::InvalidTaskStagnationThreshold)?,
     };
 
+    let active_threshold_seconds = match table.get("active_threshold_seconds") {
+        None => threshold_seconds,
+        Some(val) => val
+            .as_i64_strict()
+            .filter(|&v| (1..=CHECK_STAGNATION_MAX_THRESHOLD_SEC).contains(&v))
+            .ok_or(ConfigError::InvalidTaskStagnationActiveThreshold)?,
+    };
+
+    let renotify_seconds = match table.get("renotify_seconds") {
+        None => threshold_seconds,
+        Some(val) => val
+            .as_i64_strict()
+            .filter(|&v| (1..=CHECK_STAGNATION_MAX_THRESHOLD_SEC).contains(&v))
+            .ok_or(ConfigError::InvalidTaskStagnationRenotify)?,
+    };
+
     Ok(TaskStagnationConfig {
         enabled,
         threshold_seconds,
+        active_threshold_seconds,
+        renotify_seconds,
     })
 }
 
@@ -864,6 +905,8 @@ mod tests {
             TaskStagnationConfig {
                 enabled: false,
                 threshold_seconds: 7200,
+                active_threshold_seconds: 7200,
+                renotify_seconds: 7200,
             }
         );
     }
@@ -1254,6 +1297,8 @@ mod tests {
             TaskStagnationConfig {
                 enabled: false,
                 threshold_seconds: 7200,
+                active_threshold_seconds: 7200,
+                renotify_seconds: 7200,
             }
         );
         assert_eq!(
@@ -1261,6 +1306,8 @@ mod tests {
             TaskStagnationConfig {
                 enabled: false,
                 threshold_seconds: 7200,
+                active_threshold_seconds: 7200,
+                renotify_seconds: 7200,
             }
         );
 
@@ -1271,27 +1318,64 @@ mod tests {
             TaskStagnationConfig {
                 enabled: true,
                 threshold_seconds: 7200,
+                active_threshold_seconds: 7200,
+                renotify_seconds: 7200,
             }
         );
 
-        for (raw_ts, expected_ts) in [
-            (ConfigValue::Int(1), 1_i64),
-            (ConfigValue::Int(i64::MAX), i64::MAX),
-            (ConfigValue::Uint(1), 1_i64),
-            (ConfigValue::Uint(3), 3_i64),
-            (ConfigValue::Uint(i64::MAX as u64), i64::MAX),
-        ] {
-            let mut m = BTreeMap::new();
-            m.insert("threshold_seconds".into(), raw_ts.clone());
-            assert_eq!(
-                parse_task_stagnation_config(Some(&ConfigValue::Table(m)))
-                    .unwrap_or_else(|err| panic!("expected ok for {raw_ts:?}, got {err:?}"))
-                    .threshold_seconds,
-                expected_ts
-            );
+        // Omitting optional keys inherits threshold_seconds.
+        let mut thresh_only = BTreeMap::new();
+        thresh_only.insert("enabled".into(), ConfigValue::Bool(true));
+        thresh_only.insert("threshold_seconds".into(), ConfigValue::Int(300));
+        assert_eq!(
+            parse_task_stagnation_config(Some(&ConfigValue::Table(thresh_only))).unwrap(),
+            TaskStagnationConfig {
+                enabled: true,
+                threshold_seconds: 300,
+                active_threshold_seconds: 300,
+                renotify_seconds: 300,
+            }
+        );
+
+        // Explicit optional keys override independently.
+        let mut split_cfg = BTreeMap::new();
+        split_cfg.insert("enabled".into(), ConfigValue::Bool(true));
+        split_cfg.insert("threshold_seconds".into(), ConfigValue::Int(7200));
+        split_cfg.insert("active_threshold_seconds".into(), ConfigValue::Int(600));
+        split_cfg.insert("renotify_seconds".into(), ConfigValue::Int(1800));
+        assert_eq!(
+            parse_task_stagnation_config(Some(&ConfigValue::Table(split_cfg))).unwrap(),
+            TaskStagnationConfig {
+                enabled: true,
+                threshold_seconds: 7200,
+                active_threshold_seconds: 600,
+                renotify_seconds: 1800,
+            }
+        );
+
+        for key in ["threshold_seconds", "active_threshold_seconds", "renotify_seconds"] {
+            for (raw_ts, expected_ts) in [
+                (ConfigValue::Int(1), 1_i64),
+                (ConfigValue::Int(i64::MAX), i64::MAX),
+                (ConfigValue::Uint(1), 1_i64),
+                (ConfigValue::Uint(3), 3_i64),
+                (ConfigValue::Uint(i64::MAX as u64), i64::MAX),
+            ] {
+                let mut m = BTreeMap::new();
+                m.insert(key.into(), raw_ts.clone());
+                let parsed = parse_task_stagnation_config(Some(&ConfigValue::Table(m)))
+                    .unwrap_or_else(|err| panic!("expected ok for {key}={raw_ts:?}, got {err:?}"));
+                let got = match key {
+                    "threshold_seconds" => parsed.threshold_seconds,
+                    "active_threshold_seconds" => parsed.active_threshold_seconds,
+                    "renotify_seconds" => parsed.renotify_seconds,
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, expected_ts);
+            }
         }
 
-        let bad_cases = [
+        let mut bad_cases = vec![
             ConfigValue::Array(vec![]),
             ConfigValue::String("yes".into()),
             ConfigValue::Table({
@@ -1314,55 +1398,24 @@ mod tests {
                 m.insert("enabled".into(), ConfigValue::Null);
                 m
             }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Int(0));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Int(-1));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Uint(0));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Bool(true));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::String("7200".into()));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Float(3.0));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Float(60.0));
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "threshold_seconds".into(),
-                    ConfigValue::Uint(i64::MAX as u64 + 1),
-                );
-                m
-            }),
-            ConfigValue::Table({
-                let mut m = BTreeMap::new();
-                m.insert("threshold_seconds".into(), ConfigValue::Null);
-                m
-            }),
         ];
+        for key in ["threshold_seconds", "active_threshold_seconds", "renotify_seconds"] {
+            for bad_val in [
+                ConfigValue::Int(0),
+                ConfigValue::Int(-1),
+                ConfigValue::Uint(0),
+                ConfigValue::Bool(true),
+                ConfigValue::String("7200".into()),
+                ConfigValue::Float(3.0),
+                ConfigValue::Float(60.0),
+                ConfigValue::Uint(i64::MAX as u64 + 1),
+                ConfigValue::Null,
+            ] {
+                let mut m = BTreeMap::new();
+                m.insert(key.into(), bad_val);
+                bad_cases.push(ConfigValue::Table(m));
+            }
+        }
         for bad in bad_cases {
             assert!(
                 parse_task_stagnation_config(Some(&bad)).is_err(),
@@ -1389,6 +1442,8 @@ mod tests {
         let mut ok_stag = BTreeMap::new();
         ok_stag.insert("enabled".into(), ConfigValue::Bool(true));
         ok_stag.insert("threshold_seconds".into(), ConfigValue::Int(600));
+        ok_stag.insert("active_threshold_seconds".into(), ConfigValue::Int(120));
+        ok_stag.insert("renotify_seconds".into(), ConfigValue::Int(300));
         root_valid_stag.insert("task_stagnation".into(), ConfigValue::Table(ok_stag));
         let validated = validate_checks_config(&ConfigValue::Table(root_valid_stag), &ok_ctx()).unwrap();
         assert_eq!(
@@ -1396,6 +1451,8 @@ mod tests {
             TaskStagnationConfig {
                 enabled: true,
                 threshold_seconds: 600,
+                active_threshold_seconds: 120,
+                renotify_seconds: 300,
             }
         );
     }

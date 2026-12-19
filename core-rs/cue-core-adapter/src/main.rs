@@ -995,11 +995,15 @@ impl_map_deserialize!(PlanMirrorSyncRequest, "a plan_mirror_sync request object"
 struct TaskStagnationConfigInput {
     enabled: bool,
     threshold_seconds: i64,
+    active_threshold_seconds: Option<i64>,
+    renotify_seconds: Option<i64>,
 }
 
 impl_map_deserialize!(deny_unknown_fields TaskStagnationConfigInput, "a task_stagnation config object" {
     enabled: bool = required,
     threshold_seconds: i64 = required,
+    active_threshold_seconds: Option<i64> = optional,
+    renotify_seconds: Option<i64> = optional,
 });
 
 #[derive(Debug)]
@@ -1009,6 +1013,8 @@ struct StagnationCandidateInput {
     lane: String,
     created_at: String,
     updated_at: Option<String>,
+    claimed_at: Option<String>,
+    is_stagnation_notice: Option<bool>,
 }
 
 impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" {
@@ -1017,6 +1023,8 @@ impl_map_deserialize!(StagnationCandidateInput, "a stagnation candidate object" 
     lane: String = required,
     created_at: String = required,
     updated_at: Option<String> = optional,
+    claimed_at: Option<String> = optional,
+    is_stagnation_notice: Option<bool> = optional,
 });
 
 #[derive(Debug)]
@@ -1043,6 +1051,7 @@ struct DetectStagnationRequest {
     candidates: Vec<StagnationCandidateInput>,
     open_notice: Option<OpenStagnationNoticeInput>,
     last_done_at: Option<String>,
+    last_done_request: Option<String>,
 }
 
 impl_map_deserialize!(DetectStagnationRequest, "a detect_stagnation request object" {
@@ -1051,6 +1060,7 @@ impl_map_deserialize!(DetectStagnationRequest, "a detect_stagnation request obje
     candidates: Vec<StagnationCandidateInput> = required,
     open_notice: Option<OpenStagnationNoticeInput> = required,
     last_done_at: Option<String> = required,
+    last_done_request: Option<String> = optional,
 });
 
 #[derive(Debug)]
@@ -1742,6 +1752,8 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
             "task_stagnation": {
                 "enabled": validated.task_stagnation.enabled,
                 "threshold_seconds": validated.task_stagnation.threshold_seconds,
+                "active_threshold_seconds": validated.task_stagnation.active_threshold_seconds,
+                "renotify_seconds": validated.task_stagnation.renotify_seconds,
             },
             "core_engine": {
                 "c1": validated.core_engine.c1,
@@ -1847,6 +1859,14 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
     let config = TaskStagnationConfig {
         enabled: request.config.enabled,
         threshold_seconds: request.config.threshold_seconds,
+        active_threshold_seconds: request
+            .config
+            .active_threshold_seconds
+            .unwrap_or(request.config.threshold_seconds),
+        renotify_seconds: request
+            .config
+            .renotify_seconds
+            .unwrap_or(request.config.threshold_seconds),
     };
     let candidates: Vec<StagnationCandidate> = request
         .candidates
@@ -1857,6 +1877,8 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
             lane: c.lane,
             created_at: c.created_at,
             updated_at: c.updated_at,
+            claimed_at: c.claimed_at,
+            is_stagnation_notice: c.is_stagnation_notice,
         })
         .collect();
     let open_notice_lane = request.open_notice.as_ref().and_then(|n| n.lane.clone());
@@ -1889,6 +1911,7 @@ fn handle_detect_stagnation(input: &str) -> Result<Value, AdapterError> {
         candidates: &candidates,
         open_notice: open_notice.as_ref(),
         last_done_at: request.last_done_at.as_deref(),
+        last_done_request: request.last_done_request.as_deref(),
     })
     .map_err(map_stagnation_error)?;
 
@@ -3226,7 +3249,15 @@ mod tests {
         assert_eq!(resp["checks"][0]["command_identity"], "[\"/repo/scripts/ok.sh\", \"--flag\"]");
         assert_eq!(resp["checks"][0]["fault_threshold"], 3);
         assert_eq!(resp["checks"][0]["enabled"], true);
-        assert_eq!(resp["task_stagnation"], json!({"enabled": true, "threshold_seconds": 600}));
+        assert_eq!(
+            resp["task_stagnation"],
+            json!({
+                "enabled": true,
+                "threshold_seconds": 600,
+                "active_threshold_seconds": 600,
+                "renotify_seconds": 600
+            })
+        );
 
         // Policy rejection: valid adapter envelope, valid=false
         let mut policy_bad = valid_req.clone();
@@ -3909,7 +3940,7 @@ mod tests {
         assert_eq!(created["task"]["needs_wake"], 1);
         assert_eq!(
             created["task"]["remaining"],
-            "oldest=old-event age=7201s todo=1"
+            "oldest=old-event age=7201s stagnated=1 open=1"
         );
 
         // 2. updated (changed and unchanged)
@@ -3969,9 +4000,10 @@ mod tests {
             "updated"
         );
 
-        // 3. suppressed & unparseable last_done_at fallback
+        // 3. suppressed (matching previous notified ID) & new ID bypass & unparseable last_done_at fallback
         let mut suppressed_req = base_req.clone();
         suppressed_req["last_done_at"] = json!("2023-11-14T22:00:00.000000+00:00");
+        suppressed_req["last_done_request"] = created["task"]["request"].clone();
         let suppressed = run_str(&suppressed_req.to_string()).unwrap();
         assert_eq!(suppressed["action"], "suppressed");
         assert_eq!(suppressed["reason"], "renotify_interval");
@@ -3980,7 +4012,12 @@ mod tests {
             "2023-11-14T22:00:00.000000+00:00"
         );
 
-        let mut bad_done_req = base_req.clone();
+        let mut new_id_req = suppressed_req.clone();
+        new_id_req["last_done_request"] = json!("oldest_task_id=other-task\n");
+        let new_id_resp = run_str(&new_id_req.to_string()).unwrap();
+        assert_eq!(new_id_resp["action"], "created");
+
+        let mut bad_done_req = suppressed_req.clone();
         bad_done_req["last_done_at"] = json!("not-a-timestamp");
         let bad_done = run_str(&bad_done_req.to_string()).unwrap();
         assert_eq!(bad_done["action"], "created");
@@ -4191,17 +4228,19 @@ mod tests {
             );
         }
 
-        // 6. Non-todo open candidates use `updated_at` and reject missing/null `updated_at` fail-closed.
+        // 6. doing uses claimed_at (or created_at when empty), worker uses created_at; updated_at is ignored.
         let active_doing = json!({
             "op": "detect_stagnation",
             "config": {"enabled": true, "threshold_seconds": 100},
             "now_ts": 1700000000.0,
             "candidates": [{
                 "task_id": "doing-1",
-                "kind": "fault",
+                "kind": "",
                 "lane": "doing",
                 "created_at": "2023-11-14T20:00:00.000000+00:00",
-                "updated_at": "2023-11-14T22:12:00.000000+00:00"
+                "updated_at": "2023-11-14T20:00:00.000000+00:00",
+                "claimed_at": "2023-11-14T22:12:00.000000+00:00",
+                "is_stagnation_notice": false
             }],
             "open_notice": null,
             "last_done_at": null
@@ -4212,14 +4251,16 @@ mod tests {
 
         let stalled_worker = json!({
             "op": "detect_stagnation",
-            "config": {"enabled": true, "threshold_seconds": 100},
+            "config": {"enabled": true, "threshold_seconds": 7200, "active_threshold_seconds": 100, "renotify_seconds": 300},
             "now_ts": 1700000000.0,
             "candidates": [{
                 "task_id": "worker-1",
                 "kind": "fault",
                 "lane": "worker",
                 "created_at": "2023-11-14T20:00:00.000000+00:00",
-                "updated_at": "2023-11-14T22:10:00.000000+00:00"
+                "updated_at": "2023-11-14T22:13:19.000000+00:00",
+                "claimed_at": "",
+                "is_stagnation_notice": false
             }],
             "open_notice": null,
             "last_done_at": null
@@ -4227,12 +4268,23 @@ mod tests {
         let stalled_resp = run_str(&stalled_worker.to_string()).unwrap();
         assert_eq!(stalled_resp["action"], "created");
         assert_eq!(stalled_resp["oldest_task_id"], "worker-1");
+        assert!(stalled_resp["task"]["request"]
+            .as_str()
+            .unwrap()
+            .starts_with("threshold_seconds=100\n"));
 
-        let mut missing_upd = stalled_worker.clone();
-        missing_upd["candidates"][0].as_object_mut().unwrap().remove("updated_at");
+        // Invalid active_threshold_seconds / renotify_seconds fail closed.
+        let mut bad_active = stalled_worker.clone();
+        bad_active["config"]["active_threshold_seconds"] = json!(0);
         assert_eq!(
-            run_str(&missing_upd.to_string()).unwrap_err().code,
-            "invalid_request"
+            run_str(&bad_active.to_string()).unwrap_err().code,
+            "invalid_threshold"
+        );
+        let mut bad_renotify = stalled_worker.clone();
+        bad_renotify["config"]["renotify_seconds"] = json!(-1);
+        assert_eq!(
+            run_str(&bad_renotify.to_string()).unwrap_err().code,
+            "invalid_threshold"
         );
     }
 

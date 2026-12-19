@@ -176,7 +176,11 @@ class RichLedgerReplayTests(DiffTestFixture):
         self.assertEqual(header['type'], 'header')
         self.assertEqual(header['schema'], 1)
         self.assertEqual(header['stagnation'], {
-            'enabled': True, 'threshold_seconds': 60, 'assumed': True,
+            'enabled': True,
+            'threshold_seconds': 60,
+            'active_threshold_seconds': 60,
+            'renotify_seconds': 60,
+            'assumed': True,
         })
 
         runs = [record for record in records if record.get('type') == 'run']
@@ -201,9 +205,14 @@ class RichLedgerReplayTests(DiffTestFixture):
         self.assertEqual(event_task['dedup_key'], 'k1')
 
         result, report = self.replay()
-        self.assertEqual(result.returncode, 0, result.stderr + json.dumps(report, ensure_ascii=False))
-        self.assertEqual(report['mismatches'], [])
-        self.assertEqual(report['summary']['mismatched_cases'], 0)
+        self.assertEqual(result.returncode, 1, result.stderr + json.dumps(report, ensure_ascii=False))
+        # tick 2 で起票された単一通知の request は tick 3 で滞留全件に上書きされるため、
+        # golden (最終状態) との差分は content_maybe_updated による state_reconstruction_gap の 1 件だけ。
+        self.assertEqual(report['summary']['mismatched_cases'], 1, report)
+        self.assertEqual(len(report['mismatches']), 1, report['mismatches'])
+        mm = report['mismatches'][0]
+        self.assertEqual((mm['kind'], mm['tick_id'], mm['field'], mm['classification']),
+                         ('stagnation', 2, 'request', 'state_reconstruction_gap'))
         self.assertGreater(report['summary']['compared_cases'], 0)
         self.assertEqual(report['summary']['excluded_cases'], 0)
 
@@ -268,13 +277,16 @@ class RichLedgerReplayTests(DiffTestFixture):
 
         result, report = self.replay(mutated)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(len(report['mismatches']), 1, report['mismatches'])
-        mismatch = report['mismatches'][0]
+        # 変異させた run の outcome 不一致は unclassified。後続 tick の滞留通知は全件列挙のため
+        # 候補数差が state_reconstruction_gap として現れる場合がある。
+        unclassified = [m for m in report['mismatches'] if m.get('classification') != 'state_reconstruction_gap']
+        self.assertEqual(len(unclassified), 1, report['mismatches'])
+        mismatch = unclassified[0]
         self.assertEqual(mismatch['field'], 'outcome')
         self.assertEqual(mismatch['run_id'], target['run_id'])
         self.assertEqual(mismatch['golden'], 'ok_silent')
         self.assertEqual(mismatch['replay'], 'fired')
-        self.assertEqual(report['summary']['mismatched_cases'], 1)
+        self.assertEqual(report['summary']['mismatched_cases'], len(report['mismatches']))
 
 
 class FidelityExtractionTests(DiffTestFixture):
@@ -1068,7 +1080,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         'oldest_task_id=init1',
                         f'oldest_created_at={t0}',
                         'age_seconds=120',
-                        'todo_check_tasks=1',
+                        'stagnated_task_id=init1',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
@@ -1131,7 +1145,10 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         f'oldest_task_id={id_a}',
                         f'oldest_created_at={t_run}',
                         'age_seconds=120',
-                        'todo_check_tasks=2',
+                        f'stagnated_task_id={id_a}',
+                        f'stagnated_task_id={id_b}',
+                        'stagnated_count=2',
+                        'open_tasks=2',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
@@ -1162,7 +1179,10 @@ class StagnationEdgeCaseTests(DiffTestFixture):
             f'oldest_task_id={id_b}',
             f'oldest_created_at={t_run_later}',
             'age_seconds=119',
-            'todo_check_tasks=2',
+            f'stagnated_task_id={id_b}',
+            f'stagnated_task_id={id_a}',
+            'stagnated_count=2',
+            'open_tasks=2',
         ])
         self._write_golden(records)
         uuids2 = [
@@ -1195,7 +1215,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         'oldest_task_id=init1',
                         f'oldest_created_at={t0}',
                         'age_seconds=999',
-                        'todo_check_tasks=1',
+                        'stagnated_task_id=init1',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
@@ -1226,7 +1248,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
             'oldest_task_id=init1',
             f'oldest_created_at={t0}',
             'age_seconds=100',
-            'todo_check_tasks=1',
+            'stagnated_task_id=init1',
+            'stagnated_count=1',
+            'open_tasks=1',
         ])
 
         def make_records(request_text, skill=''):
@@ -1315,7 +1339,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         f'oldest_task_id={id_a}',
                         f'oldest_created_at={t_run}',
                         'age_seconds=120',
-                        'todo_check_tasks=1',
+                        'stagnated_task_id=init1',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
@@ -1354,7 +1380,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         'oldest_task_id=init1',
                         f'oldest_created_at={t0}',
                         'age_seconds=240',
-                        'todo_check_tasks=1',
+                        'stagnated_task_id=init1',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
@@ -1372,11 +1400,10 @@ class StagnationEdgeCaseTests(DiffTestFixture):
         self.assertEqual(report['mismatches'][0]['tick_id'], 1)
         self.assertEqual(report['mismatches'][0]['classification'], 'detection_ambiguous')
 
-    def test_stagnation_doing_and_worker_updated_at_golden_replay(self):
+    def test_stagnation_worker_uses_created_at_ignoring_updated_at_golden_replay(self):
         t_run = '2023-11-14T22:10:00.000000+00:00'
         t_active = '2023-11-14T22:11:30.000000+00:00'
-        t_tick1 = '2023-11-14T22:12:00.000000+00:00'  # age from t_active = 30s <= 60s
-        t_tick2 = '2023-11-14T22:13:00.000000+00:00'  # age from t_active = 90s > 60s
+        t_tick1 = '2023-11-14T22:12:00.000000+00:00'  # age from created_at = 120s > 60s (updated_at ignored)
         checks = [
             {'name': 'c1', 'skill': 's1', 'fault_threshold': 3, 'interval': 60, 'enabled': 1},
         ]
@@ -1403,10 +1430,8 @@ class StagnationEdgeCaseTests(DiffTestFixture):
             },
             {'type': 'stagnation', 'tick_id': 1, 'created': False},
             {'type': 'tick', 'tick_id': 2, 'started_at': t_tick1, 'finished_at': t_tick1, 'status': 'ok'},
-            {'type': 'stagnation', 'tick_id': 2, 'created': False},
-            {'type': 'tick', 'tick_id': 3, 'started_at': t_tick2, 'finished_at': t_tick2, 'status': 'ok'},
             {
-                'type': 'stagnation', 'tick_id': 3, 'created': True,
+                'type': 'stagnation', 'tick_id': 2, 'created': True,
                 'task': {
                     'task_id': 'stag1', 'kind': app.CHECK_STAGNATION_KIND, 'dedup_key': '',
                     'title': app.CHECK_STAGNATION_TITLE,
@@ -1414,13 +1439,15 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         'threshold_seconds=60',
                         f'oldest_task_id={id_worker}',
                         f'oldest_created_at={t_run}',
-                        'age_seconds=90',
-                        'todo_check_tasks=1',
+                        'age_seconds=120',
+                        f'stagnated_task_id={id_worker}',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
                 },
-                'task_final': {'lane': 'todo', 'updated_at': t_tick2},
+                'task_final': {'lane': 'todo', 'updated_at': t_tick1},
                 'fidelity': {'content_maybe_updated': False},
             },
         ]
@@ -1477,7 +1504,9 @@ class StagnationEdgeCaseTests(DiffTestFixture):
                         f'oldest_task_id={id_a}',
                         f'oldest_created_at={t_run}',
                         'age_seconds=120',
-                        'todo_check_tasks=1',
+                        'stagnated_task_id=init1',
+                        'stagnated_count=1',
+                        'open_tasks=1',
                     ]),
                     'lane': 'todo', 'task_kind': 'monitor',
                     'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,

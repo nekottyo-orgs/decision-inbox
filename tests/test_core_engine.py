@@ -846,7 +846,13 @@ if op == 'validate_config':
             'toml_order': idx,
         }})
     stag_raw = cfg.get('task_stagnation') or {{}}
-    stag = {{'enabled': bool(stag_raw.get('enabled', False)), 'threshold_seconds': int(stag_raw.get('threshold_seconds', 7200))}}
+    stag_thresh = int(stag_raw.get('threshold_seconds', 7200))
+    stag = {{
+        'enabled': bool(stag_raw.get('enabled', False)),
+        'threshold_seconds': stag_thresh,
+        'active_threshold_seconds': int(stag_raw.get('active_threshold_seconds', stag_thresh)),
+        'renotify_seconds': int(stag_raw.get('renotify_seconds', stag_thresh)),
+    }}
     print(json.dumps({{'ok': True, 'op': 'validate_config', 'valid': True, 'checks': checks, 'task_stagnation': stag, 'core_engine': ce}}))
 elif op == 'plan_mirror_sync':
     existing = {{r['name']: r for r in req['existing']}}
@@ -2093,7 +2099,12 @@ elif op == 'finalize_tick':
         )
         base_vc = {
             'ok': True, 'op': 'validate_config', 'valid': True,
-            'task_stagnation': {'enabled': False, 'threshold_seconds': 7200},
+            'task_stagnation': {
+                'enabled': False,
+                'threshold_seconds': 7200,
+                'active_threshold_seconds': 7200,
+                'renotify_seconds': 7200,
+            },
             'core_engine': app.default_core_engine_config(),
         }
         good_chk = {
@@ -4080,15 +4091,15 @@ fault_threshold = 2
         )
         self.assertEqual(stag['action'], 'created')
 
-        # Active doing task (recent updated_at) does not notify; stalled worker fault does notify (engine='rust')
+        # doing with fresh claimed_at does not notify; worker ignores updated_at and notifies by created_at (engine='rust')
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             t_old = app._iso_utc(clock.now() - 500)
             t_fresh = app._iso_utc(clock.now() - 10)
             t_stalled = app._iso_utc(clock.now() - 70)
             conn.execute("UPDATE tasks SET lane='done', updated_at=? WHERE id IN ('live-wake', ?)", (t_old, stag['task_id']))
             conn.execute(
-                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('doing-fresh', 't', 'r', '', '', '', '', 'doing', NULL, ?, ?, '', 'monitor', 'd')",
-                (t_old, t_fresh),
+                "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when, claimed_at) VALUES('doing-fresh', 't', 'r', '', '', '', '', 'doing', NULL, ?, ?, '', 'monitor', 'd', ?)",
+                (t_old, t_old, t_fresh),
             )
             conn.execute(
                 "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('doing-fresh', 'c1', 'fault', '', 's1', 0, NULL, NULL, ?)",
@@ -4102,11 +4113,11 @@ fault_threshold = 2
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when) VALUES('worker-stalled', 't', 'r', '', '', '', '', 'worker', NULL, ?, ?, '', 'monitor', 'd')",
-                (t_old, t_stalled),
+                (t_stalled, t_fresh),
             )
             conn.execute(
                 "INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at) VALUES('worker-stalled', 'c1', 'fault', '', 's1', 0, NULL, NULL, ?)",
-                (t_old,),
+                (t_stalled,),
             )
         stag_stalled = app.detect_task_stagnation(
             self.db, clock.now(), {'enabled': True, 'threshold_seconds': 60}, engine='rust',

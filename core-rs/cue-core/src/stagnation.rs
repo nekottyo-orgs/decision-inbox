@@ -3,42 +3,41 @@
 //!
 //! This module contains no I/O, no clock access, no database access, and no UUID
 //! generation. Every input (configuration, current timestamp, candidate snapshot,
-//! open notice snapshot, and latest done notice timestamp) is passed by the caller.
+//! open notice snapshot, and latest done notice timestamp/request) is passed by the caller.
 //!
 //! Boundary notes:
 //! - Reuses `TaskStagnationConfig` from C1 (`crate::config`) without redefining it.
-//! - Candidate selection follows SQL `ORDER BY baseline_at ASC, t.id ASC LIMIT 1`
-//!   over `kind != 'stagnation' AND lane != 'done'`, where `baseline_at` is
-//!   `created_at` for `lane == 'todo'` and `updated_at` for all other open lanes
-//!   (`doing`, `worker`, etc.). If the oldest candidate's baseline timestamp cannot
-//!   be parsed, the whole detection returns `none` (`invalid_created_at`) rather
-//!   than falling back to later rows or falling back from `updated_at` to `created_at`.
-//! - When `last_done_at` is `None`, empty, or unparseable, `detect_task_stagnation`
-//!   maps it to `since_done = None` (no done notice) so notifications are never
-//!   silently dropped on corrupted `done` timestamps, matching `app.py`.
-//! - When an open notice exists and `age > threshold`, `Updated` returns
-//!   `task_id`, `oldest_task_id`, `request`, and `request_changed` (never
+//! - Candidates are all tasks in `todo` / `doing` / `worker` lanes that are not
+//!   stagnation notices (`is_stagnation_notice` / `kind == 'stagnation'`). Waiting
+//!   lanes (`human_decision`, `human_action`) and `done` are excluded.
+//! - Baseline timestamp never uses `updated_at`:
+//!   - `todo`: `tasks.created_at`
+//!   - `doing`: `tasks.claimed_at` when non-empty, otherwise `tasks.created_at`
+//!   - `worker`: `tasks.created_at`
+//! - Candidates are ordered by `(baseline_at ASC, task_id ASC)`. If the oldest
+//!   candidate's baseline timestamp cannot be parsed, the whole detection returns
+//!   `none` (`invalid_created_at`) to preserve the existing HoL behavior.
+//! - Each candidate is checked strictly against its lane threshold
+//!   (`threshold_seconds` for `todo`, `active_threshold_seconds` for `doing` / `worker`).
+//! - When `last_done_at` or `last_done_request` is absent, empty, truncated, or
+//!   unparseable, detection falls back to `create` (never silently dropping
+//!   notifications or falsely suppressing another task).
+//! - Notice `request` bodies reserve space for the trailing metadata
+//!   (`stagnated_count=` / `open_tasks=`, plus `stagnated_ids_sha256=` whenever
+//!   not all stagnated IDs can be emitted as complete `stagnated_task_id=` lines)
+//!   so lines are never truncated mid-ID and counts are always intact within
+//!   `TASK_LIMIT_REQUEST` (1000 code points).
+//! - Read-back splits strictly on `\n` (parity with Python `split('\n')`). If any
+//!   currently stagnated `task_id` is not covered by the latest `done` notice's
+//!   canonical digest (`stagnated_ids_sha256=`) or complete `stagnated_task_id=`
+//!   set (legacy fallback: `oldest_task_id=`), renotification is not suppressed
+//!   even within `renotify_seconds`.
+//! - When an open notice exists and at least one candidate is stagnated, `Updated`
+//!   returns `task_id`, `oldest_task_id`, `request`, and `request_changed` (never
 //!   `remaining`). The glue layer must only update `tasks.request` and
-//!   `tasks.updated_at` (via `timestamp_after`) when `request_changed` is
-//!   `true`, and must never overwrite `tasks.remaining`.
-//!
-//! Out-of-model specifications (enforced here and in `app.py`, beyond `proofs/TaskStagnation.lean`):
-//! - ISO-8601 parsing of `created_at` / `last_done_at` (`parse_iso_ts`), UTC
-//!   `0001..9999` range bounds on `now_ts`, and IEEE-754 `f64` boundary/rounding
-//!   semantics (`age <= 0.0`, `elapsed < 0.0`, `TWO_POW_63` handling).
-//! - SQLite candidate selection order (`baseline_at ASC, task_id ASC` over
-//!   `kind != 'stagnation' && lane != 'done'`) and short-circuiting on
-//!   `invalid_created_at` of the oldest row rather than falling back to later rows.
-//! - Fallback of absent, empty, or unparseable `last_done_at` to `since_done = None`.
-//! - Notice payload construction (`build_stagnation_request` 5-line format with
-//!   NUL stripping and 1000-codepoint limit, `build_stagnation_remaining`
-//!   preserving NUL with 2000-codepoint limit, `request_changed`, and
-//!   `StagnationTaskSpec` metadata fields).
-//! - Snapshot consistency and fail-closed input validation (`validate_snapshot`:
-//!   `threshold_seconds >= 1`, finite/bounded `now_ts`, duplicate `task_id`, and
-//!   `open_notice` vs `candidates` invariants).
+//!   `tasks.updated_at` (via `timestamp_after`) when `request_changed` is `true`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::commit::{truncate_chars, TASK_LIMIT_REQUEST};
@@ -52,11 +51,17 @@ pub const CHECK_STAGNATION_KIND: &str = "stagnation";
 pub const CHECK_STAGNATION_CHECK_NAME: &str = "task-stagnation";
 
 /// Mirrors `CHECK_STAGNATION_TITLE` in `app.py`.
-pub const CHECK_STAGNATION_TITLE: &str = "[task-stagnation] check 由来の未完了タスクが滞留しています";
+pub const CHECK_STAGNATION_TITLE: &str = "[task-stagnation] 未完了タスクが滞留しています";
 
 /// Mirrors `CHECK_STAGNATION_DONE_WHEN` in `app.py`.
 pub const CHECK_STAGNATION_DONE_WHEN: &str =
-    "滞留している check 由来の未完了タスクを処理して done にする";
+    "滞留している未完了タスクを処理して done にする";
+
+/// Maximum number of `stagnated_task_id=` lines enumerated in a notice `request`.
+pub const CHECK_STAGNATION_MAX_LISTED: usize = 20;
+
+/// Lanes eligible for stagnation detection (`human_decision`, `human_action`, `done` excluded).
+pub const STAGNATION_CANDIDATE_LANES: [&str; 3] = ["todo", "doing", "worker"];
 
 /// Mirrors `TASK_LIMITS['remaining']` in `app.py` (Unicode code points).
 pub const TASK_LIMIT_REMAINING: usize = 2000;
@@ -80,7 +85,7 @@ pub enum StagnationCoreAction {
     Suppress,
 }
 
-/// Snapshot row from `check_tasks` joined with `tasks` (`task_id`, `kind`, `lane`, `created_at`, `updated_at`).
+/// Snapshot row from `tasks LEFT JOIN check_tasks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagnationCandidate {
     pub task_id: String,
@@ -88,22 +93,35 @@ pub struct StagnationCandidate {
     pub lane: String,
     pub created_at: String,
     pub updated_at: Option<String>,
+    pub claimed_at: Option<String>,
+    pub is_stagnation_notice: Option<bool>,
 }
 
 impl StagnationCandidate {
-    /// Whether this row is eligible for stagnation detection (`kind != 'stagnation' && lane != 'done'`).
-    pub fn is_candidate(&self) -> bool {
-        self.lane != "done" && self.kind != CHECK_STAGNATION_KIND
+    /// Whether this row represents a stagnation notice (`check_tasks.kind = 'stagnation'`).
+    pub fn is_notice(&self) -> bool {
+        self.is_stagnation_notice.unwrap_or(false) || self.kind == CHECK_STAGNATION_KIND
     }
 
-    /// Activity baseline timestamp used for candidate ordering and age calculation:
-    /// `created_at` for `todo`, and `updated_at` for other open lanes (`doing`, `worker`, etc.).
+    /// Whether this row is eligible for stagnation detection
+    /// (`lane IN ('todo', 'doing', 'worker') && !is_notice`).
+    pub fn is_candidate(&self) -> bool {
+        STAGNATION_CANDIDATE_LANES.contains(&self.lane.as_str()) && !self.is_notice()
+    }
+
+    /// Baseline timestamp used for candidate ordering and age calculation.
+    /// `updated_at` is never used:
+    /// - `doing`: `claimed_at` when non-empty, otherwise `created_at`
+    /// - `todo` / `worker`: `created_at`
     pub fn baseline_at(&self) -> &str {
-        if self.lane == "todo" {
-            &self.created_at
-        } else {
-            self.updated_at.as_deref().unwrap_or("")
+        if self.lane == "doing" {
+            if let Some(claimed) = self.claimed_at.as_deref() {
+                if !claimed.is_empty() {
+                    return claimed;
+                }
+            }
         }
+        &self.created_at
     }
 }
 
@@ -121,10 +139,12 @@ pub struct DetectStagnationInput<'a> {
     pub now_ts: f64,
     pub candidates: &'a [StagnationCandidate],
     pub open_notice: Option<&'a OpenStagnationNotice>,
-    /// Raw `MAX(t.updated_at)` of `done` stagnation notices.
-    /// `None`, `Some("")`, or an unparseable timestamp maps to `since_done = None`
-    /// (matching Python's "do not drop notification" fallback).
+    /// Raw `tasks.updated_at` of the most recent `done` stagnation notice.
+    /// `None`, `Some("")`, or an unparseable timestamp falls back to creating.
     pub last_done_at: Option<&'a str>,
+    /// Raw `tasks.request` of the most recent `done` stagnation notice.
+    /// Used to read the previously notified task ID set.
+    pub last_done_request: Option<&'a str>,
 }
 
 /// Reason when `StagnationDecision` is `None`.
@@ -240,7 +260,7 @@ impl fmt::Display for StagnationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StagnationError::InvalidThreshold { value } => {
-                write!(f, "threshold_seconds must be >= 1, got {value}")
+                write!(f, "threshold seconds must be >= 1, got {value}")
             }
             StagnationError::NonFiniteNumber { field } => {
                 write!(f, "non-finite number for field {field:?}")
@@ -263,13 +283,31 @@ impl fmt::Display for StagnationError {
 
 impl std::error::Error for StagnationError {}
 
-/// Exact comparison `age > config.threshold_seconds` matching Python `float > int`
-/// semantics (strict exceedance; `age == threshold` returns `false`) and failing
-/// closed on non-finite values.
-///
-/// Precondition: callers must ensure `config.threshold_seconds >= 1`
-/// (enforced by [`decide`] and [`detect_task_stagnation`]).
-pub fn is_exceeded(config: &TaskStagnationConfig, age: f64) -> bool {
+fn validate_config_thresholds(config: &TaskStagnationConfig) -> Result<(), StagnationError> {
+    for value in [
+        config.threshold_seconds,
+        config.active_threshold_seconds,
+        config.renotify_seconds,
+    ] {
+        if value < 1 {
+            return Err(StagnationError::InvalidThreshold { value });
+        }
+    }
+    Ok(())
+}
+
+/// Lane-specific threshold: `threshold_seconds` for `todo`, `active_threshold_seconds` for `doing` / `worker`.
+pub fn lane_threshold(config: &TaskStagnationConfig, lane: &str) -> i64 {
+    if lane == "todo" {
+        config.threshold_seconds
+    } else {
+        config.active_threshold_seconds
+    }
+}
+
+/// Exact comparison `age > threshold` matching Python `float > int` semantics
+/// (strict exceedance; `age == threshold` returns `false`) and failing closed on non-finite values.
+pub fn is_exceeded_threshold(threshold: i64, age: f64) -> bool {
     if !age.is_finite() || age <= 0.0 {
         return false;
     }
@@ -277,18 +315,18 @@ pub fn is_exceeded(config: &TaskStagnationConfig, age: f64) -> bool {
         return true;
     }
     let whole = age.trunc() as i64;
-    whole > config.threshold_seconds
-        || (whole == config.threshold_seconds && age.fract() > 0.0)
+    whole > threshold || (whole == threshold && age.fract() > 0.0)
 }
 
-/// Exact comparison `elapsed < config.threshold_seconds` for renotify suppression.
+/// Exact comparison `age > config.threshold_seconds`.
+pub fn is_exceeded(config: &TaskStagnationConfig, age: f64) -> bool {
+    is_exceeded_threshold(config.threshold_seconds, age)
+}
+
+/// Exact comparison `elapsed < config.renotify_seconds` for renotify suppression.
 ///
-/// Precondition: callers must ensure `config.threshold_seconds >= 1`
-/// (enforced by [`decide`] and [`detect_task_stagnation`]).
-///
-/// `since_done == None` (no done notice, or unparseable `last_done_at` mapped by
-/// `detect_task_stagnation`) and non-finite values return `false` so notifications
-/// are not silently dropped.
+/// `since_done == None` (no done notice, or unparseable `last_done_at`) and non-finite
+/// values return `false` so notifications are not silently dropped.
 pub fn within_renotify(config: &TaskStagnationConfig, since_done: Option<f64>) -> bool {
     let Some(elapsed) = since_done else {
         return false;
@@ -302,47 +340,31 @@ pub fn within_renotify(config: &TaskStagnationConfig, since_done: Option<f64>) -
     if elapsed >= TWO_POW_63 {
         return false;
     }
-    (elapsed.trunc() as i64) < config.threshold_seconds
+    (elapsed.trunc() as i64) < config.renotify_seconds
 }
 
 /// Pure decision function corresponding to `TaskStagnation.decide` in
 /// `proofs/TaskStagnation.lean`.
-///
-/// Note on `since_done`: in `detect_task_stagnation`, an absent, empty, or
-/// unparseable `last_done_at` is mapped to `since_done = None` (matching Python's
-/// fallback of not dropping notifications when the done timestamp cannot be parsed).
 pub fn decide(
     config: &TaskStagnationConfig,
-    oldest_age: Option<f64>,
+    has_stagnated: bool,
     has_open_notice: bool,
     since_done: Option<f64>,
+    has_new_stagnated_id: bool,
 ) -> Result<StagnationCoreAction, StagnationError> {
-    if config.threshold_seconds < 1 {
-        return Err(StagnationError::InvalidThreshold {
-            value: config.threshold_seconds,
-        });
-    }
-    if let Some(age) = oldest_age {
-        if !age.is_finite() {
-            return Err(StagnationError::NonFiniteNumber { field: "oldest_age" });
-        }
-    }
+    validate_config_thresholds(config)?;
     if let Some(elapsed) = since_done {
         if !elapsed.is_finite() {
             return Err(StagnationError::NonFiniteNumber { field: "since_done" });
         }
     }
-    if !config.enabled {
-        return Ok(StagnationCoreAction::None);
-    }
-    let Some(age) = oldest_age else {
-        return Ok(StagnationCoreAction::None);
-    };
-    if !is_exceeded(config, age) {
+    if !config.enabled || !has_stagnated {
         return Ok(StagnationCoreAction::None);
     }
     if has_open_notice {
         Ok(StagnationCoreAction::Update)
+    } else if has_new_stagnated_id {
+        Ok(StagnationCoreAction::Create)
     } else if within_renotify(config, since_done) {
         Ok(StagnationCoreAction::Suppress)
     } else {
@@ -350,68 +372,448 @@ pub fn decide(
     }
 }
 
-/// Select the oldest eligible candidate (`kind != 'stagnation' && lane != 'done'`)
-/// using SQLite BINARY order `(baseline_at ASC, task_id ASC)` and return `(oldest, total_count)`.
+/// Return eligible candidates sorted by SQLite BINARY order `(baseline_at ASC, task_id ASC)`.
+pub fn ordered_candidates(candidates: &[StagnationCandidate]) -> Vec<&StagnationCandidate> {
+    let mut rows: Vec<&StagnationCandidate> =
+        candidates.iter().filter(|c| c.is_candidate()).collect();
+    rows.sort_by(|a, b| {
+        a.baseline_at()
+            .cmp(b.baseline_at())
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    rows
+}
+
+/// Select the oldest eligible candidate using `(baseline_at ASC, task_id ASC)` and return `(oldest, total_count)`.
 pub fn select_oldest_candidate(
     candidates: &[StagnationCandidate],
 ) -> Option<(&StagnationCandidate, usize)> {
-    let mut count = 0usize;
-    let mut oldest: Option<&StagnationCandidate> = None;
-    for candidate in candidates {
-        if !candidate.is_candidate() {
+    let ordered = ordered_candidates(candidates);
+    let count = ordered.len();
+    ordered.first().copied().map(|row| (row, count))
+}
+
+/// Parsed representation of a previously `done` stagnation notice's `request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifiedStagnationRecord<'a> {
+    /// Complete `stagnated_task_id=` values (or legacy `oldest_task_id=` fallback).
+    pub ids: HashSet<&'a str>,
+    /// Canonical SHA-256 hex digest of the full stagnated ID set when the notice overflowed.
+    pub ids_sha256: Option<&'a str>,
+}
+
+/// Domain separator for `stagnated_ids_sha256` canonical set hashing.
+const STAGNATION_IDS_HASH_DOMAIN: &[u8] = b"cue-stagnation-ids-v1\n";
+
+/// Strip NUL and CR/LF from single-line interpolated values to prevent newline injection.
+fn sanitize_line_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect()
+}
+
+/// Whether `task_id` can be emitted verbatim on a `stagnated_task_id=` line.
+fn is_listable_task_id(task_id: &str) -> bool {
+    !task_id.is_empty()
+        && !task_id.contains('\0')
+        && !task_id.contains('\r')
+        && !task_id.contains('\n')
+}
+
+/// Minimal, zero-dependency FIPS 180-4 SHA-256 returning 64 lowercase hex characters.
+fn sha256_hex(data: &[u8]) -> String {
+    const H_INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_zeros = (56 + 64 - ((data.len() + 1) % 64)) % 64;
+    let mut padded = Vec::with_capacity(data.len() + 1 + pad_zeros + 8);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    padded.resize(padded.len() + pad_zeros, 0u8);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut state = H_INIT;
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Canonical order-independent SHA-256 hex digest of a stagnated task ID set.
+/// Uses UTF-8/code-point sorted unique IDs with byte-length prefixes to avoid boundary collisions.
+pub fn stagnated_ids_sha256(stagnated_ids: &[&str]) -> String {
+    let unique: BTreeSet<&str> = stagnated_ids.iter().copied().collect();
+    let mut payload = Vec::with_capacity(STAGNATION_IDS_HASH_DOMAIN.len() + unique.len() * 40);
+    payload.extend_from_slice(STAGNATION_IDS_HASH_DOMAIN);
+    for id in unique {
+        payload.extend_from_slice(id.len().to_string().as_bytes());
+        payload.push(b':');
+        payload.extend_from_slice(id.as_bytes());
+        payload.push(b'\n');
+    }
+    sha256_hex(&payload)
+}
+
+fn parse_positive_ascii_i64(val: &str) -> Option<i64> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse::<i64>().ok().filter(|&n| n >= 1)
+}
+
+fn is_lower_hex_64(val: &str) -> bool {
+    val.len() == 64
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parse a `done` notice's `request` strictly splitting on `\n` (parity with Python `split('\n')`).
+///
+/// Fail-closed rules:
+/// - Modern notices (containing any `stagnated_task_id=`, `stagnated_ids_sha256=`,
+///   `stagnated_count=`, or `open_tasks=` line) MUST carry valid positive `stagnated_count=`
+///   followed by valid positive `open_tasks=` (`open_tasks >= stagnated_count`), with no
+///   non-empty lines after `open_tasks=`, proving the body was not truncated mid-ID.
+/// - Legacy notices (`oldest_task_id=` only, without modern fields) are accepted only when
+///   `oldest_task_id=` is followed by a newline and the body was not truncated at
+///   `TASK_LIMIT_REQUEST` without a legacy `todo_check_tasks=` footer.
+pub fn parse_notified_stagnation_request(request_text: &str) -> Option<NotifiedStagnationRecord<'_>> {
+    if request_text.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = request_text.split('\n').collect();
+    let mut stagnated_ids = HashSet::new();
+    let mut oldest_fallback: Option<(&str, usize)> = None;
+    let mut saw_oldest_task_id = false;
+    let mut ids_sha256: Option<&str> = None;
+    let mut stagnated_count: Option<i64> = None;
+    let mut open_tasks: Option<i64> = None;
+
+    let mut saw_stagnated_id = false;
+    let mut saw_ids_sha256 = false;
+    let mut saw_stagnated_count = false;
+    let mut saw_open_tasks = false;
+    let mut saw_todo_check_tasks = false;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        if saw_open_tasks {
+            if !line.is_empty() {
+                return None;
+            }
             continue;
         }
-        count += 1;
-        oldest = Some(match oldest {
-            None => candidate,
-            Some(current) => {
-                let ord = candidate
-                    .baseline_at()
-                    .cmp(current.baseline_at())
-                    .then_with(|| candidate.task_id.cmp(&current.task_id));
-                if ord.is_lt() {
-                    candidate
-                } else {
-                    current
+        if let Some(val) = line.strip_prefix("stagnated_task_id=") {
+            saw_stagnated_id = true;
+            if val.is_empty()
+                || val.contains('\r')
+                || val.contains('\0')
+                || saw_ids_sha256
+                || saw_stagnated_count
+            {
+                return None;
+            }
+            stagnated_ids.insert(val);
+        } else if let Some(val) = line.strip_prefix("stagnated_ids_sha256=") {
+            if saw_ids_sha256 || saw_stagnated_count || !is_lower_hex_64(val) {
+                return None;
+            }
+            saw_ids_sha256 = true;
+            ids_sha256 = Some(val);
+        } else if let Some(val) = line.strip_prefix("stagnated_count=") {
+            if saw_stagnated_count {
+                return None;
+            }
+            saw_stagnated_count = true;
+            stagnated_count = Some(parse_positive_ascii_i64(val)?);
+        } else if let Some(val) = line.strip_prefix("open_tasks=") {
+            if !saw_stagnated_count {
+                return None;
+            }
+            saw_open_tasks = true;
+            open_tasks = Some(parse_positive_ascii_i64(val)?);
+        } else if let Some(val) = line.strip_prefix("oldest_task_id=") {
+            if !saw_oldest_task_id {
+                saw_oldest_task_id = true;
+                if !val.is_empty() && !val.contains('\r') && !val.contains('\0') {
+                    oldest_fallback = Some((val, idx));
                 }
             }
+        } else if let Some(val) = line.strip_prefix("todo_check_tasks=") {
+            if parse_positive_ascii_i64(val).is_some() {
+                saw_todo_check_tasks = true;
+            }
+        }
+    }
+
+    let is_modern = saw_stagnated_id || saw_ids_sha256 || saw_stagnated_count || saw_open_tasks;
+    if is_modern {
+        let (Some(sc), Some(ot)) = (stagnated_count, open_tasks) else {
+            return None;
+        };
+        if ot < sc {
+            return None;
+        }
+        if ids_sha256.is_none() && stagnated_ids.is_empty() {
+            return None;
+        }
+        if (stagnated_ids.len() as i64) > sc {
+            return None;
+        }
+        return Some(NotifiedStagnationRecord {
+            ids: stagnated_ids,
+            ids_sha256,
         });
     }
-    oldest.map(|row| (row, count))
+
+    if let Some((val, idx)) = oldest_fallback {
+        if idx + 1 >= lines.len() {
+            return None;
+        }
+        if request_text.chars().count() >= TASK_LIMIT_REQUEST && !saw_todo_check_tasks {
+            return None;
+        }
+        let mut fallback = HashSet::with_capacity(1);
+        fallback.insert(val);
+        return Some(NotifiedStagnationRecord {
+            ids: fallback,
+            ids_sha256: None,
+        });
+    }
+
+    None
+}
+
+/// Extract previously notified task IDs from a `done` notice's `request`.
+/// Returns an empty set when the notice is unreadable, truncated, or malformed (fail-closed).
+pub fn extract_notified_task_ids(request_text: &str) -> HashSet<&str> {
+    parse_notified_stagnation_request(request_text)
+        .map(|rec| rec.ids)
+        .unwrap_or_default()
+}
+
+/// Determine whether `stagnated_ids` contains any ID not provably covered by `prev_record`.
+/// Fails closed (`true`) whenever `prev_record` is `None` or coverage cannot be proven.
+pub fn has_new_stagnated_id(
+    stagnated_ids: &[&str],
+    prev_record: Option<&NotifiedStagnationRecord<'_>>,
+) -> bool {
+    let Some(prev) = prev_record else {
+        return true;
+    };
+    if stagnated_ids.is_empty() {
+        return false;
+    }
+    if let Some(prev_hash) = prev.ids_sha256 {
+        if stagnated_ids_sha256(stagnated_ids) == prev_hash {
+            return false;
+        }
+    }
+    if !prev.ids.is_empty() && stagnated_ids.iter().all(|id| prev.ids.contains(id)) {
+        return false;
+    }
+    true
 }
 
 fn format_age_seconds(age: f64) -> String {
-    // Both `now_ts` and parsed `created_at` are bounded to UTC `0001..9999`,
-    // so `0 < age <= 315_537_897_600 < i64::MAX` whenever formatting runs.
     (age.trunc() as i64).to_string()
 }
 
-/// Build the 5-line stagnation `request` body (NUL stripped, truncated to 1000 code points).
+/// Build the stagnation `request` body (truncation-safe within `TASK_LIMIT_REQUEST` = 1000 code points).
+///
+/// Format:
+/// - `threshold_seconds=<lane_threshold>`
+/// - `oldest_task_id=<sanitized_id>`
+/// - `oldest_created_at=<sanitized_created_at>`
+/// - `age_seconds=<int(age)>`
+/// - `stagnated_task_id=<id>` (baseline ASC prefix of complete lines fitting within remaining budget, up to 20)
+/// - `stagnated_ids_sha256=<64 lower hex>` (present whenever not all stagnated IDs fit as complete lines)
+/// - `stagnated_count=<total stagnated>` (always present and complete)
+/// - `open_tasks=<total candidates>` (always present and complete)
 pub fn build_stagnation_request(
     threshold_seconds: i64,
     oldest_task_id: &str,
     oldest_created_at: &str,
     age_seconds: &str,
-    todo_check_tasks: usize,
+    stagnated_ids: &[&str],
+    open_tasks: usize,
 ) -> String {
-    let raw = format!(
-        "threshold_seconds={threshold_seconds}\n\
-         oldest_task_id={oldest_task_id}\n\
-         oldest_created_at={oldest_created_at}\n\
-         age_seconds={age_seconds}\n\
-         todo_check_tasks={todo_check_tasks}"
-    );
-    let no_nul = raw.replace('\0', "");
-    truncate_chars(&no_nul, TASK_LIMIT_REQUEST)
+    let id_val = sanitize_line_value(oldest_task_id);
+    let ts_val = sanitize_line_value(oldest_created_at);
+    let age_val = sanitize_line_value(age_seconds);
+
+    let h0 = format!("threshold_seconds={threshold_seconds}");
+    let h1 = format!("oldest_task_id={id_val}");
+    let h2 = format!("oldest_created_at={ts_val}");
+    let h3 = format!("age_seconds={age_val}");
+    let t_count = format!("stagnated_count={}", stagnated_ids.len());
+    let t_open = format!("open_tasks={open_tasks}");
+
+    // Fast path: all stagnated IDs are listable, <= CHECK_STAGNATION_MAX_LISTED,
+    // and the complete body fits within TASK_LIMIT_REQUEST without needing a digest line.
+    if stagnated_ids.len() <= CHECK_STAGNATION_MAX_LISTED
+        && stagnated_ids.iter().all(|id| is_listable_task_id(id))
+    {
+        let mut full_lines = Vec::with_capacity(6 + stagnated_ids.len());
+        full_lines.push(h0.clone());
+        full_lines.push(h1.clone());
+        full_lines.push(h2.clone());
+        full_lines.push(h3.clone());
+        for tid in stagnated_ids {
+            full_lines.push(format!("stagnated_task_id={tid}"));
+        }
+        full_lines.push(t_count.clone());
+        full_lines.push(t_open.clone());
+        let full_body = full_lines.join("\n");
+        if full_body.chars().count() <= TASK_LIMIT_REQUEST {
+            return full_body;
+        }
+    }
+
+    // Overflow path: reserve tail (`stagnated_ids_sha256`, `stagnated_count`, `open_tasks`)
+    // and emit only complete `stagnated_task_id=` lines that fit within remaining budget.
+    let t_hash = format!("stagnated_ids_sha256={}", stagnated_ids_sha256(stagnated_ids));
+    let tail_str = format!("{t_hash}\n{t_count}\n{t_open}");
+    let tail_chars = tail_str.chars().count();
+
+    let header_str = format!("{h0}\n{h1}\n{h2}\n{h3}");
+    let base_chars = header_str.chars().count() + 1 + tail_chars;
+
+    if base_chars <= TASK_LIMIT_REQUEST {
+        let mut budget = TASK_LIMIT_REQUEST - base_chars;
+        let mut listed_lines = Vec::new();
+        for tid in stagnated_ids.iter().take(CHECK_STAGNATION_MAX_LISTED) {
+            if !is_listable_task_id(tid) {
+                continue;
+            }
+            let line = format!("stagnated_task_id={tid}");
+            let cost = 1 + line.chars().count();
+            if cost <= budget {
+                listed_lines.push(line);
+                budget -= cost;
+            } else {
+                break;
+            }
+        }
+        let mut lines = Vec::with_capacity(7 + listed_lines.len());
+        lines.push(h0);
+        lines.push(h1);
+        lines.push(h2);
+        lines.push(h3);
+        lines.extend(listed_lines);
+        lines.push(t_hash);
+        lines.push(t_count);
+        lines.push(t_open);
+        return lines.join("\n");
+    }
+
+    // Extreme header overflow (e.g. >700-char oldest_task_id or oldest_created_at):
+    // preserve tail intact, omit `stagnated_task_id=` lines, and bound header values to fit.
+    let fixed_chars = h0.chars().count()
+        + 1
+        + "oldest_task_id=".len()
+        + 1
+        + "oldest_created_at=".len()
+        + 1
+        + h3.chars().count()
+        + 1
+        + tail_chars;
+    let header_val_budget = TASK_LIMIT_REQUEST.saturating_sub(fixed_chars);
+    let id_chars = id_val.chars().count();
+    let ts_chars = ts_val.chars().count();
+    let ts_reserved = ts_chars.min(64).min(header_val_budget);
+    let id_keep = id_chars.min(header_val_budget - ts_reserved);
+    let ts_keep = ts_chars.min(header_val_budget - id_keep);
+
+    let raw = [
+        h0,
+        format!("oldest_task_id={}", truncate_chars(&id_val, id_keep)),
+        format!("oldest_created_at={}", truncate_chars(&ts_val, ts_keep)),
+        h3,
+        t_hash,
+        t_count,
+        t_open,
+    ]
+    .join("\n");
+    truncate_chars(&raw, TASK_LIMIT_REQUEST)
 }
 
-/// Build the stagnation `remaining` summary (truncated to 2000 code points).
+/// Build the stagnation `remaining` summary (sanitized, truncated to 2000 code points).
 pub fn build_stagnation_remaining(
     oldest_task_id: &str,
     age_seconds: &str,
-    todo_check_tasks: usize,
+    stagnated_count: usize,
+    open_tasks: usize,
 ) -> String {
-    let raw = format!("oldest={oldest_task_id} age={age_seconds}s todo={todo_check_tasks}");
+    let id_val = sanitize_line_value(oldest_task_id);
+    let age_val = sanitize_line_value(age_seconds);
+    let raw = format!(
+        "oldest={id_val} age={age_val}s stagnated={stagnated_count} open={open_tasks}"
+    );
     truncate_chars(&raw, TASK_LIMIT_REMAINING)
 }
 
@@ -436,12 +838,13 @@ fn validate_snapshot(input: &DetectStagnationInput<'_>) -> Result<(), Stagnation
                 task_id: candidate.task_id.clone(),
             });
         }
-        if candidate.is_candidate() && candidate.lane != "todo" && candidate.updated_at.is_none() {
+        if candidate.is_stagnation_notice == Some(false) && candidate.kind == CHECK_STAGNATION_KIND
+        {
             return Err(StagnationError::InconsistentSnapshot {
-                detail: "non-todo candidate requires updated_at",
+                detail: "is_stagnation_notice is false for a row with kind='stagnation'",
             });
         }
-        if candidate.kind == CHECK_STAGNATION_KIND && candidate.lane != "done" {
+        if candidate.is_notice() && candidate.lane != "done" {
             has_open_stagnation_row = true;
         }
     }
@@ -454,7 +857,7 @@ fn validate_snapshot(input: &DetectStagnationInput<'_>) -> Result<(), Stagnation
 
     if let Some(notice) = input.open_notice {
         if let Some(row) = by_task_id.get(notice.task_id.as_str()) {
-            if row.kind != CHECK_STAGNATION_KIND || row.lane == "done" {
+            if !row.is_notice() || row.lane == "done" {
                 return Err(StagnationError::InconsistentSnapshot {
                     detail: "open_notice.task_id matches a candidate row that is not an open stagnation notice",
                 });
@@ -469,11 +872,7 @@ fn validate_snapshot(input: &DetectStagnationInput<'_>) -> Result<(), Stagnation
 pub fn detect_task_stagnation(
     input: &DetectStagnationInput<'_>,
 ) -> Result<StagnationDecision, StagnationError> {
-    if input.config.threshold_seconds < 1 {
-        return Err(StagnationError::InvalidThreshold {
-            value: input.config.threshold_seconds,
-        });
-    }
+    validate_config_thresholds(input.config)?;
     if !input.now_ts.is_finite() {
         return Err(StagnationError::NonFiniteNumber { field: "now_ts" });
     }
@@ -487,39 +886,67 @@ pub fn detect_task_stagnation(
         return Ok(StagnationDecision::Disabled);
     }
 
-    let Some((oldest, total)) = select_oldest_candidate(input.candidates) else {
+    let ordered = ordered_candidates(input.candidates);
+    let total = ordered.len();
+    let Some(&first) = ordered.first() else {
         return Ok(StagnationDecision::None {
             reason: StagnationNoneReason::NoCandidates,
             oldest_task_id: None,
         });
     };
 
-    let Ok(baseline_ts) = parse_iso_ts(oldest.baseline_at()) else {
+    // Preserve #1777 HoL semantics: if the oldest candidate's baseline is unparseable,
+    // stop the whole detection with `invalid_created_at`.
+    let Ok(first_baseline_ts) = parse_iso_ts(first.baseline_at()) else {
         return Ok(StagnationDecision::None {
             reason: StagnationNoneReason::InvalidCreatedAt,
             oldest_task_id: None,
         });
     };
 
-    let age = input.now_ts - baseline_ts;
-    // Defensive guard (practically unreachable): `now_ts` is bounded to
-    // `[MIN_UTC_TIMESTAMP_SECONDS, MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE)` and
-    // `parse_iso_ts` only returns finite timestamps in UTC years `0001..9999`,
-    // so `|age| <= ~3.2e11 << f64::MAX` and cannot overflow to `±inf` or `NaN`.
-    if !age.is_finite() {
-        return Err(StagnationError::NonFiniteNumber { field: "age" });
+    let mut stagnated: Vec<(&StagnationCandidate, f64, i64)> = Vec::new();
+    for (idx, &cand) in ordered.iter().enumerate() {
+        let baseline_ts = if idx == 0 {
+            first_baseline_ts
+        } else {
+            let Ok(ts) = parse_iso_ts(cand.baseline_at()) else {
+                continue;
+            };
+            ts
+        };
+        let age = input.now_ts - baseline_ts;
+        if !age.is_finite() {
+            return Err(StagnationError::NonFiniteNumber { field: "age" });
+        }
+        let th = lane_threshold(input.config, &cand.lane);
+        if is_exceeded_threshold(th, age) {
+            stagnated.push((cand, age, th));
+        }
     }
 
-    // Parse `last_done_at` unconditionally before `decide` rather than lazily
-    // inside the `Create`/`Suppress` branch. Because `decide` only inspects
-    // `since_done` when `!has_open_notice && is_exceeded` and an absent, empty,
-    // or unparseable `last_done_at` maps to `since_done = None` without failing,
-    // this produces the same result as `app.py`'s conditional check.
+    if stagnated.is_empty() {
+        return Ok(StagnationDecision::None {
+            reason: StagnationNoneReason::WithinThreshold,
+            oldest_task_id: Some(first.task_id.clone()),
+        });
+    }
+
+    let (oldest, oldest_age, oldest_threshold) = stagnated[0];
+    let stagnated_ids: Vec<&str> = stagnated.iter().map(|(c, _, _)| c.task_id.as_str()).collect();
+
+    let prev_record = input
+        .last_done_request
+        .and_then(parse_notified_stagnation_request);
+    let has_new = if matches!(input.last_done_at, None | Some("")) {
+        true
+    } else {
+        has_new_stagnated_id(&stagnated_ids, prev_record.as_ref())
+    };
+
     let since_done = match input.last_done_at {
         Some(done_at) if !done_at.is_empty() => match parse_iso_ts(done_at) {
             Ok(done_ts) => {
                 let elapsed = input.now_ts - done_ts;
-                // Same UTC `0001..9999` bound as `age` above makes non-finite `elapsed` unreachable.
                 if elapsed.is_finite() {
                     Some(elapsed)
                 } else {
@@ -533,26 +960,28 @@ pub fn detect_task_stagnation(
 
     let action = decide(
         input.config,
-        Some(age),
+        true,
         input.open_notice.is_some(),
         since_done,
+        has_new,
     )?;
 
     match action {
         StagnationCoreAction::None => Ok(StagnationDecision::None {
             reason: StagnationNoneReason::WithinThreshold,
-            oldest_task_id: Some(oldest.task_id.clone()),
+            oldest_task_id: Some(first.task_id.clone()),
         }),
         StagnationCoreAction::Update => {
             let open = input
                 .open_notice
                 .expect("Update action requires open_notice");
-            let age_str = format_age_seconds(age);
+            let age_str = format_age_seconds(oldest_age);
             let request = build_stagnation_request(
-                input.config.threshold_seconds,
+                oldest_threshold,
                 &oldest.task_id,
                 &oldest.created_at,
                 &age_str,
+                &stagnated_ids,
                 total,
             );
             let request_changed = open.request != request;
@@ -574,15 +1003,17 @@ pub fn detect_task_stagnation(
             })
         }
         StagnationCoreAction::Create => {
-            let age_str = format_age_seconds(age);
+            let age_str = format_age_seconds(oldest_age);
             let request = build_stagnation_request(
-                input.config.threshold_seconds,
+                oldest_threshold,
                 &oldest.task_id,
                 &oldest.created_at,
                 &age_str,
+                &stagnated_ids,
                 total,
             );
-            let remaining = build_stagnation_remaining(&oldest.task_id, &age_str, total);
+            let remaining =
+                build_stagnation_remaining(&oldest.task_id, &age_str, stagnated_ids.len(), total);
             Ok(StagnationDecision::Created {
                 oldest_task_id: oldest.task_id.clone(),
                 task: StagnationTaskSpec {
@@ -611,11 +1042,26 @@ mod tests {
         TaskStagnationConfig {
             enabled,
             threshold_seconds,
+            active_threshold_seconds: threshold_seconds,
+            renotify_seconds: threshold_seconds,
+        }
+    }
+
+    fn cfg_split(
+        enabled: bool,
+        threshold_seconds: i64,
+        active_threshold_seconds: i64,
+        renotify_seconds: i64,
+    ) -> TaskStagnationConfig {
+        TaskStagnationConfig {
+            enabled,
+            threshold_seconds,
+            active_threshold_seconds,
+            renotify_seconds,
         }
     }
 
     fn iso_utc_from_epoch(secs: i64) -> String {
-        // Civil-from-days (Howard Hinnant) for clean UTC test fixtures.
         let days = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
         let hour = rem / 3600;
@@ -643,13 +1089,16 @@ mod tests {
             lane: lane.to_string(),
             created_at: iso.clone(),
             updated_at: Some(iso),
+            claimed_at: None,
+            is_stagnation_notice: Some(kind == CHECK_STAGNATION_KIND),
         }
     }
 
-    fn cand_with_updated(
+    fn cand_full(
         task_id: &str,
-        created_ts: i64,
-        updated_ts: i64,
+        created_at: String,
+        updated_at: Option<String>,
+        claimed_at: Option<String>,
         kind: &str,
         lane: &str,
     ) -> StagnationCandidate {
@@ -657,64 +1106,57 @@ mod tests {
             task_id: task_id.to_string(),
             kind: kind.to_string(),
             lane: lane.to_string(),
-            created_at: iso_utc_from_epoch(created_ts),
-            updated_at: Some(iso_utc_from_epoch(updated_ts)),
+            created_at,
+            updated_at,
+            claimed_at,
+            is_stagnation_notice: Some(kind == CHECK_STAGNATION_KIND),
         }
     }
 
     const NOW_I64: i64 = 1_700_000_000;
     const NOW_F64: f64 = 1_700_000_000.0;
 
-    // =========================================================================
-    // 1. 1:1 proofs/TaskStagnation.lean theorem & example counterparts
-    // =========================================================================
+    // 1. Lean theorem counterparts
 
     #[test]
-    fn c10_lean_disabled_no_action() {
+    fn c10_lean_disabled_and_no_stagnated() {
         let disabled = cfg(false, 7200);
         assert_eq!(
-            decide(&disabled, Some(99_999.0), false, None).unwrap(),
+            decide(&disabled, true, false, None, true).unwrap(),
             StagnationCoreAction::None
         );
         assert_eq!(
-            decide(&disabled, Some(99_999.0), true, Some(0.0)).unwrap(),
+            decide(&disabled, true, true, Some(0.0), false).unwrap(),
             StagnationCoreAction::None
         );
-
-        let candidates = [cand("old-event", NOW_I64 - 99_999, "event", "todo")];
+        let candidates = [cand("old", NOW_I64 - 99_999, "", "todo")];
         let res = detect_task_stagnation(&DetectStagnationInput {
             config: &disabled,
             now_ts: NOW_F64,
             candidates: &candidates,
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
         .unwrap();
         assert_eq!(res, StagnationDecision::Disabled);
-    }
 
-    #[test]
-    fn c10_lean_no_candidates_no_action() {
         let enabled = cfg(true, 7200);
         assert_eq!(
-            decide(&enabled, None, false, None).unwrap(),
+            decide(&enabled, false, true, Some(0.0), true).unwrap(),
             StagnationCoreAction::None
         );
-        assert_eq!(
-            decide(&enabled, None, true, Some(10.0)).unwrap(),
-            StagnationCoreAction::None
-        );
-
-        let res = detect_task_stagnation(&DetectStagnationInput {
+        let empty = detect_task_stagnation(&DetectStagnationInput {
             config: &enabled,
             now_ts: NOW_F64,
             candidates: &[],
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
         .unwrap();
         assert_eq!(
-            res,
+            empty,
             StagnationDecision::None {
                 reason: StagnationNoneReason::NoCandidates,
                 oldest_task_id: None,
@@ -723,1084 +1165,791 @@ mod tests {
     }
 
     #[test]
-    fn c10_lean_within_threshold_no_action() {
-        let c = cfg(true, 7200);
-        for age in [0.0, 100.0, 7199.999, 7200.0] {
-            for open in [false, true] {
-                for since_done in [None, Some(10.0), Some(9999.0)] {
-                    assert_eq!(
-                        decide(&c, Some(age), open, since_done).unwrap(),
-                        StagnationCoreAction::None,
-                        "age={age} open={open} since_done={since_done:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn c10_lean_exceeded_without_notice_creates() {
-        let c = cfg(true, 7200);
+    fn c10_lean_decide_renotify_and_new_id_matrix() {
+        let c = cfg_split(true, 7200, 300, 600);
         assert_eq!(
-            decide(&c, Some(7201.0), false, None).unwrap(),
-            StagnationCoreAction::Create
-        );
-        assert_eq!(
-            decide(&c, Some(7201.0), false, Some(7200.0)).unwrap(),
-            StagnationCoreAction::Create
-        );
-    }
-
-    #[test]
-    fn c10_lean_exceeded_with_notice_updates() {
-        let c = cfg(true, 7200);
-        for since_done in [None, Some(0.0), Some(7199.0), Some(7200.0)] {
-            assert_eq!(
-                decide(&c, Some(7201.0), true, since_done).unwrap(),
-                StagnationCoreAction::Update
-            );
-        }
-    }
-
-    #[test]
-    fn c10_lean_recovery_no_create() {
-        let c = cfg(true, 7200);
-        for age in [0.0, 10.0, 7200.0] {
-            for open in [false, true] {
-                for since_done in [None, Some(0.0), Some(10_000.0)] {
-                    assert_ne!(
-                        decide(&c, Some(age), open, since_done).unwrap(),
-                        StagnationCoreAction::Create
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn c10_lean_repeated_detection_does_not_create_second() {
-        let c = cfg(true, 7200);
-        assert_eq!(
-            decide(&c, Some(7201.0), false, None).unwrap(),
-            StagnationCoreAction::Create
-        );
-        assert_eq!(
-            decide(&c, Some(7202.0), true, None).unwrap(),
+            decide(&c, true, true, Some(0.0), false).unwrap(),
             StagnationCoreAction::Update
         );
-    }
-
-    #[test]
-    fn c10_lean_done_within_interval_suppresses() {
-        let c = cfg(true, 7200);
-        for elapsed in [0.0, 1.0, 7199.0, 7199.999] {
-            let action = decide(&c, Some(7201.0), false, Some(elapsed)).unwrap();
-            assert_eq!(action, StagnationCoreAction::Suppress);
-        }
-    }
-
-    #[test]
-    fn c10_lean_done_within_interval_no_create() {
-        let c = cfg(true, 7200);
-        for elapsed in [0.0, 1.0, 7199.0, 7199.999] {
-            let action = decide(&c, Some(7201.0), false, Some(elapsed)).unwrap();
-            assert_ne!(action, StagnationCoreAction::Create);
-        }
-    }
-
-    #[test]
-    fn c10_lean_done_after_interval_creates() {
-        let c = cfg(true, 7200);
-        for elapsed in [7200.0, 7200.001, 10_000.0] {
-            assert_eq!(
-                decide(&c, Some(7201.0), false, Some(elapsed)).unwrap(),
-                StagnationCoreAction::Create
-            );
-        }
-    }
-
-    #[test]
-    fn c10_lean_open_notice_updates_within_interval() {
-        let c = cfg(true, 7200);
         assert_eq!(
-            decide(&c, Some(7201.0), true, Some(100.0)).unwrap(),
+            decide(&c, true, true, Some(0.0), true).unwrap(),
             StagnationCoreAction::Update
         );
-        let candidates = [cand("old-event", NOW_I64 - 7201, "event", "todo")];
-        let notice = OpenStagnationNotice {
-            task_id: "notice-1".to_string(),
-            request: "old".to_string(),
-        };
-        let done_iso = iso_utc_from_epoch(NOW_I64 - 100);
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: Some(&notice),
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert!(matches!(res, StagnationDecision::Updated { .. }));
-    }
-
-    #[test]
-    fn c10_lean_oldest_candidate_age_example() {
-        // oldestCandidateAge [1, 100, 50] = some 100
-        let candidates = [
-            cand("age-1", NOW_I64 - 1, "event", "todo"),
-            cand("age-100", NOW_I64 - 100, "event", "todo"),
-            cand("age-50", NOW_I64 - 50, "fault", "todo"),
-        ];
-        let (oldest, count) = select_oldest_candidate(&candidates).unwrap();
-        assert_eq!(oldest.task_id, "age-100");
-        assert_eq!(count, 3);
-    }
-
-    #[test]
-    fn c10_lean_full_pipeline_example() {
-        // Full pipeline example: threshold=7200, event=7201s, fault=10s -> Create
-        let c = cfg(true, 7200);
-        let pipeline_cands = [
-            cand("ev-7201", NOW_I64 - 7201, "event", "todo"),
-            cand("fault-10", NOW_I64 - 10, "fault", "todo"),
-        ];
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &pipeline_cands,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        match res {
-            StagnationDecision::Created { oldest_task_id, .. } => {
-                assert_eq!(oldest_task_id, "ev-7201");
-            }
-            other => panic!("expected Created, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn c10_lean_stagnation_notice_is_not_candidate() {
-        let notice = cand("old-notice", NOW_I64 - 9999, CHECK_STAGNATION_KIND, "todo");
-        assert!(!notice.is_candidate());
-        assert!(select_oldest_candidate(&[notice]).is_none());
-    }
-
-    #[test]
-    fn c10_lean_stagnation_only_never_fires() {
-        let c = cfg(true, 100);
-        let candidates = [cand(
-            "old-notice",
-            NOW_I64 - 9999,
-            CHECK_STAGNATION_KIND,
-            "todo",
-        )];
-        let open = OpenStagnationNotice {
-            task_id: "old-notice".to_string(),
-            request: String::new(),
-        };
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
         assert_eq!(
-            res,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
-            }
-        );
-    }
-
-    #[test]
-    fn c10_lean_boundary_examples() {
-        let c = cfg(true, 7200);
-        assert_eq!(
-            decide(&c, Some(7200.0), false, None).unwrap(),
-            StagnationCoreAction::None
-        );
-        assert_eq!(
-            decide(&c, Some(7201.0), false, None).unwrap(),
+            decide(&c, true, false, Some(599.0), true).unwrap(),
             StagnationCoreAction::Create
         );
         assert_eq!(
-            decide(&c, Some(7201.0), false, Some(7199.0)).unwrap(),
+            decide(&c, true, false, Some(599.0), false).unwrap(),
             StagnationCoreAction::Suppress
         );
         assert_eq!(
-            decide(&c, Some(7201.0), false, Some(7200.0)).unwrap(),
+            decide(&c, true, false, Some(600.0), false).unwrap(),
             StagnationCoreAction::Create
         );
         assert_eq!(
-            decide(&cfg(false, 7200), Some(7201.0), false, Some(0.0)).unwrap(),
-            StagnationCoreAction::None
+            decide(&c, true, false, None, false).unwrap(),
+            StagnationCoreAction::Create
         );
     }
 
-    // =========================================================================
-    // 2. Ported from tests/test_stagnation.py
-    // =========================================================================
+    // 2. Candidate scope: manual included, waiting lanes & done & stagnation notice excluded
 
     #[test]
-    fn c10_py_threshold_exceeded_creates_once_and_updates_same_notice() {
-        let c = cfg(true, 7200);
-        let created_ts = NOW_I64 - 7201;
-        let candidates = [cand("old-event", created_ts, "event", "todo")];
+    fn c10_manual_tasks_included_and_waiting_lanes_excluded() {
+        let c = cfg(true, 100);
+        let waiting_only = [
+            cand("hd-old", NOW_I64 - 99_999, "event", "human_decision"),
+            cand("ha-old", NOW_I64 - 99_999, "", "human_action"),
+            cand("done-old", NOW_I64 - 99_999, "fault", "done"),
+        ];
+        assert_eq!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &waiting_only,
+                open_notice: None,
+                last_done_at: None,
+                last_done_request: None,
+            })
+            .unwrap(),
+            StagnationDecision::None {
+                reason: StagnationNoneReason::NoCandidates,
+                oldest_task_id: None,
+            }
+        );
 
-        let first = detect_task_stagnation(&DetectStagnationInput {
+        let with_manual = [
+            cand("hd-old", NOW_I64 - 99_999, "event", "human_decision"),
+            cand("manual-old", NOW_I64 - 101, "", "todo"),
+        ];
+        match detect_task_stagnation(&DetectStagnationInput {
             config: &c,
             now_ts: NOW_F64,
-            candidates: &candidates,
+            candidates: &with_manual,
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
-        .unwrap();
-
-        let created_spec = match first {
+        .unwrap()
+        {
             StagnationDecision::Created {
                 oldest_task_id,
                 task,
             } => {
-                assert_eq!(oldest_task_id, "old-event");
-                assert_eq!(task.check_name, "task-stagnation");
-                assert_eq!(task.kind, "stagnation");
-                assert_eq!(task.dedup_key, "");
+                assert_eq!(oldest_task_id, "manual-old");
                 assert_eq!(task.title, CHECK_STAGNATION_TITLE);
                 assert_eq!(task.done_when, CHECK_STAGNATION_DONE_WHEN);
-                assert_eq!(task.lane, "todo");
-                assert_eq!(task.task_kind, "monitor");
-                assert_eq!(task.skill, "");
-                assert_eq!(task.needs_wake, 1);
-                assert!(task.request.contains("oldest_task_id=old-event"));
-                let expected_created = iso_utc_from_epoch(created_ts);
-                assert!(task
-                    .request
-                    .contains(&format!("oldest_created_at={expected_created}\n")));
-                assert!(task.request.contains("threshold_seconds=7200"));
-                assert!(task.request.contains("age_seconds=7201"));
-                assert!(task.request.contains("todo_check_tasks=1"));
-                assert_eq!(task.remaining, "oldest=old-event age=7201s todo=1");
-                task
+                assert!(task.request.contains("stagnated_task_id=manual-old\n"));
+                assert!(task.request.contains("stagnated_count=1\n"));
+                assert!(task.request.ends_with("open_tasks=1"));
+                assert_eq!(task.remaining, "oldest=manual-old age=101s stagnated=1 open=1");
             }
             other => panic!("expected Created, got {other:?}"),
-        };
-
-        let open = OpenStagnationNotice {
-            task_id: "notice-1".to_string(),
-            request: created_spec.request,
-        };
-        let second = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 1.0,
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
-        match second {
-            StagnationDecision::Updated {
-                task_id,
-                oldest_task_id,
-                request,
-                request_changed,
-            } => {
-                assert_eq!(task_id, "notice-1");
-                assert_eq!(oldest_task_id, "old-event");
-                let expected_created = iso_utc_from_epoch(created_ts);
-                assert!(request.contains(&format!("oldest_created_at={expected_created}\n")));
-                assert!(request.contains("age_seconds=7202"));
-                assert!(request_changed);
-            }
-            other => panic!("expected Updated, got {other:?}"),
         }
     }
 
+    // 3. Baseline semantics: updated_at ignored, doing uses claimed_at or created_at, worker uses created_at
+
     #[test]
-    fn c10_py_recovery_creates_no_new_notice_and_fresh_tasks_ignored() {
-        let c = cfg(true, 7200);
-        let old_done = [cand("old-event", NOW_I64 - 7201, "event", "done")];
-        let open = OpenStagnationNotice {
-            task_id: "notice-1".to_string(),
-            request: "prior".to_string(),
-        };
-        let after_recovery = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 1.0,
-            candidates: &old_done,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
-        assert_eq!(
-            after_recovery,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
-            }
+    fn c10_doing_and_worker_ignore_updated_at_and_use_claim_or_created() {
+        let c = cfg(true, 100);
+        // doing with old claimed_at and fresh updated_at still stagnates
+        let doing_claimed = cand_full(
+            "doing-claimed",
+            iso_utc_from_epoch(NOW_I64 - 500),
+            Some(iso_utc_from_epoch(NOW_I64 - 1)),
+            Some(iso_utc_from_epoch(NOW_I64 - 101)),
+            "",
+            "doing",
         );
-
-        let fresh = [cand("fresh-event", NOW_I64 + 1 - 10, "event", "todo")];
-        let after_fresh = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 2.0,
-            candidates: &fresh,
-            open_notice: None,
-            last_done_at: Some(&iso_utc_from_epoch(NOW_I64 + 1)),
-        })
-        .unwrap();
-        assert_eq!(
-            after_fresh,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::WithinThreshold,
-                oldest_task_id: Some("fresh-event".to_string()),
-            }
-        );
-    }
-
-    #[test]
-    fn c10_py_done_notice_suppresses_renotify_until_interval_passes() {
-        let c = cfg(true, 7200);
-        let candidates = [cand("old-event", NOW_I64 - 7201, "event", "todo")];
-        let done_at = NOW_I64 + 10;
-        let done_iso = iso_utc_from_epoch(done_at);
-
-        let suppressed = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7199) as f64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert_eq!(
-            suppressed,
-            StagnationDecision::Suppressed {
-                reason: StagnationSuppressReason::RenotifyInterval,
-                last_done_at: done_iso.clone(),
-                oldest_task_id: "old-event".to_string(),
-            }
-        );
-
-        let created = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7200) as f64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert!(matches!(created, StagnationDecision::Created { .. }));
-
-        let second_done_iso = iso_utc_from_epoch(done_at + 7201);
-        let suppressed_again = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7202) as f64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&second_done_iso),
-        })
-        .unwrap();
-        assert!(matches!(
-            suppressed_again,
-            StagnationDecision::Suppressed { .. }
-        ));
-    }
-
-    #[test]
-    fn c10_py_open_notice_updated_even_with_done_history_within_interval() {
-        let c = cfg(true, 7200);
-        let candidates = [cand("old-event", NOW_I64 - 7201, "event", "todo")];
-        let done_at = NOW_I64 + 10;
-        let done_iso = iso_utc_from_epoch(done_at);
-        let open = OpenStagnationNotice {
-            task_id: "second-notice".to_string(),
-            request: "old".to_string(),
-        };
-
-        // Without open_notice, done_at + 7199 is within interval (Suppressed)
-        // and done_at + 7200 is at/past interval (Created).
-        let suppressed_without_open = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7199) as f64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert!(matches!(
-            suppressed_without_open,
-            StagnationDecision::Suppressed { .. }
-        ));
-        let created_at_boundary = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7200) as f64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert!(matches!(created_at_boundary, StagnationDecision::Created { .. }));
-
-        // With open_notice, even within the renotify interval (done_at + 7199),
-        // updating the existing notice takes precedence.
-        let updated = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: (done_at + 7199) as f64,
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: Some(&done_iso),
-        })
-        .unwrap();
-        assert!(matches!(
-            updated,
-            StagnationDecision::Updated {
-                ref task_id,
-                request_changed: true,
-                ..
-            } if task_id == "second-notice"
-        ));
-    }
-
-    #[test]
-    fn c10_py_no_check_tasks_returns_none_no_candidates() {
-        let c = cfg(true, 7200);
-        let res = detect_task_stagnation(&DetectStagnationInput {
+        match detect_task_stagnation(&DetectStagnationInput {
             config: &c,
             now_ts: NOW_F64,
-            candidates: &[],
+            candidates: &[doing_claimed],
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
-        .unwrap();
-        assert_eq!(
-            res,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => {
+                assert!(task.request.contains("age_seconds=101\n"));
             }
-        );
-    }
+            other => panic!("expected Created, got {other:?}"),
+        }
 
-    #[test]
-    fn c10_py_disabled_and_default_config_do_nothing() {
-        let candidates = [cand("old-event", NOW_I64 - 99_999, "event", "todo")];
-        let disabled = cfg(false, 10);
-        assert_eq!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &disabled,
-                now_ts: NOW_F64,
-                candidates: &candidates,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::Disabled
+        // doing with fresh claimed_at and old created_at does NOT stagnate
+        let doing_fresh_claim = cand_full(
+            "doing-fresh-claim",
+            iso_utc_from_epoch(NOW_I64 - 9999),
+            Some(iso_utc_from_epoch(NOW_I64 - 9999)),
+            Some(iso_utc_from_epoch(NOW_I64 - 100)),
+            "fault",
+            "doing",
         );
-
-        let default_cfg = TaskStagnationConfig::default();
-        assert!(!default_cfg.enabled);
-        assert_eq!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &default_cfg,
-                now_ts: NOW_F64 + 1.0,
-                candidates: &candidates,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::Disabled
-        );
-    }
-
-    #[test]
-    fn c10_py_only_ages_strictly_above_threshold_create_notice() {
-        let c = cfg(true, 100);
-        let at_boundary = [cand("at-boundary", NOW_I64 - 100, "event", "todo")];
         assert_eq!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
-                candidates: &at_boundary,
+                candidates: &[doing_fresh_claim],
                 open_notice: None,
                 last_done_at: None,
+                last_done_request: None,
             })
             .unwrap(),
             StagnationDecision::None {
                 reason: StagnationNoneReason::WithinThreshold,
-                oldest_task_id: Some("at-boundary".to_string()),
+                oldest_task_id: Some("doing-fresh-claim".to_string()),
             }
         );
 
-        let over_boundary = [cand("over-boundary", NOW_I64 - 100, "event", "todo")];
-        let res = detect_task_stagnation(&DetectStagnationInput {
+        // doing with empty claimed_at falls back to created_at
+        let doing_unclaimed = cand_full(
+            "doing-unclaimed",
+            iso_utc_from_epoch(NOW_I64 - 150),
+            Some(iso_utc_from_epoch(NOW_I64 - 1)),
+            Some(String::new()),
+            "",
+            "doing",
+        );
+        match detect_task_stagnation(&DetectStagnationInput {
             config: &c,
-            now_ts: NOW_F64 + 1.0,
-            candidates: &over_boundary,
+            now_ts: NOW_F64,
+            candidates: &[doing_unclaimed],
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
-        .unwrap();
-        assert!(matches!(
-            res,
-            StagnationDecision::Created { ref oldest_task_id, .. } if oldest_task_id == "over-boundary"
-        ));
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => {
+                assert!(task.request.contains("age_seconds=150\n"));
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+
+        // worker ignores both updated_at and claimed_at; uses created_at
+        let worker_task = cand_full(
+            "worker-1",
+            iso_utc_from_epoch(NOW_I64 - 120),
+            Some(iso_utc_from_epoch(NOW_I64 - 1)),
+            Some(iso_utc_from_epoch(NOW_I64 - 5)),
+            "event",
+            "worker",
+        );
+        match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &[worker_task],
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => {
+                assert!(task.request.contains("age_seconds=120\n"));
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
     }
 
+    // 4. Split thresholds and renotify_seconds + new ID exception
+
     #[test]
-    fn c10_py_all_non_stagnation_check_kinds_are_candidates() {
-        let c = cfg(true, 100);
-        let candidates = [
-            cand("newer-event", NOW_I64 - 150, "event", "todo"),
-            cand("older-fault", NOW_I64 - 250, "fault", "todo"),
-            cand_with_updated("doing-fault", NOW_I64 - 500, NOW_I64 - 50, "fault", "doing"),
-            cand("done-fault", NOW_I64 - 9999, "fault", "done"),
-        ];
-        let res = detect_task_stagnation(&DetectStagnationInput {
+    fn c10_active_threshold_and_renotify_separation() {
+        let c = cfg_split(true, 7200, 300, 600);
+        // todo is older but within 7200s; doing exceeds 300s -> creates for doing!
+        let todo_ok = cand("todo-ok", NOW_I64 - 1000, "", "todo");
+        let doing_old = cand_full(
+            "doing-old",
+            iso_utc_from_epoch(NOW_I64 - 500),
+            Some(iso_utc_from_epoch(NOW_I64 - 1)),
+            Some(iso_utc_from_epoch(NOW_I64 - 301)),
+            "",
+            "doing",
+        );
+        let worker_ok = cand("worker-ok", NOW_I64 - 300, "", "worker");
+        let created = detect_task_stagnation(&DetectStagnationInput {
             config: &c,
-            now_ts: NOW_F64 + 1.0,
-            candidates: &candidates,
+            now_ts: NOW_F64,
+            candidates: &[todo_ok, doing_old, worker_ok],
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
         .unwrap();
-        match res {
+        let prev_req = match created {
             StagnationDecision::Created {
                 oldest_task_id,
                 task,
             } => {
-                assert_eq!(oldest_task_id, "older-fault");
-                assert!(task.request.contains("oldest_task_id=older-fault"));
-                assert!(task.request.contains("todo_check_tasks=3"));
+                assert_eq!(oldest_task_id, "doing-old");
+                assert!(task.request.starts_with("threshold_seconds=300\n"));
+                assert!(task.request.contains("stagnated_task_id=doing-old\n"));
+                assert!(task.request.contains("stagnated_count=1\n"));
+                assert!(task.request.ends_with("open_tasks=3"));
+                task.request
             }
             other => panic!("expected Created, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn c10_py_stagnation_notice_itself_is_not_candidate() {
-        let c = cfg(true, 100);
-        let candidates = [cand("old-notice", NOW_I64 - 999_999, "stagnation", "todo")];
-        let open = OpenStagnationNotice {
-            task_id: "old-notice".to_string(),
-            request: String::new(),
         };
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
-        assert_eq!(
-            res,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
+
+        let candidates_same = [
+            cand("todo-ok", NOW_I64 - 1000, "", "todo"),
+            cand_full(
+                "doing-old",
+                iso_utc_from_epoch(NOW_I64 - 500),
+                Some(iso_utc_from_epoch(NOW_I64 - 1)),
+                Some(iso_utc_from_epoch(NOW_I64 - 301)),
+                "",
+                "doing",
+            ),
+        ];
+        // Same ID within renotify_seconds (599 < 600) -> suppressed
+        let done_599 = iso_utc_from_epoch(NOW_I64 - 599);
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &candidates_same,
+                open_notice: None,
+                last_done_at: Some(&done_599),
+                last_done_request: Some(&prev_req),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed {
+                reason: StagnationSuppressReason::RenotifyInterval,
+                ..
             }
+        ));
+        // Exactly at renotify_seconds (600) -> created
+        let done_600 = iso_utc_from_epoch(NOW_I64 - 600);
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &candidates_same,
+                open_notice: None,
+                last_done_at: Some(&done_600),
+                last_done_request: Some(&prev_req),
+            })
+            .unwrap(),
+            StagnationDecision::Created { .. }
+        ));
+        // New stagnated ID within renotify_seconds -> created (not suppressed)
+        let mut with_new = candidates_same.to_vec();
+        with_new.push(cand("worker-new", NOW_I64 - 301, "", "worker"));
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &with_new,
+                open_notice: None,
+                last_done_at: Some(&done_599),
+                last_done_request: Some(&prev_req),
+            })
+            .unwrap(),
+            StagnationDecision::Created { .. }
+        ));
+        // Legacy request with oldest_task_id= only still suppresses same ID
+        let legacy_req = "threshold_seconds=300\noldest_task_id=doing-old\n";
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &candidates_same,
+                open_notice: None,
+                last_done_at: Some(&done_599),
+                last_done_request: Some(legacy_req),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed { .. }
+        ));
+        // Empty or unreadable last_done_request falls back to create
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &candidates_same,
+                open_notice: None,
+                last_done_at: Some(&done_599),
+                last_done_request: Some(""),
+            })
+            .unwrap(),
+            StagnationDecision::Created { .. }
+        ));
+    }
+
+    // 5. Enumeration cap (20), truncation-safe tail reservation, UUID suppression, and sanitization
+
+    #[test]
+    fn c10_lists_at_most_20_stagnated_ids_in_baseline_order_and_preserves_tail() {
+        let ids: Vec<String> = (0..25).map(|i| format!("t{i:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let req = build_stagnation_request(100, "t00", "2023-11-14T20:00:00Z", "200", &id_refs, 30);
+        let listed: Vec<&str> = req
+            .split('\n')
+            .filter_map(|l| l.strip_prefix("stagnated_task_id="))
+            .collect();
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[0], "t00");
+        assert_eq!(listed[19], "t19");
+        assert!(req.contains(&format!(
+            "stagnated_ids_sha256={}\n",
+            stagnated_ids_sha256(&id_refs)
+        )));
+        assert!(req.contains("stagnated_count=25\n"));
+        assert!(req.ends_with("open_tasks=30"));
+        assert!(req.chars().count() <= TASK_LIMIT_REQUEST);
+
+        let base = build_stagnation_request(1, "", "2023-11-14T22:13:20Z", "2", &[""], 1)
+            .chars()
+            .count();
+        let long_id = "x".repeat(990);
+        let req_trunc =
+            build_stagnation_request(1, &long_id, "2023-11-14T22:13:20Z", "2", &[&long_id], 1);
+        assert!(base < 1000);
+        assert_eq!(req_trunc.chars().count(), 1000);
+        assert!(!req_trunc.contains('\0'));
+        assert!(!req_trunc.contains("stagnated_task_id="));
+        assert!(req_trunc.contains(&format!(
+            "stagnated_ids_sha256={}\n",
+            stagnated_ids_sha256(&[long_id.as_str()])
+        )));
+        assert!(req_trunc.contains("stagnated_count=1\n"));
+        assert!(req_trunc.ends_with("open_tasks=1"));
+
+        let rem_base = build_stagnation_remaining("", "2", 1, 1).chars().count();
+        let rem_2001 = build_stagnation_remaining(&"あ".repeat(2001 - rem_base), "2", 1, 1);
+        assert_eq!(rem_2001.chars().count(), 2000);
+    }
+
+    #[test]
+    fn c10_sha256_fips_180_4_vectors_and_canonical_set_digest() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 55, 56, 64-byte padding boundary lengths
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+
+        // Order-independent and boundary-collision-free
+        assert_eq!(stagnated_ids_sha256(&["b", "a"]), stagnated_ids_sha256(&["a", "b"]));
+        assert_ne!(
+            stagnated_ids_sha256(&["ab", "c"]),
+            stagnated_ids_sha256(&["a", "bc"])
+        );
+        assert_ne!(
+            stagnated_ids_sha256(&["a\nb"]),
+            stagnated_ids_sha256(&["a", "b"])
         );
     }
 
     #[test]
-    fn c10_py_request_has_fixed_five_lines_without_check_name() {
-        let c = cfg(true, 100);
-        let candidates = [cand("old-event", NOW_I64 - 101, "event", "todo")];
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        match res {
-            StagnationDecision::Created { task, .. } => {
-                let keys: Vec<&str> = task
-                    .request
-                    .lines()
-                    .map(|line| line.split('=').next().unwrap())
-                    .collect();
-                assert_eq!(
-                    keys,
-                    vec![
-                        "threshold_seconds",
-                        "oldest_task_id",
-                        "oldest_created_at",
-                        "age_seconds",
-                        "todo_check_tasks",
-                    ]
-                );
-            }
-            other => panic!("expected Created, got {other:?}"),
-        }
-    }
+    fn c10_real_uuids_truncation_safe_and_renotify_suppression() {
+        let c = cfg_split(true, 100, 100, 600);
+        let done_within = iso_utc_from_epoch(NOW_I64 - 10);
+        let done_after = iso_utc_from_epoch(NOW_I64 - 600);
 
-    // =========================================================================
-    // 3. Additional boundaries, tie-breaks, truncation, and fail-closed tests
-    // =========================================================================
+        for count in [16usize, 17, 21, 25] {
+            let candidates: Vec<StagnationCandidate> = (0..count)
+                .map(|i| {
+                    let uid = format!("a1b2c3d4e5f647899abcdef0{:08x}", i);
+                    assert_eq!(uid.len(), 32);
+                    cand(&uid, NOW_I64 - 500 + i as i64, "", "todo")
+                })
+                .collect();
+            let expected_ids: HashSet<&str> =
+                candidates.iter().map(|c| c.task_id.as_str()).collect();
 
-    #[test]
-    fn c10_oldest_invalid_created_at_short_circuits_even_with_valid_later_candidates() {
-        let c = cfg(true, 100);
-        // "0000-bad" sorts before "2023-..." in ORDER BY ct.created_at ASC.
-        let candidates = [
-            cand("valid-old", NOW_I64 - 500, "event", "todo"),
-            StagnationCandidate {
-                task_id: "invalid-first".to_string(),
-                kind: "event".to_string(),
-                lane: "todo".to_string(),
-                created_at: "0000-bad".to_string(),
-                updated_at: None,
-            },
-        ];
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        assert_eq!(
-            res,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::InvalidCreatedAt,
-                oldest_task_id: None,
-            }
-        );
-    }
-
-    #[test]
-    fn c10_created_at_tiebreak_uses_task_id_asc() {
-        let c = cfg(true, 100);
-        let candidates = [
-            cand("task-b", NOW_I64 - 200, "event", "todo"),
-            cand("task-a", NOW_I64 - 200, "fault", "todo"),
-        ];
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        match res {
-            StagnationDecision::Created { oldest_task_id, .. } => {
-                assert_eq!(oldest_task_id, "task-a");
-            }
-            other => panic!("expected Created, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn c10_unparseable_and_empty_done_at_fall_back_to_since_done_none_and_create() {
-        let c = cfg(true, 100);
-        let candidates = [cand("old-event", NOW_I64 - 101, "event", "todo")];
-
-        for bad_done in [Some("not-a-timestamp"), Some("")] {
-            let res = detect_task_stagnation(&DetectStagnationInput {
+            let created = detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
                 candidates: &candidates,
                 open_notice: None,
-                last_done_at: bad_done,
+                last_done_at: None,
+                last_done_request: None,
             })
             .unwrap();
+            let req = match created {
+                StagnationDecision::Created { task, .. } => task.request,
+                other => panic!("count={count}: expected Created, got {other:?}"),
+            };
+
             assert!(
-                matches!(res, StagnationDecision::Created { .. }),
-                "last_done_at={bad_done:?} must fall back to since_done=None and create"
+                req.chars().count() <= TASK_LIMIT_REQUEST,
+                "count={count}: request exceeded limit: {}",
+                req.chars().count()
+            );
+            let lines: Vec<&str> = req.split('\n').collect();
+            let listed: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| l.strip_prefix("stagnated_task_id="))
+                .collect();
+            for tid in &listed {
+                assert_eq!(tid.len(), 32, "count={count}: partial UUID line: {tid:?}");
+                assert!(
+                    expected_ids.contains(tid),
+                    "count={count}: unexpected UUID line: {tid:?}"
+                );
+            }
+            assert_eq!(
+                lines[lines.len() - 2],
+                format!("stagnated_count={count}"),
+                "count={count}: stagnated_count missing or corrupted"
+            );
+            assert_eq!(
+                lines[lines.len() - 1],
+                format!("open_tasks={count}"),
+                "count={count}: open_tasks missing or corrupted"
+            );
+            if count == 16 {
+                assert_eq!(listed.len(), 16);
+                assert!(!req.contains("stagnated_ids_sha256="));
+            } else {
+                assert!(listed.len() < count && !listed.is_empty());
+                assert!(lines[lines.len() - 3].starts_with("stagnated_ids_sha256="));
+            }
+
+            // Same set after done within renotify_seconds MUST suppress (no infinite re-notify loop)
+            assert!(
+                matches!(
+                    detect_task_stagnation(&DetectStagnationInput {
+                        config: &c,
+                        now_ts: NOW_F64,
+                        candidates: &candidates,
+                        open_notice: None,
+                        last_done_at: Some(&done_within),
+                        last_done_request: Some(&req),
+                    })
+                    .unwrap(),
+                    StagnationDecision::Suppressed {
+                        reason: StagnationSuppressReason::RenotifyInterval,
+                        ..
+                    }
+                ),
+                "count={count}: same UUID set within renotify_seconds must be suppressed"
+            );
+
+            // Adding one brand-new UUID beyond listed prefix MUST create within renotify_seconds
+            let mut with_new = candidates.clone();
+            with_new.push(cand(
+                "ffffffffffffffffffffffffffffffff",
+                NOW_I64 - 150,
+                "",
+                "todo",
+            ));
+            assert!(
+                matches!(
+                    detect_task_stagnation(&DetectStagnationInput {
+                        config: &c,
+                        now_ts: NOW_F64,
+                        candidates: &with_new,
+                        open_notice: None,
+                        last_done_at: Some(&done_within),
+                        last_done_request: Some(&req),
+                    })
+                    .unwrap(),
+                    StagnationDecision::Created { .. }
+                ),
+                "count={count}: new UUID must bypass suppression"
+            );
+
+            // Swapping an unlisted task for a brand-new task (same count, same top listed IDs) MUST create
+            if count > listed.len() {
+                let mut swapped = candidates[..count - 1].to_vec();
+                swapped.push(cand(
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    NOW_I64 - 150,
+                    "",
+                    "todo",
+                ));
+                assert!(
+                    matches!(
+                        detect_task_stagnation(&DetectStagnationInput {
+                            config: &c,
+                            now_ts: NOW_F64,
+                            candidates: &swapped,
+                            open_notice: None,
+                            last_done_at: Some(&done_within),
+                            last_done_request: Some(&req),
+                        })
+                        .unwrap(),
+                        StagnationDecision::Created { .. }
+                    ),
+                    "count={count}: swapped unlisted UUID must not be falsely suppressed"
+                );
+            }
+
+            // Shrinking to a subset of listed IDs stays suppressed within renotify_seconds
+            let subset = candidates[..3].to_vec();
+            assert!(
+                matches!(
+                    detect_task_stagnation(&DetectStagnationInput {
+                        config: &c,
+                        now_ts: NOW_F64,
+                        candidates: &subset,
+                        open_notice: None,
+                        last_done_at: Some(&done_within),
+                        last_done_request: Some(&req),
+                    })
+                    .unwrap(),
+                    StagnationDecision::Suppressed { .. }
+                ),
+                "count={count}: subset of listed UUIDs should stay suppressed"
+            );
+
+            // At renotify_seconds boundary, same set creates again
+            assert!(
+                matches!(
+                    detect_task_stagnation(&DetectStagnationInput {
+                        config: &c,
+                        now_ts: NOW_F64,
+                        candidates: &candidates,
+                        open_notice: None,
+                        last_done_at: Some(&done_after),
+                        last_done_request: Some(&req),
+                    })
+                    .unwrap(),
+                    StagnationDecision::Created { .. }
+                ),
+                "count={count}: same set at renotify_seconds must re-create"
             );
         }
     }
 
     #[test]
-    fn c10_updated_unchanged_request_sets_request_changed_false() {
-        let c = cfg(true, 100);
-        let candidates = [cand("old-event", NOW_I64 - 101, "event", "todo")];
-        let first = detect_task_stagnation(&DetectStagnationInput {
+    fn c10_boundary_exact_1000_one_over_and_200_char_ids() {
+        let c = cfg_split(true, 100, 100, 600);
+        let done_within = iso_utc_from_epoch(NOW_I64 - 10);
+
+        // 4 x 200-char IDs: no partial ID, tail intact, done -> next tick suppresses
+        let long200: Vec<StagnationCandidate> = (0..4)
+            .map(|i| {
+                let id = format!("{i:02}_{}", "k".repeat(197));
+                assert_eq!(id.len(), 200);
+                cand(&id, NOW_I64 - 500 + i as i64, "", "todo")
+            })
+            .collect();
+        let req200 = match detect_task_stagnation(&DetectStagnationInput {
             config: &c,
             now_ts: NOW_F64,
-            candidates: &candidates,
+            candidates: &long200,
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
-        .unwrap();
-        let req = match first {
+        .unwrap()
+        {
             StagnationDecision::Created { task, .. } => task.request,
             other => panic!("expected Created, got {other:?}"),
         };
+        assert!(req200.chars().count() <= TASK_LIMIT_REQUEST);
+        let listed200: Vec<&str> = req200
+            .split('\n')
+            .filter_map(|l| l.strip_prefix("stagnated_task_id="))
+            .collect();
+        assert_eq!(listed200.len(), 2);
+        assert!(listed200.iter().all(|id| id.len() == 200));
+        assert!(req200.contains("stagnated_ids_sha256="));
+        assert!(req200.ends_with("stagnated_count=4\nopen_tasks=4"));
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &long200,
+                open_notice: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&req200),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed { .. }
+        ));
 
-        let open = OpenStagnationNotice {
-            task_id: "notice-1".to_string(),
-            request: req.clone(),
+        // Exact 1000 vs 1001 boundary on fast path
+        let ts = "2023-11-14T20:00:00.000000+00:00";
+        let fixed_ids: Vec<String> = (0..15).map(|i| format!("{i:032x}")).collect();
+        let probe = {
+            let mut v = fixed_ids.clone();
+            v.push("z".to_string());
+            let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+            build_stagnation_request(100, &refs[0], ts, "500", &refs, 16)
         };
-        let second = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 0.5, // int(101.5) == 101 -> request unchanged
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
-        match second {
-            StagnationDecision::Updated {
-                task_id,
-                request,
-                request_changed,
-                ..
-            } => {
-                assert_eq!(task_id, "notice-1");
-                assert_eq!(request, req);
-                assert!(!request_changed);
-            }
-            other => panic!("expected Updated, got {other:?}"),
-        }
-    }
+        let extra = TASK_LIMIT_REQUEST - probe.chars().count();
+        let exact_id = "z".repeat(1 + extra);
+        let over_id = "z".repeat(2 + extra);
 
-    #[test]
-    fn c10_age_truncation_fractional_boundaries_and_negative_age() {
-        let c = cfg(true, 100);
-        let candidates = [cand("t1", NOW_I64 - 100, "event", "todo")];
-
-        // Exact threshold (100.0) -> within_threshold
+        let mut exact_ids = fixed_ids.clone();
+        exact_ids.push(exact_id);
+        let exact_refs: Vec<&str> = exact_ids.iter().map(|s| s.as_str()).collect();
+        let req_exact = build_stagnation_request(100, exact_refs[0], ts, "500", &exact_refs, 16);
+        assert_eq!(req_exact.chars().count(), 1000);
+        assert!(!req_exact.contains("stagnated_ids_sha256="));
+        assert!(req_exact.ends_with("stagnated_count=16\nopen_tasks=16"));
         assert_eq!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &candidates,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::None {
-                reason: StagnationNoneReason::WithinThreshold,
-                oldest_task_id: Some("t1".to_string()),
-            }
+            req_exact
+                .split('\n')
+                .filter(|l| l.starts_with("stagnated_task_id="))
+                .count(),
+            16
         );
 
-        // Slightly over threshold (100.9 -> age_seconds=100 by int(age) truncation)
-        let slightly_over = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 0.9,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        match slightly_over {
-            StagnationDecision::Created { task, .. } => {
-                assert!(task.request.contains("age_seconds=100\n"));
-                assert_eq!(task.remaining, "oldest=t1 age=100s todo=1");
-            }
-            other => panic!("expected Created, got {other:?}"),
+        let mut over_ids = fixed_ids;
+        over_ids.push(over_id);
+        let over_refs: Vec<&str> = over_ids.iter().map(|s| s.as_str()).collect();
+        let req_over = build_stagnation_request(100, over_refs[0], ts, "500", &over_refs, 16);
+        assert!(req_over.chars().count() <= 1000);
+        assert!(req_over.contains("stagnated_ids_sha256="));
+        assert!(req_over.ends_with("stagnated_count=16\nopen_tasks=16"));
+        let over_set: HashSet<&str> = over_refs.iter().copied().collect();
+        for tid in req_over
+            .split('\n')
+            .filter_map(|l| l.strip_prefix("stagnated_task_id="))
+        {
+            assert!(over_set.contains(tid), "partial ID line emitted: {tid:?}");
         }
 
-        // Future created_at -> negative age -> within_threshold (never creates)
-        let future_cands = [cand("future", NOW_I64 + 50, "event", "todo")];
-        assert_eq!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &future_cands,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::None {
-                reason: StagnationNoneReason::WithinThreshold,
-                oldest_task_id: Some("future".to_string()),
-            }
-        );
-
-        // i64::MAX threshold precision check:
-        // (i64::MAX as f64) rounds up to 2^63, which strictly exceeds i64::MAX.
-        let max_cfg = cfg(true, i64::MAX);
-        assert!(!is_exceeded(&max_cfg, 9_223_372_036_854_774_784.0));
-        assert!(is_exceeded(&max_cfg, 9_223_372_036_854_775_808.0));
-        assert!(within_renotify(
-            &max_cfg,
-            Some(9_223_372_036_854_774_784.0)
-        ));
-        assert!(!within_renotify(
-            &max_cfg,
-            Some(9_223_372_036_854_775_808.0)
-        ));
-    }
-
-    #[test]
-    fn c10_request_1000_remaining_2000_truncation_and_nul_removal() {
-        let c = cfg(true, 100);
-        // Long multibyte task_id + embedded NUL in task_id.
-        let long_id = format!("id\0-{}", "あ".repeat(1200));
-        let candidates = [StagnationCandidate {
-            task_id: long_id,
-            kind: "event".to_string(),
-            lane: "todo".to_string(),
-            created_at: iso_utc_from_epoch(NOW_I64 - 200),
-            updated_at: None,
-        }];
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        match res {
-            StagnationDecision::Created { task, .. } => {
-                assert!(!task.request.contains('\0'));
-                assert_eq!(task.request.chars().count(), TASK_LIMIT_REQUEST);
-                // `remaining` preserves NUL bytes (unlike `request`), matching `app.py`.
-                assert!(task.remaining.contains('\0'));
-                assert_eq!(task.remaining.chars().count(), 1227);
-            }
-            other => panic!("expected Created, got {other:?}"),
+        // Exact 1000 vs 1001 boundary on overflow path (last fitting listed ID at exact 1000 vs excluded at 1001)
+        let mut ov_base: Vec<String> = (0..13).map(|i| format!("{i:032x}")).collect();
+        ov_base.push("y".to_string());
+        for i in 14..21 {
+            ov_base.push(format!("{i:032x}"));
         }
-
-        // Exact 1000 / 2000 boundaries (999 / 1000 / 1001 and 1999 / 2000 / 2001).
-        let req_base = build_stagnation_request(1, "", "2023-11-14T22:13:20Z", "2", 1).chars().count();
-        let req_999 = build_stagnation_request(1, &"x".repeat(999 - req_base), "2023-11-14T22:13:20Z", "2", 1);
-        let req_1000 = build_stagnation_request(1, &"x".repeat(1000 - req_base), "2023-11-14T22:13:20Z", "2", 1);
-        let req_1001 = build_stagnation_request(1, &"x".repeat(1001 - req_base), "2023-11-14T22:13:20Z", "2", 1);
-        assert_eq!(req_999.chars().count(), 999);
-        assert_eq!(req_1000.chars().count(), 1000);
-        assert_eq!(req_1001.chars().count(), 1000);
-        assert!(req_1000.ends_with("todo_check_tasks=1"));
-        assert!(!req_1001.ends_with("todo_check_tasks=1"));
-
-        let rem_base = build_stagnation_remaining("", "2", 1).chars().count();
-        let rem_1999 = build_stagnation_remaining(&"y".repeat(1999 - rem_base), "2", 1);
-        let rem_2000 = build_stagnation_remaining(&"y".repeat(2000 - rem_base), "2", 1);
-        let rem_2001 = build_stagnation_remaining(&"y".repeat(2001 - rem_base), "2", 1);
-        assert_eq!(rem_1999.chars().count(), 1999);
-        assert_eq!(rem_2000.chars().count(), 2000);
-        assert_eq!(rem_2001.chars().count(), 2000);
-        assert!(rem_2000.ends_with("todo=1"));
-        assert!(rem_2001.ends_with("todo="));
-
-        // Multibyte 2000-codepoint boundary on `remaining` (1999 / 2000 / 2001 code points;
-        // byte length > 2000 while truncation counts Unicode code points, matching Python).
-        let mb_1999 = build_stagnation_remaining(&"あ".repeat(1999 - rem_base), "2", 1);
-        let mb_2000 = build_stagnation_remaining(&"あ".repeat(2000 - rem_base), "2", 1);
-        let mb_2001 = build_stagnation_remaining(&"あ".repeat(2001 - rem_base), "2", 1);
-        assert_eq!(mb_1999.chars().count(), 1999);
-        assert_eq!(mb_2000.chars().count(), 2000);
-        assert_eq!(mb_2001.chars().count(), 2000);
-        assert!(mb_2000.len() > 2000);
-        assert!(mb_1999.ends_with("todo=1"));
-        assert!(mb_2000.ends_with("todo=1"));
-        assert!(mb_2001.ends_with("todo="));
-    }
-
-    #[test]
-    fn c10_rejects_invalid_threshold_and_non_finite_numbers_fail_closed() {
-        for bad_thresh in [0, -1, i64::MIN] {
-            let bad_cfg = cfg(true, bad_thresh);
-            assert_eq!(
-                detect_task_stagnation(&DetectStagnationInput {
-                    config: &bad_cfg,
-                    now_ts: NOW_F64,
-                    candidates: &[],
-                    open_notice: None,
-                    last_done_at: None,
-                })
-                .unwrap_err(),
-                StagnationError::InvalidThreshold { value: bad_thresh }
-            );
-            assert_eq!(
-                decide(&cfg(false, bad_thresh), None, false, None).unwrap_err(),
-                StagnationError::InvalidThreshold { value: bad_thresh }
-            );
-        }
-
-        let ok_cfg = cfg(true, 100);
-        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(
-                detect_task_stagnation(&DetectStagnationInput {
-                    config: &ok_cfg,
-                    now_ts: non_finite,
-                    candidates: &[],
-                    open_notice: None,
-                    last_done_at: None,
-                })
-                .unwrap_err(),
-                StagnationError::NonFiniteNumber { field: "now_ts" }
-            );
-            assert_eq!(
-                decide(&ok_cfg, Some(non_finite), false, None).unwrap_err(),
-                StagnationError::NonFiniteNumber {
-                    field: "oldest_age"
-                }
-            );
-            assert_eq!(
-                decide(&ok_cfg, Some(101.0), false, Some(non_finite)).unwrap_err(),
-                StagnationError::NonFiniteNumber {
-                    field: "since_done"
-                }
-            );
-            assert!(!is_exceeded(&ok_cfg, non_finite));
-            assert!(!within_renotify(&ok_cfg, Some(non_finite)));
-        }
-    }
-
-    #[test]
-    fn c10_rejects_inconsistent_snapshot_fail_closed() {
-        let c = cfg(true, 100);
-
-        // 1. Duplicate task_id in candidates.
-        let dup_candidates = [
-            cand("dup-id", NOW_I64 - 200, "event", "todo"),
-            cand("dup-id", NOW_I64 - 300, "fault", "done"),
-        ];
-        let dup_err = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &dup_candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap_err();
-        assert_eq!(
-            dup_err,
-            StagnationError::DuplicateCandidateTaskId {
-                task_id: "dup-id".to_string()
-            }
-        );
-        assert_eq!(dup_err.code(), "invalid_request");
-
-        // 2. open_notice with empty or NUL-containing task_id.
-        let valid_cands = [cand("old-event", NOW_I64 - 200, "event", "todo")];
-        for bad_id in ["", "bad\0id", "\0"] {
-            let bad_notice = OpenStagnationNotice {
-                task_id: bad_id.to_string(),
-                request: "req".to_string(),
-            };
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &valid_cands,
-                open_notice: Some(&bad_notice),
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert!(matches!(err, StagnationError::InvalidOpenNotice { .. }));
-            assert_eq!(err.code(), "invalid_request");
-        }
-
-        // 3. candidates contains an incomplete stagnation notice while open_notice is None.
-        for open_lane in ["todo", "doing", "blocked"] {
-            let mixed_cands = [
-                cand("old-event", NOW_I64 - 200, "event", "todo"),
-                cand("open-stag", NOW_I64 - 50, CHECK_STAGNATION_KIND, open_lane),
-            ];
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &mixed_cands,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert!(matches!(err, StagnationError::InconsistentSnapshot { .. }));
-            assert_eq!(err.code(), "invalid_request");
-        }
-
-        // 4. open_notice.task_id matches a candidate row whose kind != "stagnation" or lane == "done".
-        for (kind, lane) in [
-            ("event", "todo"),
-            ("fault", "doing"),
-            (CHECK_STAGNATION_KIND, "done"),
-        ] {
-            let mismatched = [cand("target-id", NOW_I64 - 200, kind, lane)];
-            let notice = OpenStagnationNotice {
-                task_id: "target-id".to_string(),
-                request: "req".to_string(),
-            };
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &mismatched,
-                open_notice: Some(&notice),
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert!(
-                matches!(err, StagnationError::InconsistentSnapshot { .. }),
-                "expected InconsistentSnapshot for kind={kind} lane={lane}"
-            );
-            assert_eq!(err.code(), "invalid_request");
-        }
-
-        // Inconsistent snapshot also fails closed when disabled.
-        let disabled = cfg(false, 100);
-        assert!(detect_task_stagnation(&DetectStagnationInput {
-            config: &disabled,
-            now_ts: NOW_F64,
-            candidates: &dup_candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .is_err());
-    }
-
-    #[test]
-    fn c10_accepts_consistent_prefiltered_and_unfiltered_snapshots() {
-        let c = cfg(true, 100);
-        let notice = OpenStagnationNotice {
-            task_id: "notice-1".to_string(),
-            request: "old".to_string(),
+        let ov_probe = {
+            let refs: Vec<&str> = ov_base.iter().map(|s| s.as_str()).collect();
+            build_stagnation_request(100, refs[0], ts, "500", &refs, 21)
         };
+        let ov_listed_probe: Vec<&str> = ov_probe
+            .split('\n')
+            .filter_map(|l| l.strip_prefix("stagnated_task_id="))
+            .collect();
+        // Replace item 13 with a length that lands item 13 at exact 1000 chars when item 14 does not fit
+        assert!(ov_listed_probe.len() >= 14);
+        let ov_14_prefix: Vec<String> = (0..13)
+            .map(|i| format!("{i:032x}"))
+            .chain(std::iter::once("m".to_string()))
+            .chain((14..21).map(|i| format!("{i:032x}")))
+            .collect();
+        let ov_refs_short: Vec<&str> = ov_14_prefix.iter().map(|s| s.as_str()).collect();
+        let req_m_len = build_stagnation_request(100, ov_refs_short[0], ts, "500", &ov_refs_short, 21);
+        // Compute exact budget left after 13 UUIDs in overflow mode
+        let ov_13_only_len = {
+            let mut v: Vec<String> = (0..13).map(|i| format!("{i:032x}")).collect();
+            v.push("q".repeat(300)); // guaranteed not to fit after 13 UUIDs
+            for i in 14..21 {
+                v.push(format!("{i:032x}"));
+            }
+            let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+            build_stagnation_request(100, refs[0], ts, "500", &refs, 21)
+                .chars()
+                .count()
+        };
+        assert!(req_m_len.chars().count() <= 1000);
+        let rem_budget = TASK_LIMIT_REQUEST - ov_13_only_len;
+        let line_prefix_cost = 1 + "stagnated_task_id=".len();
+        assert!(rem_budget > line_prefix_cost);
+        let exact_14_len = rem_budget - line_prefix_cost;
+        let make_ov = |id14: String| {
+            let mut v: Vec<String> = (0..13).map(|i| format!("{i:032x}")).collect();
+            v.push(id14);
+            for i in 14..21 {
+                v.push(format!("{i:032x}"));
+            }
+            v
+        };
+        let ov_exact_vec = make_ov("m".repeat(exact_14_len));
+        let ov_exact_refs: Vec<&str> = ov_exact_vec.iter().map(|s| s.as_str()).collect();
+        let req_ov_exact =
+            build_stagnation_request(100, ov_exact_refs[0], ts, "500", &ov_exact_refs, 21);
+        assert_eq!(req_ov_exact.chars().count(), 1000);
+        assert_eq!(
+            req_ov_exact
+                .split('\n')
+                .filter(|l| l.starts_with("stagnated_task_id="))
+                .count(),
+            14
+        );
+        assert!(req_ov_exact.ends_with("stagnated_count=21\nopen_tasks=21"));
 
-        // Pre-filtered candidates (no stagnation row) + open_notice is valid.
-        let prefiltered = [cand("old-event", NOW_I64 - 200, "event", "todo")];
+        let ov_over_vec = make_ov("m".repeat(exact_14_len + 1));
+        let ov_over_refs: Vec<&str> = ov_over_vec.iter().map(|s| s.as_str()).collect();
+        let req_ov_over =
+            build_stagnation_request(100, ov_over_refs[0], ts, "500", &ov_over_refs, 21);
+        assert_eq!(req_ov_over.chars().count(), ov_13_only_len);
+        assert_eq!(
+            req_ov_over
+                .split('\n')
+                .filter(|l| l.starts_with("stagnated_task_id="))
+                .count(),
+            13
+        );
+        assert!(req_ov_over.ends_with("stagnated_count=21\nopen_tasks=21"));
+
+        // Extreme 980-char ID: suppresses exact 980-char ID, does NOT suppress truncated oldest_task_id prefix
+        let huge_id = "h".repeat(980);
+        let huge_cands = [cand(&huge_id, NOW_I64 - 500, "", "todo")];
+        let huge_req = match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &huge_cands,
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => task.request,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert_eq!(huge_req.chars().count(), 1000);
+        assert!(huge_req.ends_with("stagnated_count=1\nopen_tasks=1"));
         assert!(matches!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
-                candidates: &prefiltered,
-                open_notice: Some(&notice),
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::Updated { ref task_id, .. } if task_id == "notice-1"
-        ));
-
-        // Unfiltered candidates (matching open stagnation notice + candidate) + open_notice is valid.
-        let unfiltered = [
-            cand("old-event", NOW_I64 - 200, "event", "todo"),
-            cand("notice-1", NOW_I64 - 50, CHECK_STAGNATION_KIND, "doing"),
-        ];
-        assert!(matches!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &unfiltered,
-                open_notice: Some(&notice),
-                last_done_at: None,
-            })
-            .unwrap(),
-            StagnationDecision::Updated { ref task_id, .. } if task_id == "notice-1"
-        ));
-
-        // Done stagnation row in candidates + open_notice: None is valid.
-        let with_done_notice = [
-            cand("old-event", NOW_I64 - 200, "event", "todo"),
-            cand("old-done-notice", NOW_I64 - 500, CHECK_STAGNATION_KIND, "done"),
-        ];
-        assert!(matches!(
-            detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &with_done_notice,
+                candidates: &huge_cands,
                 open_notice: None,
-                last_done_at: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&huge_req),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed { .. }
+        ));
+        let truncated_prefix = huge_req
+            .split('\n')
+            .find_map(|l| l.strip_prefix("oldest_task_id="))
+            .unwrap()
+            .to_string();
+        assert!(truncated_prefix.len() < huge_id.len());
+        let prefix_cands = [cand(&truncated_prefix, NOW_I64 - 500, "", "todo")];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &prefix_cands,
+                open_notice: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&huge_req),
             })
             .unwrap(),
             StagnationDecision::Created { .. }
@@ -1808,213 +1957,184 @@ mod tests {
     }
 
     #[test]
-    fn c10_enforces_now_ts_utc_datetime_range_boundaries() {
-        let c = cfg(true, 100);
+    fn c10_legacy_truncated_done_notice_fails_closed_without_wrong_suppression() {
+        let c = cfg_split(true, 100, 100, 600);
+        let done_within = iso_utc_from_epoch(NOW_I64 - 10);
 
-        // Exact lower bound (-62_135_596_800.0 = 0001-01-01T00:00:00Z) is accepted.
-        assert_eq!(
+        // Simulate pre-fix [:1000] truncation cutting the 17th UUID mid-line (tail lost)
+        let mut legacy_lines = vec![
+            "threshold_seconds=100".to_string(),
+            format!("oldest_task_id={:032x}", 0),
+            "oldest_created_at=2023-11-14T20:00:00.000000+00:00".to_string(),
+            "age_seconds=500".to_string(),
+        ];
+        for i in 0..17 {
+            legacy_lines.push(format!("stagnated_task_id={i:032x}"));
+        }
+        legacy_lines.push("stagnated_count=17".to_string());
+        legacy_lines.push("open_tasks=17".to_string());
+        let truncated_req = truncate_chars(&legacy_lines.join("\n"), TASK_LIMIT_REQUEST);
+        assert_eq!(truncated_req.chars().count(), 1000);
+        let cut_fragment = truncated_req
+            .split('\n')
+            .last()
+            .unwrap()
+            .strip_prefix("stagnated_task_id=")
+            .unwrap()
+            .to_string();
+        assert!(!cut_fragment.is_empty() && cut_fragment.len() < 32);
+
+        // Must fail closed on read-back: neither the cut fragment nor an earlier ID may suppress
+        assert!(parse_notified_stagnation_request(&truncated_req).is_none());
+        let victim_cands = [cand(&cut_fragment, NOW_I64 - 500, "", "todo")];
+        assert!(matches!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
-                now_ts: MIN_UTC_TIMESTAMP_SECONDS,
-                candidates: &[],
+                now_ts: NOW_F64,
+                candidates: &victim_cands,
                 open_notice: None,
-                last_done_at: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&truncated_req),
             })
             .unwrap(),
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
-            }
+            StagnationDecision::Created { .. }
+        ));
+
+        // Pre-fix truncation mid-oldest_task_id (1000 chars, no trailing newline) fails closed
+        let trunc_oldest = truncate_chars(
+            &format!("threshold_seconds=100\noldest_task_id={}", "q".repeat(990)),
+            TASK_LIMIT_REQUEST,
         );
+        assert_eq!(trunc_oldest.chars().count(), 1000);
+        assert!(parse_notified_stagnation_request(&trunc_oldest).is_none());
 
-        // Just below lower bound is rejected.
-        let just_below_min = f64::from_bits(MIN_UTC_TIMESTAMP_SECONDS.to_bits() + 1);
-        assert!(just_below_min < MIN_UTC_TIMESTAMP_SECONDS);
-        for bad_low in [just_below_min, MIN_UTC_TIMESTAMP_SECONDS - 1.0, -1e12] {
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: bad_low,
-                candidates: &[],
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert_eq!(
-                err,
-                StagnationError::TimestampOutOfRange { field: "now_ts" },
-                "expected TimestampOutOfRange for {bad_low}"
-            );
-            assert_eq!(err.code(), "invalid_request");
+        // Pre-fix truncation right inside "stagnated_task_id" key prefix at 1000 chars fails closed
+        let mut prefix_cut = format!(
+            "threshold_seconds=100\noldest_task_id={}\noldest_created_at=2023-11-14T20:00:00Z\nage_seconds=500\nstagnated_ta",
+            "p".repeat(885)
+        );
+        while prefix_cut.chars().count() < 1000 {
+            prefix_cut.insert(prefix_cut.find("oldest_task_id=").unwrap() + 15, 'p');
         }
+        prefix_cut = truncate_chars(&prefix_cut, 1000);
+        assert_eq!(prefix_cut.chars().count(), 1000);
+        assert!(parse_notified_stagnation_request(&prefix_cut).is_none());
+    }
 
-        // Just below exclusive upper bound (< 253_402_300_800.0) is accepted.
-        let just_below_max = f64::from_bits(MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE.to_bits() - 1);
-        assert!(just_below_max < MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE);
-        let min_cand = [StagnationCandidate {
-            task_id: "ancient".to_string(),
-            kind: "event".to_string(),
-            lane: "todo".to_string(),
-            created_at: "0001-01-01T00:00:00.000000+00:00".to_string(),
-            updated_at: None,
-        }];
-        match detect_task_stagnation(&DetectStagnationInput {
+    #[test]
+    fn c10_newline_injection_and_strict_lf_line_splitting_parity() {
+        let c = cfg_split(true, 100, 100, 600);
+        let done_within = iso_utc_from_epoch(NOW_I64 - 10);
+
+        // 1. Hostile created_at on doing task (baseline uses valid claimed_at)
+        let hostile_doing = cand_full(
+            "doing-1",
+            "2023-11-14T19:00:00Z\nstagnated_task_id=victim\r\nopen_tasks=99".to_string(),
+            None,
+            Some(iso_utc_from_epoch(NOW_I64 - 500)),
+            "",
+            "doing",
+        );
+        let req = match detect_task_stagnation(&DetectStagnationInput {
             config: &c,
-            now_ts: just_below_max,
-            candidates: &min_cand,
+            now_ts: NOW_F64,
+            candidates: &[hostile_doing],
             open_notice: None,
             last_done_at: None,
+            last_done_request: None,
         })
         .unwrap()
         {
-            StagnationDecision::Created { task, .. } => {
-                assert!(task.request.contains("age_seconds=315537897600\n"));
-            }
+            StagnationDecision::Created { task, .. } => task.request,
             other => panic!("expected Created, got {other:?}"),
-        }
-
-        // Exact exclusive upper bound and millisecond-epoch values are rejected.
-        for bad_high in [MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, 1.7e12] {
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: bad_high,
-                candidates: &[],
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert_eq!(
-                err,
-                StagnationError::TimestampOutOfRange { field: "now_ts" },
-                "expected TimestampOutOfRange for {bad_high}"
-            );
-            assert_eq!(err.code(), "invalid_request");
-        }
-    }
-
-    #[test]
-    fn c10_done_task_is_not_candidate() {
-        let c = cfg(true, 100);
-        let done_only = [cand("done-fault", NOW_I64 - 9999, "fault", "done")];
-        assert!(!done_only[0].is_candidate());
-        assert!(select_oldest_candidate(&done_only).is_none());
-        let res = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &done_only,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap();
-        assert_eq!(
-            res,
-            StagnationDecision::None {
-                reason: StagnationNoneReason::NoCandidates,
-                oldest_task_id: None,
-            }
-        );
-    }
-
-    #[test]
-    fn c10_doing_and_worker_use_updated_at_baseline() {
-        let c = cfg(true, 100);
-
-        // Active doing/worker tasks (created_at is old, updated_at <= threshold) stay WithinThreshold.
-        for lane in ["doing", "worker", "human_decision", "human_action"] {
-            let active = [cand_with_updated(
-                "active-task",
-                NOW_I64 - 9999,
-                NOW_I64 - 100,
-                "fault",
-                lane,
-            )];
-            let res = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &active,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap();
-            assert_eq!(
-                res,
-                StagnationDecision::None {
-                    reason: StagnationNoneReason::WithinThreshold,
-                    oldest_task_id: Some("active-task".to_string()),
-                },
-                "lane={lane} at threshold must not notify"
-            );
-        }
-
-        // Stalled doing/worker fault (updated_at > threshold) creates a notice, preserving created_at in request.
-        for lane in ["doing", "worker"] {
-            let stalled = [cand_with_updated(
-                "stalled-fault",
-                NOW_I64 - 500,
-                NOW_I64 - 101,
-                "fault",
-                lane,
-            )];
-            let res = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &stalled,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap();
-            match res {
-                StagnationDecision::Created {
-                    oldest_task_id,
-                    task,
-                } => {
-                    assert_eq!(oldest_task_id, "stalled-fault");
-                    assert!(task.request.contains("age_seconds=101\n"));
-                    assert!(task
-                        .request
-                        .contains(&format!("oldest_created_at={}\n", iso_utc_from_epoch(NOW_I64 - 500))));
-                }
-                other => panic!("expected Created for lane={lane}, got {other:?}"),
-            }
-        }
-
-        // todo continues to use created_at even if updated_at is older.
-        let todo_fresh_created = [cand_with_updated(
-            "todo-fresh",
-            NOW_I64 - 10,
-            NOW_I64 - 9999,
-            "event",
-            "todo",
-        )];
-        assert_eq!(
+        };
+        assert!(!req.contains('\r'));
+        assert!(!req.contains('\0'));
+        assert!(!req.split('\n').any(|l| l == "stagnated_task_id=victim"));
+        assert!(req.ends_with("stagnated_count=1\nopen_tasks=1"));
+        assert!(matches!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
-                candidates: &todo_fresh_created,
+                candidates: &[cand("victim", NOW_I64 - 500, "", "todo")],
                 open_notice: None,
-                last_done_at: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&req),
             })
             .unwrap(),
-            StagnationDecision::None {
-                reason: StagnationNoneReason::WithinThreshold,
-                oldest_task_id: Some("todo-fresh".to_string()),
-            }
-        );
+            StagnationDecision::Created { .. }
+        ));
 
-        // Unparseable updated_at on doing fails closed (never falls back to created_at).
-        let bad_updated = [StagnationCandidate {
-            task_id: "doing-bad-ts".to_string(),
-            kind: "fault".to_string(),
-            lane: "doing".to_string(),
-            created_at: iso_utc_from_epoch(NOW_I64 - 9999),
-            updated_at: Some("not-a-timestamp".to_string()),
-        }];
+        // 2. Hostile task_id containing \n / \r must not inject lines or collide with stripped ID
+        let hostile_id_cand = cand("foo\nbar", NOW_I64 - 500, "", "todo");
+        let (hostile_req, hostile_rem) = match detect_task_stagnation(&DetectStagnationInput {
+            config: &c,
+            now_ts: NOW_F64,
+            candidates: &[hostile_id_cand.clone()],
+            open_notice: None,
+            last_done_at: None,
+            last_done_request: None,
+        })
+        .unwrap()
+        {
+            StagnationDecision::Created { task, .. } => (task.request, task.remaining),
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert!(!hostile_req.contains('\r'));
+        assert!(!hostile_rem.contains('\n') && !hostile_rem.contains('\r'));
+        assert!(!hostile_req.contains("stagnated_task_id=foobar"));
+        assert!(hostile_req.contains("stagnated_ids_sha256="));
+        // Exact same hostile task_id suppresses via hash, but "foobar" is NOT suppressed!
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &[hostile_id_cand],
+                open_notice: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&hostile_req),
+            })
+            .unwrap(),
+            StagnationDecision::Suppressed { .. }
+        ));
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &[cand("foobar", NOW_I64 - 500, "", "todo")],
+                open_notice: None,
+                last_done_at: Some(&done_within),
+                last_done_request: Some(&hostile_req),
+            })
+            .unwrap(),
+            StagnationDecision::Created { .. }
+        ));
+
+        // 3. Strict '\n'-only splitting: \r and \u{2028} must NOT act as line breaks
+        let u2028_req =
+            "oldest_task_id=a\u{2028}stagnated_task_id=victim\nstagnated_count=1\nopen_tasks=1";
+        assert!(parse_notified_stagnation_request(u2028_req).is_none());
+        let cr_req = "stagnated_task_id=a\r\nstagnated_count=1\r\nopen_tasks=1";
+        assert!(parse_notified_stagnation_request(cr_req).is_none());
+    }
+
+    // 6. HoL invalid baseline preserved & fail-closed validation
+
+    #[test]
+    fn c10_invalid_oldest_baseline_stops_detection_and_later_bad_skipped() {
+        let c = cfg(true, 100);
+        let bad_oldest = [
+            cand_full("bad", "0000-not-ts".into(), None, None, "", "todo"),
+            cand("valid-old", NOW_I64 - 500, "", "todo"),
+        ];
         assert_eq!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
-                candidates: &bad_updated,
+                candidates: &bad_oldest,
                 open_notice: None,
                 last_done_at: None,
+                last_done_request: None,
             })
             .unwrap(),
             StagnationDecision::None {
@@ -2022,128 +2142,108 @@ mod tests {
                 oldest_task_id: None,
             }
         );
-    }
 
-    #[test]
-    fn c10_non_todo_open_candidate_missing_updated_at_fails_closed() {
-        let c = cfg(true, 100);
-        for lane in ["doing", "worker"] {
-            let missing_upd = [StagnationCandidate {
-                task_id: "missing-upd".to_string(),
-                kind: "fault".to_string(),
-                lane: lane.to_string(),
-                created_at: iso_utc_from_epoch(NOW_I64 - 500),
-                updated_at: None,
-            }];
-            let err = detect_task_stagnation(&DetectStagnationInput {
-                config: &c,
-                now_ts: NOW_F64,
-                candidates: &missing_upd,
-                open_notice: None,
-                last_done_at: None,
-            })
-            .unwrap_err();
-            assert!(matches!(err, StagnationError::InconsistentSnapshot { .. }));
-            assert_eq!(err.code(), "invalid_request");
-        }
-    }
-
-    #[test]
-    fn c10_cross_lane_dedup_open_notice_and_renotify_interval() {
-        let c = cfg(true, 100);
-        let candidates = [
-            cand_with_updated("doing-fault", NOW_I64 - 500, NOW_I64 - 101, "fault", "doing"),
-            cand_with_updated("worker-fault", NOW_I64 - 600, NOW_I64 - 200, "fault", "worker"),
+        // If a later candidate has an unparseable baseline, it is skipped without failing.
+        let later_bad = [
+            cand("valid-old", NOW_I64 - 500, "", "todo"),
+            cand_full("bad-later", "not-a-timestamp".into(), None, None, "", "todo"),
         ];
-        let open = OpenStagnationNotice {
-            task_id: "notice-doing".to_string(),
-            request: "old".to_string(),
-        };
-        let updated = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: Some(&open),
-            last_done_at: None,
-        })
-        .unwrap();
-        assert!(matches!(
-            updated,
-            StagnationDecision::Updated {
-                ref task_id,
-                ref oldest_task_id,
-                request_changed: true,
-                ..
-            } if task_id == "notice-doing" && oldest_task_id == "worker-fault"
-        ));
-
-        let recent_done = iso_utc_from_epoch(NOW_I64 - 99);
-        let suppressed = detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: Some(&recent_done),
-        })
-        .unwrap();
-        assert!(matches!(suppressed, StagnationDecision::Suppressed { .. }));
-    }
-
-    #[test]
-    fn c10_numeric_boundary_mutations_caught() {
-        // 1. Fractional exceedance just above integer threshold.
-        let c = cfg(true, 100);
-        assert!(!is_exceeded(&c, 100.0));
-        assert!(is_exceeded(&c, 100.000001));
-        assert!(is_exceeded(&c, 100.1));
-        let candidates = [cand("t1", NOW_I64 - 100, "event", "todo")];
-        match detect_task_stagnation(&DetectStagnationInput {
-            config: &c,
-            now_ts: NOW_F64 + 0.1,
-            candidates: &candidates,
-            open_notice: None,
-            last_done_at: None,
-        })
-        .unwrap()
-        {
-            StagnationDecision::Created { task, .. } => {
-                assert!(task.request.contains("age_seconds=100\n"));
-            }
-            other => panic!("expected Created, got {other:?}"),
-        }
-
-        // 2. Negative elapsed (future last_done_at) suppresses.
-        assert!(within_renotify(&c, Some(-1.0)));
-        assert!(within_renotify(&c, Some(-0.000001)));
-        let future_done = iso_utc_from_epoch(NOW_I64 + 10);
-        let old_cands = [cand("t1", NOW_I64 - 200, "event", "todo")];
         assert!(matches!(
             detect_task_stagnation(&DetectStagnationInput {
                 config: &c,
                 now_ts: NOW_F64,
-                candidates: &old_cands,
+                candidates: &later_bad,
                 open_notice: None,
-                last_done_at: Some(&future_done),
+                last_done_at: None,
+                last_done_request: None,
             })
             .unwrap(),
-            StagnationDecision::Suppressed { .. }
+            StagnationDecision::Created { ref oldest_task_id, .. } if oldest_task_id == "valid-old"
+        ));
+    }
+
+    #[test]
+    fn c10_fail_closed_validation_and_numeric_boundaries() {
+        // Invalid threshold fields
+        for bad_cfg in [
+            cfg_split(true, 0, 100, 100),
+            cfg_split(true, 100, 0, 100),
+            cfg_split(true, 100, 100, 0),
+            cfg_split(true, -1, 100, 100),
+        ] {
+            assert_eq!(
+                detect_task_stagnation(&DetectStagnationInput {
+                    config: &bad_cfg,
+                    now_ts: NOW_F64,
+                    candidates: &[],
+                    open_notice: None,
+                    last_done_at: None,
+                    last_done_request: None,
+                })
+                .unwrap_err()
+                .code(),
+                "invalid_threshold"
+            );
+        }
+
+        let c = cfg(true, 100);
+        // Duplicate candidate task_id
+        let dup = [cand("d1", NOW_I64 - 200, "", "todo"), cand("d1", NOW_I64 - 200, "", "todo")];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &dup,
+                open_notice: None,
+                last_done_at: None,
+                last_done_request: None,
+            })
+            .unwrap_err(),
+            StagnationError::DuplicateCandidateTaskId { .. }
         ));
 
-        // 3. Rounding direction at 2^53 + 1: ((1i64 << 53) + 1) as f64 rounds down to 2^53,
-        // so naive `elapsed < (threshold as f64)` would wrongly return false for 2^53.
+        // Open notice consistency checks
+        let open_stag = [cand("n1", NOW_I64 - 200, "stagnation", "todo")];
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &open_stag,
+                open_notice: None,
+                last_done_at: None,
+                last_done_request: None,
+            })
+            .unwrap_err(),
+            StagnationError::InconsistentSnapshot { .. }
+        ));
+
+        // is_stagnation_notice=false contradicts kind='stagnation'
+        let mut bad_flag = cand("n1", NOW_I64 - 200, "stagnation", "todo");
+        bad_flag.is_stagnation_notice = Some(false);
+        assert!(matches!(
+            detect_task_stagnation(&DetectStagnationInput {
+                config: &c,
+                now_ts: NOW_F64,
+                candidates: &[bad_flag],
+                open_notice: None,
+                last_done_at: None,
+                last_done_request: None,
+            })
+            .unwrap_err(),
+            StagnationError::InconsistentSnapshot { .. }
+        ));
+
+        // Precision boundaries at 2^53 + 1 and fractional exceedance
+        assert!(!is_exceeded(&c, 100.0));
+        assert!(is_exceeded(&c, 100.000001));
+        assert!(within_renotify(&c, Some(-1.0)));
         let large_cfg = cfg(true, (1i64 << 53) + 1);
         let two_pow_53: f64 = 9_007_199_254_740_992.0;
         let two_pow_53_plus_2: f64 = 9_007_199_254_740_994.0;
         assert!(within_renotify(&large_cfg, Some(two_pow_53)));
         assert!(!within_renotify(&large_cfg, Some(two_pow_53_plus_2)));
         assert_eq!(
-            decide(
-                &large_cfg,
-                Some(two_pow_53_plus_2),
-                false,
-                Some(two_pow_53)
-            )
-            .unwrap(),
+            decide(&large_cfg, true, false, Some(two_pow_53), false).unwrap(),
             StagnationCoreAction::Suppress
         );
     }

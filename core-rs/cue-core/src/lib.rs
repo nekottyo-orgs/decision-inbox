@@ -54,11 +54,14 @@ pub use mirror::{
 };
 pub use stagnation::{
     build_stagnation_remaining, build_stagnation_request, decide, detect_task_stagnation,
-    is_exceeded, select_oldest_candidate, within_renotify, DetectStagnationInput,
-    OpenStagnationNotice, StagnationCandidate, StagnationCoreAction, StagnationDecision,
-    StagnationError, StagnationNoneReason, StagnationSuppressReason, StagnationTaskSpec,
-    CHECK_STAGNATION_CHECK_NAME, CHECK_STAGNATION_DONE_WHEN, CHECK_STAGNATION_KIND,
-    CHECK_STAGNATION_TITLE, MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, MIN_UTC_TIMESTAMP_SECONDS,
+    extract_notified_task_ids, has_new_stagnated_id, is_exceeded, is_exceeded_threshold,
+    lane_threshold, ordered_candidates, parse_notified_stagnation_request,
+    select_oldest_candidate, stagnated_ids_sha256, within_renotify, DetectStagnationInput,
+    NotifiedStagnationRecord, OpenStagnationNotice, StagnationCandidate, StagnationCoreAction,
+    StagnationDecision, StagnationError, StagnationNoneReason, StagnationSuppressReason,
+    StagnationTaskSpec, CHECK_STAGNATION_CHECK_NAME, CHECK_STAGNATION_DONE_WHEN,
+    CHECK_STAGNATION_KIND, CHECK_STAGNATION_MAX_LISTED, CHECK_STAGNATION_TITLE,
+    MAX_UTC_TIMESTAMP_SECONDS_EXCLUSIVE, MIN_UTC_TIMESTAMP_SECONDS, STAGNATION_CANDIDATE_LANES,
     TASK_LIMIT_REMAINING,
 };
 pub use timestamp::{parse_iso_ts, TimestampError};
