@@ -63,6 +63,11 @@ class RecordCliTests(unittest.TestCase):
         self.assertEqual(self.checks(), [exception, replaced])
         self.assertEqual(self.ok('completion-check', 'list', '--run-id', 'run-1', '--target', '')['checks'], [exception])
 
+    def test_draft_の_PR_は_draft_の印を_head_に残せる(self):
+        for index, head in enumerate(('draft', 'draft ' + HEAD)):
+            row = self.ok(*self.check('--target', f'https://github.com/o/r/pull/{index}', '--evidence', 'e', '--head', head))
+            self.assertEqual(row['head'], head)
+
     def test_不正な入力は記録しない(self):
         for arguments in (
             self.send(at='0'),
@@ -71,6 +76,7 @@ class RecordCliTests(unittest.TestCase):
             self.check('--target', 'x'),
             self.check('--target', 'x', '--evidence', 'e', '--exception-reason', 'r'),
             self.check('--target', 'x', '--evidence', 'e', '--head', 'short'),
+            self.check('--target', 'x', '--evidence', 'e', '--head', 'draft short'),
             self.check('--exception-reason', 'r', '--recorded-at', '2026-12-20'),
         ):
             with self.subTest(arguments=arguments):

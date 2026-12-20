@@ -334,15 +334,16 @@ class Store:
         """
         object_fields(payload, ('run_id', 'msg'), ('target', 'head', 'evidence', 'exception_reason', 'recorded_at'))
         row = {'run_id': text(payload['run_id'], 'run_id', 200), 'msg': text(payload['msg'], 'msg', 512)}
-        for name, maximum in (('target', 2048), ('head', 40), ('evidence', 16000), ('exception_reason', 4000)):
+        for name, maximum in (('target', 2048), ('head', 46), ('evidence', 16000), ('exception_reason', 4000)):
             row[name] = text(payload.get(name, ''), name, maximum, empty=True)
         if row['exception_reason'].strip():
             if row['target'] or row['head'] or row['evidence']:
                 raise AppError(400, 'exception_reason は target / head / evidence と同時に指定できません')
         elif not row['target'].strip() or not row['evidence'].strip():
             raise AppError(400, 'target と evidence の組か exception_reason を指定してください')
-        if row['head'] and not re.fullmatch('[0-9a-f]{40}', row['head']):
-            raise AppError(400, 'head は 40 桁の小文字 16 進数を指定してください')
+        # draft の PR は現行の completion-checks と同じく draft の印 (と確認した head) を残す
+        if row['head'] and not re.fullmatch('(draft )?[0-9a-f]{40}|draft', row['head']):
+            raise AppError(400, 'head は 40 桁の小文字 16 進数、draft、draft <40 桁> のいずれかを指定してください')
         recorded_at = payload.get('recorded_at')
         recorded_at = cue_model.utc_now() if recorded_at is None else parse_iso_timestamp(recorded_at, 'recorded_at').isoformat()
         key = (row['run_id'], row['msg'], row['target'])

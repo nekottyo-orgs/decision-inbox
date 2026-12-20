@@ -6074,7 +6074,7 @@ def main(argv=None):
     sub.add_argument('--msg', required=True)
     sub.add_argument('--target', help='PR の URL か戻し先。--evidence と組で指定する')
     sub.add_argument('--evidence', help='確認の根拠')
-    sub.add_argument('--head', help='検証した head (40 桁)')
+    sub.add_argument('--head', help='検証した head (40 桁)。draft の PR は draft か "draft <40 桁>"')
     sub.add_argument('--exception-reason', help='照合せず解除した理由。--target とは併用しない')
     sub.add_argument('--recorded-at', help='timezone 付き ISO 8601。省くと現在時刻')
     sub = completion_commands.add_parser('list', help='run の完了確認を出す (読み取りのみ)')

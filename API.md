@@ -239,7 +239,7 @@ worker への送信と、完了報告の確認を記録して照会する。本�
 - `send-log record --run-id ID --at US --req ID --pane PANE --cli NAME --rc N [--kind K] [--session-id ID] [--mode M] [--socket PATH]`: 1 件を追記して `{"id","run_id","at","req","pane","cli","rc","kind","session_id","mode","socket"}` を返す。`at` は epoch マイクロ秒、`rc` は 0〜255。キーは `(run_id, at, req, pane)` で、同じ内容の再送は何もせず既存の行を返し、内容が違えば exit 1
 - 対象は run の `sent.log` にある req 宛ての送信。`_machine/sent.log` は 2 列目が req ではなく送り手なので対象外
 - `send-log list --run-id ID [--req ID]`: `{"sends":[...]}` (`at`、`id` 順)
-- `completion-check record --run-id ID --msg NAME (--target T --evidence TEXT [--head SHA] | --exception-reason TEXT) [--recorded-at ISO]`: `{"id","run_id","msg","target","head","evidence","exception_reason","recorded_at"}` を返す。`target` は PR の URL か戻し先、`head` は 40 桁の小文字 16 進数、解除の記録は `target` が空。`(run_id, msg, target)` ごとに後着で置き換え、`recorded_at` 以外が同じ再送は最初の記録を返す。`target` は渡した文字列のまま比べるので、呼び手が表記 (URL の小文字化など) を揃える
+- `completion-check record --run-id ID --msg NAME (--target T --evidence TEXT [--head SHA] | --exception-reason TEXT) [--recorded-at ISO]`: `{"id","run_id","msg","target","head","evidence","exception_reason","recorded_at"}` を返す。`target` は PR の URL か戻し先、`head` は 40 桁の小文字 16 進数 (draft の PR は `draft` か `draft <40 桁>`)、解除の記録は `target` が空。`(run_id, msg, target)` ごとに後着で置き換え、`recorded_at` 以外が同じ再送は最初の記録を返す。`target` は渡した文字列のまま比べるので、呼び手が表記 (URL の小文字化など) を揃える
 - `completion-check list --run-id ID [--msg NAME] [--target T]`: `{"checks":[...]}` (`id` 順。置き換えた行は末尾に移る)
 
 `list` は DB を読み取り専用で開く。表がまだ無い DB では空を返し、DB ファイルが無ければ exit 1。この記録に対応した CLI かは `send-log --help` と `completion-check --help` が exit 0 になるかで判定する (DB を開かない。旧版は argparse の exit 2)。
