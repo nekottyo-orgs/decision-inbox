@@ -203,7 +203,7 @@ checkout 検査の tracked clean 判定では、ルートの `handovers/` と `k
 
 `add --help` で必須・任意の項目と型の一覧・最小 JSON 例、`list --help` と `task list --help` で出力の形 (`list` は `{"decisions":[...],"demo":false}` の object、`task list --json` は `{"lanes":[...]}`) を確認できる。
 
-`tui`、`watch`、`backup`、`task`、`hooks`、`run`、`session`、`msg`、`claims` と `claim --token-file` を除く CLI は対応する API と同じ JSON を stdout に返す (`claims` は HTTP に無く、`claim --token-file` は `token` の代わりに `token_file` を返す)。エラーは stderr と非ゼロ終了。既定 DB は `--db`、環境変数 `DECISION_INBOX_DB`、repo 外の user data directory の順で決定。`app.py` は executable で、PATH 上の symlink 経由でも同じ CLI を利用可能。`serve --demo` は別の一時 DB にデモだけを投入し、実 DB を使用しない。server は `127.0.0.1` のみ、`--port 0` は空きポートを選び起動 URL を出力。前段の reverse proxy で別のホスト名を公開するときは、環境変数 `CUE_WEB_ALLOWED_HOSTS` に許可する Host をカンマ区切りで指定する。要素はホスト名 (ポートは不問) またはホスト名:ポート (完全一致) で、許可した Host では `http://<Host>` と `https://<Host>` の Origin を通す。未設定・空のときは `127.0.0.1` と `localhost` だけを許可する従来の動作のまま。
+`tui`、`watch`、`backup`、`task`、`hooks`、`run`、`session`、`msg`、`send-log`、`completion-check`、`claims` と `claim --token-file` を除く CLI は対応する API と同じ JSON を stdout に返す (`claims` は HTTP に無く、`claim --token-file` は `token` の代わりに `token_file` を返す)。エラーは stderr と非ゼロ終了。既定 DB は `--db`、環境変数 `DECISION_INBOX_DB`、repo 外の user data directory の順で決定。`app.py` は executable で、PATH 上の symlink 経由でも同じ CLI を利用可能。`serve --demo` は別の一時 DB にデモだけを投入し、実 DB を使用しない。server は `127.0.0.1` のみ、`--port 0` は空きポートを選び起動 URL を出力。前段の reverse proxy で別のホスト名を公開するときは、環境変数 `CUE_WEB_ALLOWED_HOSTS` に許可する Host をカンマ区切りで指定する。要素はホスト名 (ポートは不問) またはホスト名:ポート (完全一致) で、許可した Host では `http://<Host>` と `https://<Host>` の Origin を通す。未設定・空のときは `127.0.0.1` と `localhost` だけを許可する従来の動作のまま。
 
 エラー body は `{"error":"説明"}`。入力不正 `400`、未発見 `404`、競合 `409`、body 過大 `413`、JSON 以外 `415`、Host/origin 不正 `403`、永続化エラー `500`。削除・実データ初期化 API は提供しない。
 
@@ -231,6 +231,18 @@ HTTP API は変わらない。
 - **renew の失敗からの戻し方**: renew が失敗したときは DB も rollback されるので、lease は延びていない。ただし置き換えの後 (ディレクトリの fsync、lease の再確認、commit) で失敗したときは、ファイルの `expires_at` が試みた新しい期限のまま残り、DB より先に進む。ファイルの `expires_at` を再試行の期限に使わない。例外は commit の後に lease 切れを見つけたときで、延長は保存したまま 409 (exit 1) で `延長は保存しましたが lease は既に切れています` を返す。どの場合も所有権が残っているかは `claims` の active で確かめる (`claims` は DB の lease の期限を返さない)。active が true なら元の lease はまだ有効なので renew をやり直す。false なら同じ token では lease を戻せないので、その token での作業を止め、通常の claim からやり直し、前の作業の副作用が適用済みでないかを確かめてから再開する
 
 `tui` は対話端末で同じ Store を利用し、選択した回答を既存の回答保存処理に渡す。非 TTY では DB を作らずエラー終了。`--web-url` / `CUE_WEB_URL` は任意で loopback の http(s) URL のみ。Web の `?decision=<id>` は対象の未判断または判断済みを初期表示し、不明な ID では通常の優先度順表示になる。
+
+## 送信記録と完了確認 (CLI のみ)
+
+worker への送信と、完了報告の確認を記録して照会する。本文は持たない (本文はファイルが運ぶ)。task の有無や削除に左右されない。表は `send_log` と `completion_checks` で、`PRAGMA user_version` は 2 のまま (旧 release に戻すと読まれない)。出力は JSON で、入力不正と競合は exit 1 (引数の欠落と整数でない `--at` / `--rc` は argparse の exit 2)。
+
+- `send-log record --run-id ID --at US --req ID --pane PANE --cli NAME --rc N [--kind K] [--session-id ID] [--mode M] [--socket PATH]`: 1 件を追記して `{"id","run_id","at","req","pane","cli","rc","kind","session_id","mode","socket"}` を返す。`at` は epoch マイクロ秒、`rc` は 0〜255。キーは `(run_id, at, req, pane)` で、同じ内容の再送は何もせず既存の行を返し、内容が違えば exit 1
+- 対象は run の `sent.log` にある req 宛ての送信。`_machine/sent.log` は 2 列目が req ではなく送り手なので対象外
+- `send-log list --run-id ID [--req ID]`: `{"sends":[...]}` (`at`、`id` 順)
+- `completion-check record --run-id ID --msg NAME (--target T --evidence TEXT [--head SHA] | --exception-reason TEXT) [--recorded-at ISO]`: `{"id","run_id","msg","target","head","evidence","exception_reason","recorded_at"}` を返す。`target` は PR の URL か戻し先、`head` は 40 桁の小文字 16 進数、解除の記録は `target` が空。`(run_id, msg, target)` ごとに後着で置き換え、`recorded_at` 以外が同じ再送は最初の記録を返す。`target` は渡した文字列のまま比べるので、呼び手が表記 (URL の小文字化など) を揃える
+- `completion-check list --run-id ID [--msg NAME] [--target T]`: `{"checks":[...]}` (`id` 順。置き換えた行は末尾に移る)
+
+`list` は DB を読み取り専用で開く。表がまだ無い DB では空を返し、DB ファイルが無ければ exit 1。この記録に対応した CLI かは `send-log --help` と `completion-check --help` が exit 0 になるかで判定する (DB を開かない。旧版は argparse の exit 2)。
 
 ## 回答の通知
 

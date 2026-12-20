@@ -1,4 +1,4 @@
-"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts / pr_verifications) とデモ投入。"""
+"""Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts / pr_verifications / send_log / completion_checks) とデモ投入。"""
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -293,8 +293,85 @@ class Store:
             connection.execute('''CREATE TABLE IF NOT EXISTS pr_verifications (
                 pr_key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
                 change TEXT NOT NULL DEFAULT '', merged_at TEXT NOT NULL, updated_at TEXT NOT NULL, stg TEXT, prod TEXT)''')
+            # send_log と completion_checks も IF NOT EXISTS で足すだけ (理由は tasks / runs と同じ)。本文列は持たない。
+            # tasks への参照は持たず、task の有無や削除に記録が左右されない。性質は proofs/RecordLedger.lean で検査済み
+            connection.execute('''CREATE TABLE IF NOT EXISTS send_log (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, at INTEGER NOT NULL, req TEXT NOT NULL, pane TEXT NOT NULL,
+                cli TEXT NOT NULL, rc INTEGER NOT NULL, kind TEXT NOT NULL, session_id TEXT NOT NULL, mode TEXT NOT NULL,
+                socket TEXT NOT NULL, UNIQUE(run_id, at, req, pane))''')
+            connection.execute('''CREATE TABLE IF NOT EXISTS completion_checks (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, msg TEXT NOT NULL, target TEXT NOT NULL, head TEXT NOT NULL,
+                evidence TEXT NOT NULL, exception_reason TEXT NOT NULL, recorded_at TEXT NOT NULL, UNIQUE(run_id, msg, target))''')
             if version != 2:
                 connection.execute('PRAGMA user_version=2')
+
+    def record_send(self, payload):
+        """worker への送信 1 件を記録する。(run_id, at, req, pane) が同じで内容も同じなら何もせず、内容が違えば 409。"""
+        optional = ('kind', 'session_id', 'mode', 'socket')
+        object_fields(payload, ('run_id', 'at', 'req', 'pane', 'cli', 'rc'), optional)
+        row = {name: text(payload[name], name, 200) for name in ('run_id', 'req', 'pane', 'cli')}
+        row.update({name: text(payload.get(name, ''), name, 1024, empty=True) for name in optional})
+        for name, low, high in (('at', 1, 2**63 - 1), ('rc', 0, 255)):
+            if type(payload[name]) is not int or not low <= payload[name] <= high:
+                raise AppError(400, f'{name} は {low} 以上 {high} 以下の整数を指定してください')
+            row[name] = payload[name]
+        key = (row['run_id'], row['at'], row['req'], row['pane'])
+        query = 'SELECT * FROM send_log WHERE run_id=? AND at=? AND req=? AND pane=?'
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            stored = connection.execute(query, key).fetchone()
+            if stored is None:
+                connection.execute(f"INSERT INTO send_log({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+                stored = connection.execute(query, key).fetchone()
+            elif any(stored[name] != value for name, value in row.items()):
+                raise AppError(409, '同じ run_id / at / req / pane に内容の違う送信記録があります')
+            return dict(stored)
+
+    def record_completion_check(self, payload):
+        """完了確認 1 件を (run_id, msg, target) ごとに置き換えて保存する。解除理由の記録は target が空。
+
+        recorded_at 以外が同じ再送は何も書かず、最初の記録時刻を残す。
+        """
+        object_fields(payload, ('run_id', 'msg'), ('target', 'head', 'evidence', 'exception_reason', 'recorded_at'))
+        row = {'run_id': text(payload['run_id'], 'run_id', 200), 'msg': text(payload['msg'], 'msg', 512)}
+        for name, maximum in (('target', 2048), ('head', 40), ('evidence', 16000), ('exception_reason', 4000)):
+            row[name] = text(payload.get(name, ''), name, maximum, empty=True)
+        if row['exception_reason'].strip():
+            if row['target'] or row['head'] or row['evidence']:
+                raise AppError(400, 'exception_reason は target / head / evidence と同時に指定できません')
+        elif not row['target'].strip() or not row['evidence'].strip():
+            raise AppError(400, 'target と evidence の組か exception_reason を指定してください')
+        if row['head'] and not re.fullmatch('[0-9a-f]{40}', row['head']):
+            raise AppError(400, 'head は 40 桁の小文字 16 進数を指定してください')
+        recorded_at = payload.get('recorded_at')
+        recorded_at = cue_model.utc_now() if recorded_at is None else parse_iso_timestamp(recorded_at, 'recorded_at').isoformat()
+        key = (row['run_id'], row['msg'], row['target'])
+        query = 'SELECT * FROM completion_checks WHERE run_id=? AND msg=? AND target=?'
+        with self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            stored = connection.execute(query, key).fetchone()
+            if stored is None or any(stored[name] != value for name, value in row.items()):
+                row['recorded_at'] = recorded_at
+                connection.execute(f"INSERT OR REPLACE INTO completion_checks({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+                stored = connection.execute(query, key).fetchone()
+            return dict(stored)
+
+    def _record_rows(self, table, filters, order):
+        where = {name: value for name, value in filters.items() if value is not None}
+        for name, value in where.items():
+            text(value, name, 2048, empty=True)
+        with self.db() as connection:
+            # 読み取り専用では表を作らないので、この version が一度も書き込みで開いていない DB には表が無い
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                return []
+            clause = ' AND '.join(f'{name}=?' for name in where)
+            return [dict(row) for row in connection.execute(f'SELECT * FROM {table} WHERE {clause} ORDER BY {order}', tuple(where.values()))]
+
+    def sends(self, run_id, req=None):
+        return {'sends': self._record_rows('send_log', {'run_id': run_id, 'req': req}, 'at,id')}
+
+    def completion_checks(self, run_id, msg=None, target=None):
+        return {'checks': self._record_rows('completion_checks', {'run_id': run_id, 'msg': msg, 'target': target}, 'id')}
 
     def record_pr_verification(self, payload, now=None):
         """PR の指定 env の確認状況を丸ごと置換して保存し、保存後の record を返す。入力が不正なら ValueError。

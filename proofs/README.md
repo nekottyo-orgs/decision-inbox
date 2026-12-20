@@ -27,6 +27,7 @@ lean +leanprover/lean4:v4.36.0 proofs/DecisionSnapshot.lean
 lean +leanprover/lean4:v4.36.0 proofs/SessionRegistry.lean
 lean +leanprover/lean4:v4.36.0 proofs/ReleaseSwitch.lean
 lean +leanprover/lean4:v4.36.0 proofs/DeliveryAttempt.lean
+lean +leanprover/lean4:v4.36.0 proofs/RecordLedger.lean
 lean +leanprover/lean4:v4.36.0 proofs/CheckRunner.lean
 lean +leanprover/lean4:v4.36.0 proofs/TickSemantics.lean
 lean +leanprover/lean4:v4.36.0 proofs/TaskStagnation.lean
@@ -70,6 +71,17 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | 再試行・冪等性 | 同じ入力の再実行は同一トランザクション内で保存済みの行と比べ、同一なら書かず `updated_at` も変えない。上のモデルと、同じテストファイルの実装テストで検査する |
 
 検査対象外の前提は、SQLite の直列化、時計が単調であること、記録を書く呼び手 (CLI と POST) が正しい PR と env を指すこと。claim の所有権・期限切れ・再取得とは無関係で、`ClaimLease.lean` の対象は変わらない。
+
+## 送信記録と完了確認
+
+[RecordLedger.lean](RecordLedger.lean) は、キーごとに 1 件を持つ 2 つの書き込みを、件数の上限なしで検査する。送信記録は既存の行を書き換えず消さない (追記専用)、同じ内容の再送は何も足さない、同じキーで内容が違えば拒否して何も変えない、キーは一意のまま。完了確認は指定したキーの内容を置き換え、他のキーは変えない。
+
+| モデル | 実装 |
+| --- | --- |
+| `record` | `Store.record_send`。キーは `(run_id, at, req, pane)` で `UNIQUE` でも担保し、値は残りの列 |
+| `replace` | `Store.record_completion_check`。キーは `(run_id, msg, target)`、値は head・根拠・解除理由。同じ値なら書かず、最初の `recorded_at` を残す |
+
+前提は `BEGIN IMMEDIATE` による書き込みの直列化と、再送で呼び手が同じ `at` を渡すこと。`recorded_at` はモデルの値に含めず、完了確認の置き換えは到着順で決まる (古い時刻を指定した後着の記録も上書きする。現行の `completion-checks` ファイルと同じ)。行の `id` と照会順、入力検査、読み取り専用の照会、`user_version` は `tests/test_records.py` で検査する。
 
 ## 担当を更新する条件
 

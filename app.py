@@ -6051,6 +6051,36 @@ def main(argv=None):
             sub.add_argument('--state', required=True, help=' / '.join(MSG_STATES))
             sub.add_argument('--wait', help='state が held のときだけ。decision=ID / pr=URL / msg=名前')
             sub.add_argument('--req', help='msg の req: ヘッダの依頼 id (task id)')
+    send_log = commands.add_parser('send-log', help='worker への送信を記録・照会する (本文は持たない)')
+    send_commands = send_log.add_subparsers(dest='send_command', required=True)
+    completion_check = commands.add_parser('completion-check', help='完了報告の確認を記録・照会する')
+    completion_commands = completion_check.add_subparsers(dest='completion_command', required=True)
+    sub = send_commands.add_parser('record', help='送信 1 件を追記する。同じ内容の再送は何もせず、内容が違えば失敗する')
+    sub.add_argument('--run-id', required=True)
+    sub.add_argument('--at', required=True, type=int, help='送信時刻 (epoch マイクロ秒)。再送では同じ値を渡す')
+    sub.add_argument('--req', required=True)
+    sub.add_argument('--pane', required=True)
+    sub.add_argument('--cli', required=True, help='CLI の種別 (claude / codex / subagent など)')
+    sub.add_argument('--rc', required=True, type=int)
+    sub.add_argument('--kind', default='', help='initial / nudge / 空')
+    sub.add_argument('--session-id', default='')
+    sub.add_argument('--mode', default='')
+    sub.add_argument('--socket', default='', help='起動先の socket')
+    sub = send_commands.add_parser('list', help='run の送信記録を時刻順に出す (読み取りのみ)')
+    sub.add_argument('--run-id', required=True)
+    sub.add_argument('--req')
+    sub = completion_commands.add_parser('record', help='(run, msg, 対象) の確認を置き換えて保存する')
+    sub.add_argument('--run-id', required=True)
+    sub.add_argument('--msg', required=True)
+    sub.add_argument('--target', help='PR の URL か戻し先。--evidence と組で指定する')
+    sub.add_argument('--evidence', help='確認の根拠')
+    sub.add_argument('--head', help='検証した head (40 桁)')
+    sub.add_argument('--exception-reason', help='照合せず解除した理由。--target とは併用しない')
+    sub.add_argument('--recorded-at', help='timezone 付き ISO 8601。省くと現在時刻')
+    sub = completion_commands.add_parser('list', help='run の完了確認を出す (読み取りのみ)')
+    sub.add_argument('--run-id', required=True)
+    sub.add_argument('--msg')
+    sub.add_argument('--target')
     pr_status = commands.add_parser('pr-status', help='自分の open PR の状態を repo ごとに出す (保存済みの snapshot を読む。GitHub へは問い合わせない)')
     pr_status.add_argument('--json', action='store_true', help='JSON で出力する')
     pr_verify = commands.add_parser('pr-verify', help='merge 後の stg/prod 確認状況を記録・表示する')
@@ -6164,7 +6194,23 @@ def main(argv=None):
                 print(json.dumps({'error': str(error)}, ensure_ascii=False), file=sys.stderr)
                 return 2
             return 0
-        store = Store(args.db, readonly=args.command in ('watch', 'backup', 'pr-status', 'pr-verify'))
+        listing_records = (args.command == 'send-log' and args.send_command == 'list') or (args.command == 'completion-check' and args.completion_command == 'list')
+        store = Store(args.db, readonly=listing_records or args.command in ('watch', 'backup', 'pr-status', 'pr-verify'))
+        if args.command == 'send-log':
+            if args.send_command == 'list':
+                result = store.sends(args.run_id, args.req)
+            else:
+                result = store.record_send({name: getattr(args, name) for name in ('run_id', 'at', 'req', 'pane', 'cli', 'rc', 'kind', 'session_id', 'mode', 'socket')})
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.command == 'completion-check':
+            if args.completion_command == 'list':
+                result = store.completion_checks(args.run_id, args.msg, args.target)
+            else:
+                names = ('run_id', 'msg', 'target', 'head', 'evidence', 'exception_reason', 'recorded_at')
+                result = store.record_completion_check({name: getattr(args, name) for name in names if getattr(args, name) is not None})
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.command == 'pr-verify':
             data = pr_verification_data(args.db)
             print(json.dumps(data, ensure_ascii=False) if args.json else pr_verification_text(data))
