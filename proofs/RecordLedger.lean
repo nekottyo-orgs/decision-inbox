@@ -119,6 +119,27 @@ theorem replaceKeepsOthers (k k' : K) (v : V) (l : List (K × V)) (ne : k' ≠ k
     cases get k' l <;> simp [Ne.symm ne]
   · exact get_map_other k k' v l ne
 
+theorem replaceKeepsKeysUnique (k : K) (v : V) (l : List (K × V))
+    (unique : (l.map Prod.fst).Nodup) : ((replace k v l).map Prod.fst).Nodup := by
+  unfold replace
+  split
+  · rename_i h
+    have := get_none_not_mem k l h
+    rw [List.map_append, List.nodup_append]
+    refine ⟨unique, by simp, ?_⟩
+    intro a ha b hb
+    simp at hb
+    subst hb
+    intro eq
+    exact this (eq ▸ ha)
+  · have keys : (l.map fun e => if e.1 = k then (k, v) else e).map Prod.fst = l.map Prod.fst := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro e _
+      by_cases h : e.1 = k <;> simp [h]
+    rw [keys]
+    exact unique
+
 #guard (record 1 "a" ([] : List (Nat × String))).2 = .added
 #guard (record 1 "a" [(1, "a")]).2 = .unchanged
 #guard (record 1 "b" [(1, "a")]).2 = .conflict

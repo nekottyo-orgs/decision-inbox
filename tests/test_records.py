@@ -63,6 +63,11 @@ class RecordCliTests(unittest.TestCase):
         self.assertEqual(self.checks(), [exception, replaced])
         self.assertEqual(self.ok('completion-check', 'list', '--run-id', 'run-1', '--target', '')['checks'], [exception])
 
+    def test_完了確認は_msg_で絞り込める(self):
+        first = self.ok(*self.check('--exception-reason', 'r'))
+        self.ok('completion-check', 'record', '--run-id', 'run-1', '--msg', '2-report.msg', '--exception-reason', 'r')
+        self.assertEqual(self.ok('completion-check', 'list', '--run-id', 'run-1', '--msg', '1-report.msg')['checks'], [first])
+
     def test_draft_の_PR_は_draft_の印を_head_に残せる(self):
         for index, head in enumerate(('draft', 'draft ' + HEAD)):
             row = self.ok(*self.check('--target', f'https://github.com/o/r/pull/{index}', '--evidence', 'e', '--head', head))
@@ -72,6 +77,12 @@ class RecordCliTests(unittest.TestCase):
         for arguments in (
             self.send(at='0'),
             self.send(at=str(2 ** 63)),
+            self.send('--rc', '256'),
+            self.send('--rc', '-1'),
+            self.check('--exception-reason', '   '),
+            self.check('--target', 'x', '--evidence', 'e', '--exception-reason', '   '),
+            self.check('--exception-reason', 'r', '--evidence', 'e'),
+            self.check('--exception-reason', 'r', '--head', HEAD),
             self.check(),
             self.check('--target', 'x'),
             self.check('--target', 'x', '--evidence', 'e', '--exception-reason', 'r'),

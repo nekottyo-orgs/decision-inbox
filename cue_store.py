@@ -336,7 +336,9 @@ class Store:
         row = {'run_id': text(payload['run_id'], 'run_id', 200), 'msg': text(payload['msg'], 'msg', 512)}
         for name, maximum in (('target', 2048), ('head', 46), ('evidence', 16000), ('exception_reason', 4000)):
             row[name] = text(payload.get(name, ''), name, maximum, empty=True)
-        if row['exception_reason'].strip():
+        if row['exception_reason']:
+            if not row['exception_reason'].strip():
+                raise AppError(400, 'exception_reason は空白以外の文字を含めて指定してください')
             if row['target'] or row['head'] or row['evidence']:
                 raise AppError(400, 'exception_reason は target / head / evidence と同時に指定できません')
         elif not row['target'].strip() or not row['evidence'].strip():
