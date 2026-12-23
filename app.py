@@ -403,8 +403,6 @@ CHECK_STAGNATION_CANDIDATE_LANES = ('todo', 'doing', 'worker')
 assert not (set(CHECK_STAGNATION_CANDIDATE_LANES) & set(WAITING_LANES))
 CHECK_STAGNATION_TITLE = '[task-stagnation] 未完了タスクが滞留しています'
 CHECK_STAGNATION_DONE_WHEN = '滞留している未完了タスクを処理して done にする'
-CORE_ENGINE_KEYS = ('c1', 'c2', 'c3', 'c4_c8', 'c10', 'c11', 'c12')
-CORE_ENGINE_VALUES = frozenset({'python', 'rust'})
 CHECK_ADAPTER_TIMEOUT_SEC = 30.0
 CHECK_ADAPTER_DRAIN_GRACE_SEC = 0.05
 CHECK_ADAPTER_STDIN_LIMIT = 1024 * 1024
@@ -425,33 +423,6 @@ class CoreAdapterTimeoutError(CoreAdapterError):
     """cue-core-adapter の呼び出し前に予算切れ、または実行が timeout で打ち切られた。"""
 
 
-def default_core_engine_config():
-    return {key: 'python' for key in CORE_ENGINE_KEYS}
-
-
-def parse_core_engine_config(raw):
-    """checks.toml の [core_engine] を厳密に検査する。省略時は全て python。"""
-    if raw is None:
-        return default_core_engine_config()
-    if not isinstance(raw, dict):
-        raise CheckConfigError('checks.toml の core_engine はテーブルである必要があります')
-    unknown_keys = set(raw) - set(CORE_ENGINE_KEYS)
-    if unknown_keys:
-        raise CheckConfigError(f'core_engine に未知の項目があります: {", ".join(sorted(unknown_keys))}')
-    result = default_core_engine_config()
-    for key, value in raw.items():
-        if type(value) is not str or value not in CORE_ENGINE_VALUES:
-            raise CheckConfigError(f'core_engine.{key} は "python" または "rust" である必要があります')
-        result[key] = value
-    return result
-
-
-def _validate_core_engine_arg(engine):
-    if engine not in CORE_ENGINE_VALUES:
-        raise ValueError(f'invalid core engine {engine!r}; expected "python" or "rust"')
-    return engine
-
-
 def _read_regular_text_nonblocking(path):
     """FIFO 等の非通常ファイルでブロックせず UTF-8 テキストを読む。"""
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
@@ -465,21 +436,6 @@ def _read_regular_text_nonblocking(path):
         raise
     with os.fdopen(fd, 'r', encoding='utf-8') as handle:
         return handle.read()
-
-
-def load_core_engine_config(config_path):
-    """[core_engine] だけを読む軽量ローダ (git 検査なし)。失敗時は全て python に倒す。"""
-    if not config_path:
-        return default_core_engine_config()
-    try:
-        path = Path(config_path).expanduser()
-        raw_text = _read_regular_text_nonblocking(path)
-        parsed = tomllib.loads(raw_text)
-        if not isinstance(parsed, dict):
-            return default_core_engine_config()
-        return parse_core_engine_config(parsed.get('core_engine'))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, CheckConfigError, ValueError, TypeError):
-        return default_core_engine_config()
 
 
 def parse_task_stagnation_config(raw):
@@ -643,103 +599,8 @@ def _safe_parse_iso_ts(value):
         return None
 
 
-def _json_nesting_depth_exceeds(text, max_depth):
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        else:
-            if ch == '"':
-                in_string = True
-            elif ch == '{' or ch == '[':
-                depth += 1
-                if depth > max_depth:
-                    return True
-            elif ch == '}' or ch == ']':
-                if depth > 0:
-                    depth -= 1
-    return False
-
-
 def _has_surrogate(value):
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
-
-
-def _raise_on_non_dict_surrogate(value):
-    if type(value) is str:
-        if _has_surrogate(value):
-            raise ValueError('lone surrogate in JSON')
-    elif type(value) is list:
-        stack = [value]
-        while stack:
-            cur = stack.pop()
-            for elem in cur:
-                if type(elem) is str:
-                    if _has_surrogate(elem):
-                        raise ValueError('lone surrogate in JSON')
-                elif type(elem) is list:
-                    stack.append(elem)
-
-
-def _json_pairs_reject_surrogates(pairs):
-    out = {}
-    for key, val in pairs:
-        if _has_surrogate(key):
-            raise ValueError('lone surrogate in JSON key')
-        _raise_on_non_dict_surrogate(val)
-        out[key] = val
-    return out
-
-
-def _first_invalid_config_text_char(value):
-    for ch in value:
-        if ch == '\x00' or (0xD800 <= ord(ch) <= 0xDFFF) or not (ch.isprintable() or unicodedata.category(ch) == 'Zs'):
-            return ch
-    return None
-
-
-def _is_valid_config_text(value):
-    return (
-        isinstance(value, str)
-        and bool(value.strip())
-        and _first_invalid_config_text_char(value) is None
-    )
-
-
-def _config_text_error(label, value):
-    req = '非空で printable または Zs の文字のみを含む文字列'
-    if isinstance(value, str):
-        bad_ch = _first_invalid_config_text_char(value)
-        if bad_ch is not None:
-            return f'{label} に拒否された文字 U+{ord(bad_ch):04X} が含まれています ({req}である必要があります)'
-    return f'{label} は{req}である必要があります'
-
-
-def _json_contains_surrogate(root):
-    stack = [root]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            if _has_surrogate(item):
-                return True
-        elif isinstance(item, dict):
-            for key, val in item.items():
-                if isinstance(key, str) and _has_surrogate(key):
-                    return True
-                if isinstance(val, (str, dict, list)):
-                    stack.append(val)
-        elif isinstance(item, list):
-            for elem in item:
-                if isinstance(elem, (str, dict, list)):
-                    stack.append(elem)
-    return False
 
 
 def _excerpt_4k(raw):
@@ -1456,16 +1317,6 @@ def _require_new_task_needs_wake(val, ctx):
     return needs_wake
 
 
-def _adapter_validate_core_engine(ce_val):
-    _adapter_require_dict(ce_val, 'validate_config.core_engine')
-    if set(ce_val.keys()) != set(CORE_ENGINE_KEYS):
-        raise CoreAdapterError('validate_config.core_engine: must contain exact 7 core keys')
-    for key, val in ce_val.items():
-        if not isinstance(val, str) or val not in ('python', 'rust'):
-            raise CoreAdapterError(f'validate_config.core_engine.{key}: invalid engine {val!r}')
-    return dict(ce_val)
-
-
 def _adapter_validate_finalize_tick(
     resp,
     *,
@@ -1798,7 +1649,7 @@ def _run_git_checked(args, cwd, deadline, mono_fn):
     return out
 
 
-def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_timeout=CHECK_GIT_TIMEOUT_SEC, engine=None):
+def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_timeout=CHECK_GIT_TIMEOUT_SEC):
     """checkout の整合性 (main ブランチ・台帳以外の tracked clean・合計 5 秒上限) と全設定を検証する。"""
     path = Path(config_path).expanduser()
     if not path.is_file():
@@ -1871,222 +1722,89 @@ def load_and_validate_checks_config(config_path, *, mono_fn=time.monotonic, git_
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise CheckConfigError(f'checks.toml の読み込みに失敗しました: {error}') from None
 
-    c1_engine = engine
-    if c1_engine is None:
-        if (
-            isinstance(parsed, dict)
-            and isinstance(parsed.get('core_engine'), dict)
-            and parsed['core_engine'].get('c1') == 'rust'
-        ):
-            c1_engine = 'rust'
-        else:
-            c1_engine = 'python'
-    else:
-        _validate_core_engine_arg(c1_engine)
-
-    if c1_engine == 'rust':
-        resolved_commands = {}
-        if isinstance(parsed, dict) and isinstance(parsed.get('checks'), list):
-            for entry in parsed['checks']:
-                if not isinstance(entry, dict):
-                    continue
-                cmd_raw = entry.get('command')
-                cmd_path = None
-                if isinstance(cmd_raw, str):
-                    if cmd_raw.strip() and '\x00' not in cmd_raw:
-                        cmd_path = cmd_raw
-                elif (
-                    isinstance(cmd_raw, list)
-                    and cmd_raw
-                    and all(isinstance(part, str) and '\x00' not in part for part in cmd_raw)
-                ):
-                    if cmd_raw[0].strip():
-                        cmd_path = cmd_raw[0]
-                if cmd_path is not None and cmd_path not in resolved_commands:
-                    candidate = Path(cmd_path) if os.path.isabs(cmd_path) else (config_dir / cmd_path)
-                    real_cmd = os.path.realpath(candidate)
-                    if dirty_ledger_files and file_identity(real_cmd) in dirty_ledger_files:
-                        raise CheckConfigError(dirty_error)
-                    resolved_commands[cmd_path] = {
-                        'real_path': real_cmd,
-                        'is_file': os.path.isfile(real_cmd),
-                    }
-        try:
-            json.dumps(
-                parsed,
-                ensure_ascii=False,
-                separators=(',', ':'),
-                allow_nan=False,
-            ).encode('utf-8')
-        except (TypeError, ValueError, RecursionError) as error:
-            raise CheckConfigError(
-                f'checks.toml に JSON で表現できない設定値が含まれています: {error}'
-            ) from None
-        resp = _invoke_core_adapter(
-            {
-                'op': 'validate_config',
-                'config': parsed,
-                'command_context': {
-                    'checkout_root': checkout_root,
-                    'resolved_commands': resolved_commands,
-                },
-            },
-            op='validate_config',
-        )
-        valid_flag = _adapter_require_bool(resp.get('valid'), 'validate_config.valid')
-        if valid_flag is False:
-            err_obj = resp.get('error')
-            err_msg = (
-                err_obj.get('message')
-                if isinstance(err_obj, dict) and isinstance(err_obj.get('message'), str)
-                else None
-            )
-            raise CheckConfigError(err_msg or 'checks.toml の検証に失敗しました')
-        checks_val = _adapter_require_list(resp.get('checks'), 'validate_config.checks')
-        for idx, item in enumerate(checks_val):
-            _adapter_require_dict(item, f'validate_config.checks[{idx}]')
-            _adapter_require_str(item.get('name'), f'validate_config.checks[{idx}].name')
-            _adapter_require_num(item.get('interval'), f'validate_config.checks[{idx}].interval', exclusive_min=0.0)
-            _adapter_require_str(item.get('command'), f'validate_config.checks[{idx}].command')
-            _adapter_require_str(item.get('command_identity'), f'validate_config.checks[{idx}].command_identity')
-            argv_val = _adapter_require_list(item.get('argv'), f'validate_config.checks[{idx}].argv')
-            for arg_i, arg in enumerate(argv_val):
-                _adapter_require_str(arg, f'validate_config.checks[{idx}].argv[{arg_i}]')
-            _adapter_require_num(item.get('timeout'), f'validate_config.checks[{idx}].timeout', exclusive_min=0.0)
-            _adapter_require_str(item.get('skill'), f'validate_config.checks[{idx}].skill')
-            env_dict = _adapter_require_dict(item.get('env'), f'validate_config.checks[{idx}].env')
-            for env_k, env_v in env_dict.items():
-                _adapter_require_str(env_k, f'validate_config.checks[{idx}].env key')
-                _adapter_require_str(env_v, f'validate_config.checks[{idx}].env[{env_k!r}]')
-            _adapter_require_int(item.get('fault_threshold'), f'validate_config.checks[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
-            _adapter_require_bool(item.get('enabled'), f'validate_config.checks[{idx}].enabled')
-            _adapter_require_int(item.get('toml_order'), f'validate_config.checks[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX)
-        stag_val = _adapter_require_dict(resp.get('task_stagnation'), 'validate_config.task_stagnation')
-        _adapter_require_bool(stag_val.get('enabled'), 'validate_config.task_stagnation.enabled')
-        _adapter_require_int(stag_val.get('threshold_seconds'), 'validate_config.task_stagnation.threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
-        _adapter_require_int(stag_val.get('active_threshold_seconds'), 'validate_config.task_stagnation.active_threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
-        _adapter_require_int(stag_val.get('renotify_seconds'), 'validate_config.task_stagnation.renotify_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
-        ce_val = _adapter_validate_core_engine(resp.get('core_engine'))
-
-        return checkout_root, config_dir, checks_val, stag_val, ce_val
-
-    if not isinstance(parsed, dict):
-        raise CheckConfigError('checks.toml の最上位はテーブルである必要があります')
-    unknown_top = set(parsed) - {'checks', 'task_stagnation', 'core_engine'}
-    if unknown_top:
-        raise CheckConfigError(f'checks.toml に未知の最上位キーがあります: {", ".join(sorted(unknown_top))}')
-    raw_checks = parsed.get('checks')
-    if not isinstance(raw_checks, list):
-        raise CheckConfigError('checks.toml には [[checks]] 配列が必要です')
-    stagnation_cfg = parse_task_stagnation_config(parsed.get('task_stagnation'))
-    core_engine_cfg = parse_core_engine_config(parsed.get('core_engine'))
-
-    validated = []
-    seen_names = set()
-    for index, entry in enumerate(raw_checks):
-        if not isinstance(entry, dict):
-            raise CheckConfigError(f'checks[{index}] はテーブルである必要があります')
-        unknown_keys = set(entry) - CHECK_ALLOWED_KEYS
-        if unknown_keys:
-            raise CheckConfigError(f'checks[{index}] に未知の項目があります: {", ".join(sorted(unknown_keys))}')
-
-        name = entry.get('name')
-        if not _is_valid_config_text(name):
-            raise CheckConfigError(_config_text_error(f'checks[{index}].name', name))
-        if name in seen_names:
-            raise CheckConfigError(f'checks.toml 内で name が重複しています: {name}')
-        seen_names.add(name)
-
-        timeout = entry.get('timeout')
-        try:
-            timeout_val = None if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) else float(timeout)
-        except OverflowError:
-            timeout_val = None
-        if timeout_val is None or not math.isfinite(timeout_val) or not (0 < timeout_val <= CHECK_MAX_TIMEOUT_SEC):
-            raise CheckConfigError(f'check {name!r} の timeout は 0 < timeout <= {int(CHECK_MAX_TIMEOUT_SEC)} である必要があります')
-
-        interval = entry.get('interval')
-        try:
-            interval_val = None if isinstance(interval, bool) or not isinstance(interval, (int, float)) else float(interval)
-        except OverflowError:
-            interval_val = None
-        if interval_val is None or not math.isfinite(interval_val) or interval_val <= 0:
-            raise CheckConfigError(f'check {name!r} の interval は正の数である必要があります')
-
-        fault_threshold = entry.get('fault_threshold', 3)
-        if isinstance(fault_threshold, bool) or not isinstance(fault_threshold, int) or not (1 <= fault_threshold <= CHECK_MAX_FAULT_THRESHOLD):
-            raise CheckConfigError(
-                f'check {name!r} の fault_threshold は 1 以上 {CHECK_MAX_FAULT_THRESHOLD} 以下の整数である必要があります'
-            )
-
-        skill = entry.get('skill')
-        if not _is_valid_config_text(skill):
-            raise CheckConfigError(_config_text_error(f'check {name!r} の skill', skill))
-
-        enabled = entry.get('enabled', True)
-        if not isinstance(enabled, bool):
-            raise CheckConfigError(f'check {name!r} の enabled は真偽値である必要があります')
-
-        env_raw = entry.get('env', {})
-        if not isinstance(env_raw, dict):
-            raise CheckConfigError(f'check {name!r} の env はテーブルである必要があります')
-        env_clean = {}
-        for env_key, env_val in env_raw.items():
-            if (
-                not isinstance(env_key, str) or not env_key or '\x00' in env_key or '=' in env_key or _has_surrogate(env_key)
-                or not isinstance(env_val, str) or '\x00' in env_val or _has_surrogate(env_val)
+    resolved_commands = {}
+    if isinstance(parsed, dict) and isinstance(parsed.get('checks'), list):
+        for entry in parsed['checks']:
+            if not isinstance(entry, dict):
+                continue
+            cmd_raw = entry.get('command')
+            cmd_path = None
+            if isinstance(cmd_raw, str):
+                if cmd_raw.strip() and '\x00' not in cmd_raw:
+                    cmd_path = cmd_raw
+            elif (
+                isinstance(cmd_raw, list)
+                and cmd_raw
+                and all(isinstance(part, str) and '\x00' not in part for part in cmd_raw)
             ):
-                raise CheckConfigError(f'check {name!r} の env は有効なキーと文字列の組である必要があります')
-            env_clean[env_key] = env_val
+                if cmd_raw[0].strip():
+                    cmd_path = cmd_raw[0]
+            if cmd_path is not None and cmd_path not in resolved_commands:
+                candidate = Path(cmd_path) if os.path.isabs(cmd_path) else (config_dir / cmd_path)
+                real_cmd = os.path.realpath(candidate)
+                if dirty_ledger_files and file_identity(real_cmd) in dirty_ledger_files:
+                    raise CheckConfigError(dirty_error)
+                resolved_commands[cmd_path] = {
+                    'real_path': real_cmd,
+                    'is_file': os.path.isfile(real_cmd),
+                }
+    try:
+        json.dumps(
+            parsed,
+            ensure_ascii=False,
+            separators=(',', ':'),
+            allow_nan=False,
+        ).encode('utf-8')
+    except (TypeError, ValueError, RecursionError) as error:
+        raise CheckConfigError(
+            f'checks.toml に JSON で表現できない設定値が含まれています: {error}'
+        ) from None
+    resp = _invoke_core_adapter(
+        {
+            'op': 'validate_config',
+            'config': parsed,
+            'command_context': {
+                'checkout_root': checkout_root,
+                'resolved_commands': resolved_commands,
+            },
+        },
+        op='validate_config',
+    )
+    valid_flag = _adapter_require_bool(resp.get('valid'), 'validate_config.valid')
+    if valid_flag is False:
+        err_obj = resp.get('error')
+        err_msg = (
+            err_obj.get('message')
+            if isinstance(err_obj, dict) and isinstance(err_obj.get('message'), str)
+            else None
+        )
+        raise CheckConfigError(err_msg or 'checks.toml の検証に失敗しました')
+    checks_val = _adapter_require_list(resp.get('checks'), 'validate_config.checks')
+    for idx, item in enumerate(checks_val):
+        _adapter_require_dict(item, f'validate_config.checks[{idx}]')
+        _adapter_require_str(item.get('name'), f'validate_config.checks[{idx}].name')
+        _adapter_require_num(item.get('interval'), f'validate_config.checks[{idx}].interval', exclusive_min=0.0)
+        _adapter_require_str(item.get('command'), f'validate_config.checks[{idx}].command')
+        _adapter_require_str(item.get('command_identity'), f'validate_config.checks[{idx}].command_identity')
+        argv_val = _adapter_require_list(item.get('argv'), f'validate_config.checks[{idx}].argv')
+        for arg_i, arg in enumerate(argv_val):
+            _adapter_require_str(arg, f'validate_config.checks[{idx}].argv[{arg_i}]')
+        _adapter_require_num(item.get('timeout'), f'validate_config.checks[{idx}].timeout', exclusive_min=0.0)
+        _adapter_require_str(item.get('skill'), f'validate_config.checks[{idx}].skill')
+        env_dict = _adapter_require_dict(item.get('env'), f'validate_config.checks[{idx}].env')
+        for env_k, env_v in env_dict.items():
+            _adapter_require_str(env_k, f'validate_config.checks[{idx}].env key')
+            _adapter_require_str(env_v, f'validate_config.checks[{idx}].env[{env_k!r}]')
+        _adapter_require_int(item.get('fault_threshold'), f'validate_config.checks[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
+        _adapter_require_bool(item.get('enabled'), f'validate_config.checks[{idx}].enabled')
+        _adapter_require_int(item.get('toml_order'), f'validate_config.checks[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX)
+    stag_val = _adapter_require_dict(resp.get('task_stagnation'), 'validate_config.task_stagnation')
+    _adapter_require_bool(stag_val.get('enabled'), 'validate_config.task_stagnation.enabled')
+    _adapter_require_int(stag_val.get('threshold_seconds'), 'validate_config.task_stagnation.threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
+    _adapter_require_int(stag_val.get('active_threshold_seconds'), 'validate_config.task_stagnation.active_threshold_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
+    _adapter_require_int(stag_val.get('renotify_seconds'), 'validate_config.task_stagnation.renotify_seconds', min_value=1, max_value=SQLITE_INT64_MAX)
 
-        command_raw = entry.get('command')
-        if isinstance(command_raw, str):
-            if not command_raw.strip() or '\x00' in command_raw:
-                raise CheckConfigError(f'check {name!r} の command が不正です')
-            cmd_path = command_raw
-            cmd_args = []
-        elif isinstance(command_raw, list) and command_raw and all(isinstance(part, str) and '\x00' not in part for part in command_raw):
-            if not command_raw[0].strip():
-                raise CheckConfigError(f'check {name!r} の command[0] が空です')
-            cmd_path = command_raw[0]
-            cmd_args = command_raw[1:]
-        else:
-            raise CheckConfigError(f'check {name!r} の command はパス文字列または非空の文字列配列である必要があります')
-
-        candidate = Path(cmd_path) if os.path.isabs(cmd_path) else (config_dir / cmd_path)
-        real_cmd = os.path.realpath(candidate)
-        try:
-            inside = os.path.commonpath([checkout_root, real_cmd]) == checkout_root and real_cmd != checkout_root
-        except ValueError:
-            inside = False
-        if not inside:
-            raise CheckConfigError(f'check {name!r} の command は checkout 配下を指す必要があります: {cmd_path}')
-        if dirty_ledger_files and file_identity(real_cmd) in dirty_ledger_files:
-            raise CheckConfigError(dirty_error)
-        if not os.path.isfile(real_cmd):
-            raise CheckConfigError(f'check {name!r} の command ファイルが見つかりません: {cmd_path}')
-
-        resolved_argv = [real_cmd, *cmd_args]
-        # 文字列形 ('["probe"]') と配列形 (["probe"]) が衝突しないよう、配列 JSON として一意に表現する
-        canonical_cmd = json.dumps([cmd_path, *cmd_args], ensure_ascii=False)
-        command_identity = json.dumps(resolved_argv, ensure_ascii=False)
-
-        validated.append({
-            'name': name,
-            'interval': interval_val,
-            'command': canonical_cmd,
-            'command_identity': command_identity,
-            'argv': resolved_argv,
-            'timeout': timeout_val,
-            'skill': skill,
-            'env': env_clean,
-            'fault_threshold': fault_threshold,
-            'enabled': enabled,
-            'toml_order': index,
-        })
-
-    return checkout_root, config_dir, validated, stagnation_cfg, core_engine_cfg
-
+    return checkout_root, config_dir, checks_val, stag_val
 
 _STAGNATION_IDS_HASH_DOMAIN = b'cue-stagnation-ids-v1\n'
 
@@ -2329,7 +2047,7 @@ def _build_stagnation_remaining(oldest_task_id, age_seconds, stagnated_count, op
 def detect_task_stagnation(
     db_path, now_ts, config, *,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
-    deadline=None, mono_fn=time.monotonic, engine='python',
+    deadline=None, mono_fn=time.monotonic,
 ):
     """todo / doing / worker の未完了タスク全体 (人待ち・done・通知自身を除く) で閾値超過があれば滞留通知を 1 件だけ保つ。
 
@@ -2340,7 +2058,6 @@ def detect_task_stagnation(
     閾値は todo が threshold_seconds、doing / worker が active_threshold_seconds (未指定時は同値)。
     直近の done 通知に含まれていない新規滞留 ID が 1 件でもあれば renotify_seconds 内でも新規起票する。
     """
-    _validate_core_engine_arg(engine)
     if not config['enabled']:
         return {'action': 'disabled'}
     threshold = int(config['threshold_seconds'])
@@ -2348,236 +2065,53 @@ def detect_task_stagnation(
     renotify_seconds = int(config.get('renotify_seconds', threshold))
     lane_placeholders = ', '.join('?' for _ in CHECK_STAGNATION_CANDIDATE_LANES)
     baseline_expr = "CASE WHEN t.lane = 'doing' AND t.claimed_at != '' THEN t.claimed_at ELSE t.created_at END"
-    if engine == 'rust':
-        now_iso = _iso_utc(float(now_ts))
-        real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
-        with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            candidates = [
-                {
-                    'task_id': row['task_id'],
-                    'kind': row['kind'],
-                    'lane': row['lane'],
-                    'created_at': row['created_at'],
-                    'updated_at': row['updated_at'],
-                    'claimed_at': row['claimed_at'],
-                    'is_stagnation_notice': bool(row['is_stagnation_notice']),
-                }
-                for row in connection.execute(
-                    f'''SELECT t.id AS task_id,
-                               COALESCE(ct.kind, '') AS kind,
-                               t.lane,
-                               t.created_at,
-                               t.updated_at,
-                               t.claimed_at,
-                               CASE WHEN ct.kind = ? THEN 1 ELSE 0 END AS is_stagnation_notice
-                        FROM tasks t
-                        LEFT JOIN check_tasks ct ON ct.task_id = t.id
-                        WHERE t.lane IN ({lane_placeholders})
-                        ORDER BY {baseline_expr} ASC, t.id ASC''',
-                    (CHECK_STAGNATION_KIND, *CHECK_STAGNATION_CANDIDATE_LANES),
-                )
-            ]
-            open_row = connection.execute(
-                '''SELECT t.id AS task_id, t.request, t.updated_at, ct.kind, t.lane
-                   FROM check_tasks ct
-                   JOIN tasks t ON t.id = ct.task_id
-                   WHERE ct.kind = ? AND t.lane != 'done'
-                   ORDER BY ct.created_at ASC, t.id ASC LIMIT 1''',
-                (CHECK_STAGNATION_KIND,),
-            ).fetchone()
-            open_notice = (
-                {
-                    'task_id': open_row['task_id'],
-                    'request': open_row['request'],
-                    'kind': open_row['kind'],
-                    'lane': open_row['lane'],
-                }
-                if open_row is not None
-                else None
-            )
-            last_done = connection.execute(
-                '''SELECT t.updated_at AS done_at, t.request AS request
-                   FROM check_tasks ct
-                   JOIN tasks t ON t.id = ct.task_id
-                   WHERE ct.kind = ? AND t.lane = 'done'
-                   ORDER BY t.updated_at DESC, t.id DESC
-                   LIMIT 1''',
-                (CHECK_STAGNATION_KIND,),
-            ).fetchone()
-            last_done_at = last_done['done_at'] if (last_done is not None and last_done['done_at']) else None
-            last_done_request = last_done['request'] if last_done is not None else None
-
-            adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
-            if deadline is not None:
-                rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
-                if rem <= 0:
-                    raise CoreAdapterError('detect_stagnation deadline exceeded')
-                adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-
-            resp = _invoke_core_adapter(
-                {
-                    'op': 'detect_stagnation',
-                    'config': {
-                        'enabled': bool(config['enabled']),
-                        'threshold_seconds': threshold,
-                        'active_threshold_seconds': active_threshold,
-                        'renotify_seconds': renotify_seconds,
-                    },
-                    'now_ts': float(now_ts),
-                    'candidates': candidates,
-                    'open_notice': open_notice,
-                    'last_done_at': last_done_at,
-                    'last_done_request': last_done_request,
-                },
-                op='detect_stagnation',
-                timeout=adapter_timeout,
-            )
-            action = _adapter_require_str(resp.get('action'), 'detect_stagnation.action')
-            if action == 'disabled':
-                return {'action': 'disabled'}
-            if action == 'none':
-                reason = _adapter_require_str(resp.get('reason'), 'detect_stagnation.reason')
-                out = {'action': 'none', 'reason': reason}
-                if resp.get('oldest_task_id') is not None:
-                    out['oldest_task_id'] = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
-                return out
-            if action == 'suppressed':
-                return {
-                    'action': 'suppressed',
-                    'reason': _adapter_require_str(resp.get('reason'), 'detect_stagnation.reason'),
-                    'last_done_at': _adapter_require_str(resp.get('last_done_at'), 'detect_stagnation.last_done_at'),
-                    'oldest_task_id': _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id'),
-                }
-            if action == 'updated':
-                req_changed = _adapter_require_bool(resp.get('request_changed'), 'detect_stagnation.request_changed')
-                task_id_upd = _adapter_require_str(resp.get('task_id'), 'detect_stagnation.task_id')
-                oldest_id = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
-                req_text = _adapter_require_str(resp.get('request'), 'detect_stagnation.request')
-                if req_changed:
-                    if open_row is None:
-                        raise CoreAdapterError('detect_stagnation returned updated without open_notice')
-                    connection.execute(
-                        'UPDATE tasks SET request=?, updated_at=? WHERE id=?',
-                        (req_text, timestamp_after(open_row['updated_at'], now_iso), task_id_upd),
-                    )
-                return {
-                    'action': 'updated',
-                    'task_id': task_id_upd,
-                    'oldest_task_id': oldest_id,
-                }
-            if action == 'created':
-                oldest_id = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
-                task = _adapter_require_dict(resp.get('task'), 'detect_stagnation.task')
-                title = _adapter_require_str(task.get('title'), 'detect_stagnation.task.title')
-                request_txt = _adapter_require_str(task.get('request'), 'detect_stagnation.task.request')
-                remaining_txt = _adapter_require_str(task.get('remaining'), 'detect_stagnation.task.remaining')
-                lane = _adapter_require_str(task.get('lane'), 'detect_stagnation.task.lane')
-                task_kind = _adapter_require_str(task.get('task_kind'), 'detect_stagnation.task.task_kind')
-                done_when = _adapter_require_str(task.get('done_when'), 'detect_stagnation.task.done_when')
-                check_name = _adapter_require_str(task.get('check_name'), 'detect_stagnation.task.check_name')
-                kind = _adapter_require_str(task.get('kind'), 'detect_stagnation.task.kind')
-                dedup_key = _adapter_require_str(task.get('dedup_key'), 'detect_stagnation.task.dedup_key')
-                skill = _adapter_require_str(task.get('skill'), 'detect_stagnation.task.skill')
-                needs_wake = _require_new_task_needs_wake(task.get('needs_wake'), 'detect_stagnation.task.needs_wake')
-                task_id = uuid.uuid4().hex
-                connection.execute(
-                    '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
-                       VALUES(?, ?, ?, '', '', '', ?, ?, NULL, ?, ?, '', ?, ?)''',
-                    (
-                        task_id, title, request_txt, remaining_txt,
-                        lane, now_iso, now_iso, task_kind, done_when,
-                    ),
-                )
-                connection.execute(
-                    '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
-                       VALUES(?, ?, ?, ?, ?, ?, NULL, NULL, ?)''',
-                    (
-                        task_id, check_name, kind, dedup_key,
-                        skill, needs_wake, now_iso,
-                    ),
-                )
-                return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest_id}
-            raise CoreAdapterError(f'detect_stagnation returned unexpected action {action!r}')
-
-    now_ts_f = float(now_ts)
-    now_iso = _iso_utc(now_ts_f)
+    now_iso = _iso_utc(float(now_ts))
+    real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
-        rows = connection.execute(
-            f'''SELECT t.id AS task_id,
-                       COALESCE(ct.kind, '') AS kind,
-                       t.lane,
-                       t.created_at,
-                       t.claimed_at,
-                       {baseline_expr} AS baseline_at
-                FROM tasks t
-                LEFT JOIN check_tasks ct ON ct.task_id = t.id
-                WHERE t.lane IN ({lane_placeholders}) AND COALESCE(ct.kind, '') != ?
-                ORDER BY {baseline_expr} ASC, t.id ASC''',
-            (*CHECK_STAGNATION_CANDIDATE_LANES, CHECK_STAGNATION_KIND),
-        ).fetchall()
-        if not rows:
-            return {'action': 'none', 'reason': 'no_candidates'}
-
-        first_parseable = None
-        stagnated = []
-        for row in rows:
-            try:
-                baseline_ts = _parse_iso_ts(row['baseline_at'])
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if first_parseable is None:
-                first_parseable = row
-            age = now_ts_f - baseline_ts
-            lane_th = threshold if row['lane'] == 'todo' else active_threshold
-            if age > lane_th:
-                stagnated.append((row, age, lane_th))
-
-        if first_parseable is None:
-            return {'action': 'none', 'reason': 'invalid_created_at'}
-
-        if not stagnated:
-            return {'action': 'none', 'reason': 'within_threshold', 'oldest_task_id': first_parseable['task_id']}
-
-        oldest, oldest_age, oldest_threshold = stagnated[0]
-        stagnated_ids = [row['task_id'] for row, _, _ in stagnated]
-        total = len(rows)
-        age_str = str(int(oldest_age))
-        # check 名やタスク題名は改行を含み得るため通知本文に載せない。固定文と ID・時刻・件数・ハッシュだけにする。
-        request = _build_stagnation_request(
-            oldest_threshold,
-            oldest['task_id'],
-            oldest['created_at'],
-            age_str,
-            stagnated_ids,
-            total,
-        )
-        remaining = _build_stagnation_remaining(
-            oldest['task_id'], age_str, len(stagnated_ids), total,
-        )
-
-        open_notice = connection.execute(
-            '''SELECT t.id AS task_id, t.request, t.updated_at
+        candidates = [
+            {
+                'task_id': row['task_id'],
+                'kind': row['kind'],
+                'lane': row['lane'],
+                'created_at': row['created_at'],
+                'updated_at': row['updated_at'],
+                'claimed_at': row['claimed_at'],
+                'is_stagnation_notice': bool(row['is_stagnation_notice']),
+            }
+            for row in connection.execute(
+                f'''SELECT t.id AS task_id,
+                           COALESCE(ct.kind, '') AS kind,
+                           t.lane,
+                           t.created_at,
+                           t.updated_at,
+                           t.claimed_at,
+                           CASE WHEN ct.kind = ? THEN 1 ELSE 0 END AS is_stagnation_notice
+                    FROM tasks t
+                    LEFT JOIN check_tasks ct ON ct.task_id = t.id
+                    WHERE t.lane IN ({lane_placeholders})
+                    ORDER BY {baseline_expr} ASC, t.id ASC''',
+                (CHECK_STAGNATION_KIND, *CHECK_STAGNATION_CANDIDATE_LANES),
+            )
+        ]
+        open_row = connection.execute(
+            '''SELECT t.id AS task_id, t.request, t.updated_at, ct.kind, t.lane
                FROM check_tasks ct
                JOIN tasks t ON t.id = ct.task_id
                WHERE ct.kind = ? AND t.lane != 'done'
                ORDER BY ct.created_at ASC, t.id ASC LIMIT 1''',
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
-        if open_notice is not None:
-            # 通知本文は detector が所有するが、remaining は処理者の進捗なので上書きしない。
-            # updated_at は同時に別 writer が進めていても巻き戻さない。
-            if open_notice['request'] != request:
-                connection.execute(
-                    'UPDATE tasks SET request=?, updated_at=? WHERE id=?',
-                    (request, timestamp_after(open_notice['updated_at'], now_iso), open_notice['task_id']),
-                )
-            return {'action': 'updated', 'task_id': open_notice['task_id'], 'oldest_task_id': oldest['task_id']}
-
-        # 再通知条件: 直近 done 通知の滞留 ID 集合 (無ければ oldest_task_id=) に含まれない
-        # 新規滞留 ID が 1 件でもあれば renotify_seconds の間隔内でも起票する。
-        # 既存集合に含まれるときだけ renotify_seconds 未満を抑止する。
+        open_notice = (
+            {
+                'task_id': open_row['task_id'],
+                'request': open_row['request'],
+                'kind': open_row['kind'],
+                'lane': open_row['lane'],
+            }
+            if open_row is not None
+            else None
+        )
         last_done = connection.execute(
             '''SELECT t.updated_at AS done_at, t.request AS request
                FROM check_tasks ct
@@ -2587,180 +2121,202 @@ def detect_task_stagnation(
                LIMIT 1''',
             (CHECK_STAGNATION_KIND,),
         ).fetchone()
-        if last_done is not None and last_done['done_at']:
-            prev_record = _parse_stagnation_notified_request(last_done['request'])
-            has_new = _has_new_stagnated_id(stagnated_ids, prev_record)
-            if not has_new:
-                try:
-                    since_done = float(now_ts) - _parse_iso_ts(last_done['done_at'])
-                except (TypeError, ValueError, OverflowError):
-                    # done 時刻が読めないときは通知を落とさない側に倒す (起票する)
-                    since_done = None
-                if since_done is not None and since_done < renotify_seconds:
-                    return {
-                        'action': 'suppressed',
-                        'reason': 'renotify_interval',
-                        'last_done_at': last_done['done_at'],
-                        'oldest_task_id': oldest['task_id'],
-                    }
+        last_done_at = last_done['done_at'] if (last_done is not None and last_done['done_at']) else None
+        last_done_request = last_done['request'] if last_done is not None else None
 
-        task_id = uuid.uuid4().hex
-        connection.execute(
-            '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
-               VALUES(?, ?, ?, '', '', '', ?, 'todo', NULL, ?, ?, '', 'monitor', ?)''',
-            (task_id, CHECK_STAGNATION_TITLE, request, remaining, now_iso, now_iso, CHECK_STAGNATION_DONE_WHEN),
+        adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
+        if deadline is not None:
+            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
+            if rem <= 0:
+                raise CoreAdapterError('detect_stagnation deadline exceeded')
+            adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
+
+        resp = _invoke_core_adapter(
+            {
+                'op': 'detect_stagnation',
+                'config': {
+                    'enabled': bool(config['enabled']),
+                    'threshold_seconds': threshold,
+                    'active_threshold_seconds': active_threshold,
+                    'renotify_seconds': renotify_seconds,
+                },
+                'now_ts': float(now_ts),
+                'candidates': candidates,
+                'open_notice': open_notice,
+                'last_done_at': last_done_at,
+                'last_done_request': last_done_request,
+            },
+            op='detect_stagnation',
+            timeout=adapter_timeout,
         )
-        connection.execute(
-            '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
-               VALUES(?, ?, ?, '', '', 1, NULL, NULL, ?)''',
-            (task_id, CHECK_STAGNATION_CHECK_NAME, CHECK_STAGNATION_KIND, now_iso),
-        )
-        return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest['task_id']}
+        action = _adapter_require_str(resp.get('action'), 'detect_stagnation.action')
+        if action == 'disabled':
+            return {'action': 'disabled'}
+        if action == 'none':
+            reason = _adapter_require_str(resp.get('reason'), 'detect_stagnation.reason')
+            out = {'action': 'none', 'reason': reason}
+            if resp.get('oldest_task_id') is not None:
+                out['oldest_task_id'] = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
+            return out
+        if action == 'suppressed':
+            return {
+                'action': 'suppressed',
+                'reason': _adapter_require_str(resp.get('reason'), 'detect_stagnation.reason'),
+                'last_done_at': _adapter_require_str(resp.get('last_done_at'), 'detect_stagnation.last_done_at'),
+                'oldest_task_id': _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id'),
+            }
+        if action == 'updated':
+            req_changed = _adapter_require_bool(resp.get('request_changed'), 'detect_stagnation.request_changed')
+            task_id_upd = _adapter_require_str(resp.get('task_id'), 'detect_stagnation.task_id')
+            oldest_id = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
+            req_text = _adapter_require_str(resp.get('request'), 'detect_stagnation.request')
+            if req_changed:
+                if open_row is None:
+                    raise CoreAdapterError('detect_stagnation returned updated without open_notice')
+                connection.execute(
+                    'UPDATE tasks SET request=?, updated_at=? WHERE id=?',
+                    (req_text, timestamp_after(open_row['updated_at'], now_iso), task_id_upd),
+                )
+            return {
+                'action': 'updated',
+                'task_id': task_id_upd,
+                'oldest_task_id': oldest_id,
+            }
+        if action == 'created':
+            oldest_id = _adapter_require_str(resp.get('oldest_task_id'), 'detect_stagnation.oldest_task_id')
+            task = _adapter_require_dict(resp.get('task'), 'detect_stagnation.task')
+            title = _adapter_require_str(task.get('title'), 'detect_stagnation.task.title')
+            request_txt = _adapter_require_str(task.get('request'), 'detect_stagnation.task.request')
+            remaining_txt = _adapter_require_str(task.get('remaining'), 'detect_stagnation.task.remaining')
+            lane = _adapter_require_str(task.get('lane'), 'detect_stagnation.task.lane')
+            task_kind = _adapter_require_str(task.get('task_kind'), 'detect_stagnation.task.task_kind')
+            done_when = _adapter_require_str(task.get('done_when'), 'detect_stagnation.task.done_when')
+            check_name = _adapter_require_str(task.get('check_name'), 'detect_stagnation.task.check_name')
+            kind = _adapter_require_str(task.get('kind'), 'detect_stagnation.task.kind')
+            dedup_key = _adapter_require_str(task.get('dedup_key'), 'detect_stagnation.task.dedup_key')
+            skill = _adapter_require_str(task.get('skill'), 'detect_stagnation.task.skill')
+            needs_wake = _require_new_task_needs_wake(task.get('needs_wake'), 'detect_stagnation.task.needs_wake')
+            task_id = uuid.uuid4().hex
+            connection.execute(
+                '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
+                   VALUES(?, ?, ?, '', '', '', ?, ?, NULL, ?, ?, '', ?, ?)''',
+                (
+                    task_id, title, request_txt, remaining_txt,
+                    lane, now_iso, now_iso, task_kind, done_when,
+                ),
+            )
+            connection.execute(
+                '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
+                   VALUES(?, ?, ?, ?, ?, ?, NULL, NULL, ?)''',
+                (
+                    task_id, check_name, kind, dedup_key,
+                    skill, needs_wake, now_iso,
+                ),
+            )
+            return {'action': 'created', 'task_id': task_id, 'oldest_task_id': oldest_id}
+        raise CoreAdapterError(f'detect_stagnation returned unexpected action {action!r}')
 
 
 def sync_checks_mirror(
     db_path, checks_cfg, now_iso, *,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
-    deadline=None, mono_fn=time.monotonic, engine='python',
+    deadline=None, mono_fn=time.monotonic,
 ):
     """TOML 定義を checks テーブルへ鏡同期する。TOML に無い定義は無効化し履歴を残す。
     command 変更または無効化時のみ fault_count を 0 に戻す (env / timeout のみの変更では戻さない)。"""
-    _validate_core_engine_arg(engine)
     real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
     with _check_db(db_path, busy_timeout_ms=busy_timeout_ms) as connection:
         connection.execute('BEGIN IMMEDIATE')
-        if engine == 'rust':
-            existing_rows = [
-                {
-                    'name': row['name'],
-                    'interval': row['interval'],
-                    'command': row['command'],
-                    'timeout': row['timeout'],
-                    'skill': row['skill'],
-                    'env': row['env'],
-                    'fault_threshold': row['fault_threshold'],
-                    'enabled': row['enabled'],
-                    'toml_order': row['toml_order'],
-                    'fault_count': row['fault_count'],
-                    'prev_command': row['prev_command'],
-                }
-                for row in connection.execute('SELECT * FROM checks')
-            ]
-            adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
-            if deadline is not None:
-                rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
-                if rem <= 0:
-                    raise CoreAdapterError('plan_mirror_sync deadline exceeded')
-                adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-            resp = _invoke_core_adapter(
-                {
-                    'op': 'plan_mirror_sync',
-                    'existing': existing_rows,
-                    'checks': checks_cfg,
-                },
-                op='plan_mirror_sync',
-                timeout=adapter_timeout,
-            )
-            ops = _adapter_require_list(resp.get('ops'), 'plan_mirror_sync.ops')
-            for idx, op in enumerate(ops):
-                _adapter_require_dict(op, f'plan_mirror_sync.ops[{idx}]')
-                action = _adapter_require_str(op.get('action'), f'plan_mirror_sync.ops[{idx}].action')
-                name = _adapter_require_str(op.get('name'), f'plan_mirror_sync.ops[{idx}].name')
-                if action == 'insert':
-                    connection.execute(
-                        '''INSERT INTO checks(
-                               name, interval, command, timeout, skill, env, fault_threshold, enabled,
-                               toml_order, last_started, last_actual_started_at, last_outcome,
-                               fault_count, prev_command, updated_at)
-                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)''',
-                        (
-                            name,
-                            _adapter_require_num(op.get('interval'), f'plan_mirror_sync.ops[{idx}].interval'),
-                            _adapter_require_str(op.get('command'), f'plan_mirror_sync.ops[{idx}].command'),
-                            _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
-                            _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
-                            _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
-                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
-                            1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
-                            _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
-                            now_iso,
-                        ),
-                    )
-                elif action == 'update':
-                    connection.execute(
-                        '''UPDATE checks
-                           SET interval=?, command=?, timeout=?, skill=?, env=?, fault_threshold=?,
-                               enabled=?, toml_order=?, fault_count=?, prev_command=?, updated_at=?
-                           WHERE name=?''',
-                        (
-                            _adapter_require_num(op.get('interval'), f'plan_mirror_sync.ops[{idx}].interval'),
-                            _adapter_require_str(op.get('command'), f'plan_mirror_sync.ops[{idx}].command'),
-                            _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
-                            _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
-                            _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
-                            _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
-                            1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
-                            _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
-                            now_iso, name,
-                        ),
-                    )
-                elif action == 'disable':
-                    connection.execute(
-                        'UPDATE checks SET enabled=?, fault_count=?, updated_at=? WHERE name=?',
-                        (
-                            1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
-                            _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
-                            now_iso, name,
-                        ),
-                    )
-                else:
-                    raise CoreAdapterError(f'plan_mirror_sync returned unknown action {action!r}')
-            return
-
-        existing = {row['name']: dict(row) for row in connection.execute('SELECT * FROM checks')}
-        seen = set()
-        for item in checks_cfg:
-            name = item['name']
-            seen.add(name)
-            env_json = json.dumps(item['env'], ensure_ascii=False, sort_keys=True)
-            enabled_int = 1 if item['enabled'] else 0
-            if name in existing:
-                prev = existing[name]
-                command_changed = prev['prev_command'] != item['command_identity']
-                fault_count = 0 if (command_changed or not item['enabled']) else prev['fault_count']
+        existing_rows = [
+            {
+                'name': row['name'],
+                'interval': row['interval'],
+                'command': row['command'],
+                'timeout': row['timeout'],
+                'skill': row['skill'],
+                'env': row['env'],
+                'fault_threshold': row['fault_threshold'],
+                'enabled': row['enabled'],
+                'toml_order': row['toml_order'],
+                'fault_count': row['fault_count'],
+                'prev_command': row['prev_command'],
+            }
+            for row in connection.execute('SELECT * FROM checks')
+        ]
+        adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
+        if deadline is not None:
+            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
+            if rem <= 0:
+                raise CoreAdapterError('plan_mirror_sync deadline exceeded')
+            adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
+        resp = _invoke_core_adapter(
+            {
+                'op': 'plan_mirror_sync',
+                'existing': existing_rows,
+                'checks': checks_cfg,
+            },
+            op='plan_mirror_sync',
+            timeout=adapter_timeout,
+        )
+        ops = _adapter_require_list(resp.get('ops'), 'plan_mirror_sync.ops')
+        for idx, op in enumerate(ops):
+            _adapter_require_dict(op, f'plan_mirror_sync.ops[{idx}]')
+            action = _adapter_require_str(op.get('action'), f'plan_mirror_sync.ops[{idx}].action')
+            name = _adapter_require_str(op.get('name'), f'plan_mirror_sync.ops[{idx}].name')
+            if action == 'insert':
+                connection.execute(
+                    '''INSERT INTO checks(
+                           name, interval, command, timeout, skill, env, fault_threshold, enabled,
+                           toml_order, last_started, last_actual_started_at, last_outcome,
+                           fault_count, prev_command, updated_at)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)''',
+                    (
+                        name,
+                        _adapter_require_num(op.get('interval'), f'plan_mirror_sync.ops[{idx}].interval'),
+                        _adapter_require_str(op.get('command'), f'plan_mirror_sync.ops[{idx}].command'),
+                        _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
+                        _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
+                        _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
+                        _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
+                        1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
+                        _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
+                        _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
+                        _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
+                        now_iso,
+                    ),
+                )
+            elif action == 'update':
                 connection.execute(
                     '''UPDATE checks
                        SET interval=?, command=?, timeout=?, skill=?, env=?, fault_threshold=?,
                            enabled=?, toml_order=?, fault_count=?, prev_command=?, updated_at=?
                        WHERE name=?''',
                     (
-                        item['interval'], item['command'], item['timeout'], item['skill'], env_json,
-                        item['fault_threshold'], enabled_int, item['toml_order'], fault_count,
-                        item['command_identity'], now_iso, name,
+                        _adapter_require_num(op.get('interval'), f'plan_mirror_sync.ops[{idx}].interval'),
+                        _adapter_require_str(op.get('command'), f'plan_mirror_sync.ops[{idx}].command'),
+                        _adapter_require_num(op.get('timeout'), f'plan_mirror_sync.ops[{idx}].timeout'),
+                        _adapter_require_str(op.get('skill'), f'plan_mirror_sync.ops[{idx}].skill'),
+                        _adapter_require_str(op.get('env'), f'plan_mirror_sync.ops[{idx}].env'),
+                        _adapter_require_int(op.get('fault_threshold'), f'plan_mirror_sync.ops[{idx}].fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX),
+                        1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
+                        _adapter_require_int(op.get('toml_order'), f'plan_mirror_sync.ops[{idx}].toml_order', min_value=0, max_value=SQLITE_INT64_MAX),
+                        _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
+                        _adapter_require_str(op.get('prev_command'), f'plan_mirror_sync.ops[{idx}].prev_command'),
+                        now_iso, name,
+                    ),
+                )
+            elif action == 'disable':
+                connection.execute(
+                    'UPDATE checks SET enabled=?, fault_count=?, updated_at=? WHERE name=?',
+                    (
+                        1 if _adapter_require_bool(op.get('enabled'), f'plan_mirror_sync.ops[{idx}].enabled') else 0,
+                        _adapter_require_int(op.get('fault_count'), f'plan_mirror_sync.ops[{idx}].fault_count', min_value=0, max_value=SQLITE_INT64_MAX),
+                        now_iso, name,
                     ),
                 )
             else:
-                connection.execute(
-                    '''INSERT INTO checks(
-                           name, interval, command, timeout, skill, env, fault_threshold, enabled,
-                           toml_order, last_started, last_actual_started_at, last_outcome,
-                           fault_count, prev_command, updated_at)
-                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?)''',
-                    (
-                        name, item['interval'], item['command'], item['timeout'], item['skill'], env_json,
-                        item['fault_threshold'], enabled_int, item['toml_order'], item['command_identity'], now_iso,
-                    ),
-                )
-        for name in existing:
-            if name not in seen:
-                connection.execute(
-                    'UPDATE checks SET enabled=0, fault_count=0, updated_at=? WHERE name=?',
-                    (now_iso, name),
-                )
+                raise CoreAdapterError(f'plan_mirror_sync returned unknown action {action!r}')
+        return
 
 
 def check_grace_seconds(interval):
@@ -2789,158 +2345,158 @@ def check_due_info(row, tick_started_ts):
     return due, 2, False, ls_ts, la_ts
 
 
-def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mono_fn=time.monotonic, engine='python'):
+def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mono_fn=time.monotonic):
     """有効な check のうち tick_started_ts 時点で due なものを規定の実行順に並べて返す。"""
-    _validate_core_engine_arg(engine)
     cfg_by_name = {item['name']: item for item in checks_cfg}
     with _check_db(db_path) as connection:
         rows = [dict(row) for row in connection.execute('SELECT * FROM checks WHERE enabled=1')]
 
-    if engine == 'rust':
-        real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
+    real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
 
-        def _select_due_rem():
-            return min(deadline - mono_fn(), real_deadline - time.monotonic())
+    def _select_due_rem():
+        return min(deadline - mono_fn(), real_deadline - time.monotonic())
 
-        use_local_due = deadline is not None and _select_due_rem() <= 0
-        collected = []
-        seen_names = set()
-        if not use_local_due:
-            row_by_name = {row['name']: row for row in rows}
-            adapter_checks = []
-            for row in rows:
-                cfg = cfg_by_name.get(row['name'])
-                if cfg is None:
-                    continue
-                adapter_checks.append({
-                    'name': row['name'],
-                    'interval': row['interval'],
-                    'last_started': row['last_started'],
-                    'last_actual_started_at': row['last_actual_started_at'],
-                    'last_outcome': row['last_outcome'],
-                    'toml_order': int(row['toml_order']),
-                    'enabled': bool(row['enabled']),
-                    'toml_enabled': bool(cfg['enabled']),
-                })
-
-            def _json_byte_len(obj):
-                try:
-                    return len(
-                        json.dumps(obj, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-                    )
-                except (TypeError, ValueError) as error:
-                    raise CoreAdapterError(f'failed to encode select_due request: {error}') from error
-
-            tick_started_val = float(tick_started_ts)
-            header_bytes = _json_byte_len({
-                'op': 'select_due',
-                'tick_started_ts': tick_started_val,
-                'checks': [],
+    use_local_due = deadline is not None and _select_due_rem() <= 0
+    collected = []
+    seen_names = set()
+    if not use_local_due:
+        row_by_name = {row['name']: row for row in rows}
+        adapter_checks = []
+        for row in rows:
+            cfg = cfg_by_name.get(row['name'])
+            if cfg is None:
+                continue
+            adapter_checks.append({
+                'name': row['name'],
+                'interval': row['interval'],
+                'last_started': row['last_started'],
+                'last_actual_started_at': row['last_actual_started_at'],
+                'last_outcome': row['last_outcome'],
+                'toml_order': int(row['toml_order']),
+                'enabled': bool(row['enabled']),
+                'toml_enabled': bool(cfg['enabled']),
             })
-            batches = []
-            if not adapter_checks:
-                batches.append([])
-            else:
-                cur_batch = []
-                cur_bytes = header_bytes
-                for item in adapter_checks:
-                    item_bytes = _json_byte_len(item)
-                    single_bytes = header_bytes + item_bytes
-                    if single_bytes > CHECK_ADAPTER_STDIN_LIMIT:
-                        if deadline is not None and _select_due_rem() <= 0:
-                            use_local_due = True
-                            break
-                        raise CoreAdapterError(
-                            f"select_due entry for check {item['name']!r} exceeds adapter stdin limit "
-                            f'({single_bytes} > {CHECK_ADAPTER_STDIN_LIMIT} bytes)'
-                        )
-                    if single_bytes > CHECK_SELECT_DUE_MAX_BYTES:
-                        if cur_batch:
-                            batches.append(cur_batch)
-                            cur_batch = []
-                            cur_bytes = header_bytes
-                        batches.append([item])
-                        continue
-                    needed = item_bytes if not cur_batch else item_bytes + 1
-                    if cur_batch and cur_bytes + needed > CHECK_SELECT_DUE_MAX_BYTES:
-                        batches.append(cur_batch)
-                        cur_batch = [item]
-                        cur_bytes = header_bytes + item_bytes
-                    else:
-                        cur_batch.append(item)
-                        cur_bytes += needed
-                if not use_local_due and cur_batch:
-                    batches.append(cur_batch)
 
-            for batch in ([] if use_local_due else batches):
-                adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
-                if deadline is not None:
-                    rem = _select_due_rem()
-                    if rem <= 0:
-                        use_local_due = True
-                        break
-                    adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-                try:
-                    resp = _invoke_core_adapter(
-                        {
-                            'op': 'select_due',
-                            'tick_started_ts': tick_started_val,
-                            'checks': batch,
-                        },
-                        op='select_due',
-                        timeout=adapter_timeout,
-                    )
-                except CoreAdapterTimeoutError:
+        def _json_byte_len(obj):
+            try:
+                return len(
+                    json.dumps(obj, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+                )
+            except (TypeError, ValueError) as error:
+                raise CoreAdapterError(f'failed to encode select_due request: {error}') from error
+
+        tick_started_val = float(tick_started_ts)
+        header_bytes = _json_byte_len({
+            'op': 'select_due',
+            'tick_started_ts': tick_started_val,
+            'checks': [],
+        })
+        batches = []
+        if not adapter_checks:
+            batches.append([])
+        else:
+            cur_batch = []
+            cur_bytes = header_bytes
+            for item in adapter_checks:
+                item_bytes = _json_byte_len(item)
+                single_bytes = header_bytes + item_bytes
+                if single_bytes > CHECK_ADAPTER_STDIN_LIMIT:
                     if deadline is not None and _select_due_rem() <= 0:
                         use_local_due = True
                         break
-                    raise
+                    raise CoreAdapterError(
+                        f"select_due entry for check {item['name']!r} exceeds adapter stdin limit "
+                        f'({single_bytes} > {CHECK_ADAPTER_STDIN_LIMIT} bytes)'
+                    )
+                if single_bytes > CHECK_SELECT_DUE_MAX_BYTES:
+                    if cur_batch:
+                        batches.append(cur_batch)
+                        cur_batch = []
+                        cur_bytes = header_bytes
+                    batches.append([item])
+                    continue
+                needed = item_bytes if not cur_batch else item_bytes + 1
+                if cur_batch and cur_bytes + needed > CHECK_SELECT_DUE_MAX_BYTES:
+                    batches.append(cur_batch)
+                    cur_batch = [item]
+                    cur_bytes = header_bytes + item_bytes
+                else:
+                    cur_batch.append(item)
+                    cur_bytes += needed
+            if not use_local_due and cur_batch:
+                batches.append(cur_batch)
 
-                due_list = _adapter_require_list(resp.get('due'), 'select_due.due')
-                batch_names = {c['name'] for c in batch}
-                for idx, item in enumerate(due_list):
-                    _adapter_require_dict(item, f'select_due.due[{idx}]')
-                    name = _adapter_require_str(item.get('name'), f'select_due.due[{idx}].name')
-                    clock_anomaly = _adapter_require_bool(item.get('clock_anomaly'), f'select_due.due[{idx}].clock_anomaly')
-                    priority_group = _adapter_require_int(
-                        item.get('priority_group'), f'select_due.due[{idx}].priority_group', min_value=0, max_value=2,
-                    )
-                    toml_order = _adapter_require_int(
-                        item.get('toml_order'), f'select_due.due[{idx}].toml_order',
-                        min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX,
-                    )
-                    ls_ts_raw = item.get('last_started_ts')
-                    ls_ts = None if ls_ts_raw is None else _adapter_require_num(
-                        ls_ts_raw, f'select_due.due[{idx}].last_started_ts',
-                    )
-                    la_ts_raw = item.get('last_actual_started_at_ts')
-                    la_ts = None if la_ts_raw is None else _adapter_require_num(
-                        la_ts_raw, f'select_due.due[{idx}].last_actual_started_at_ts',
-                    )
-                    if name not in row_by_name or name not in cfg_by_name or name not in batch_names:
-                        raise CoreAdapterError(f'select_due returned unknown check name {name!r}')
-                    if name in seen_names:
-                        raise CoreAdapterError(f'select_due returned duplicate check name {name!r}')
-                    seen_names.add(name)
-                    row = row_by_name[name]
-                    cfg = cfg_by_name[name]
-                    ls_key = (0, 0.0) if ls_ts is None else (1, ls_ts)
-                    la_key = (0, 0.0) if la_ts is None else (1, la_ts)
-                    collected.append((
-                        (priority_group, ls_key, la_key, toml_order),
-                        {
-                            **cfg,
-                            'clock_anomaly': clock_anomaly,
-                            'last_started': row['last_started'],
-                            'last_actual_started_at': row['last_actual_started_at'],
-                            'last_outcome': row['last_outcome'],
-                            'fault_count': row['fault_count'],
-                        },
-                    ))
-        if not use_local_due:
-            collected.sort(key=lambda pair: pair[0])
-            return [entry for _, entry in collected]
+        for batch in ([] if use_local_due else batches):
+            adapter_timeout = CHECK_ADAPTER_TIMEOUT_SEC
+            if deadline is not None:
+                rem = _select_due_rem()
+                if rem <= 0:
+                    use_local_due = True
+                    break
+                adapter_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
+            try:
+                resp = _invoke_core_adapter(
+                    {
+                        'op': 'select_due',
+                        'tick_started_ts': tick_started_val,
+                        'checks': batch,
+                    },
+                    op='select_due',
+                    timeout=adapter_timeout,
+                )
+            except CoreAdapterTimeoutError:
+                if deadline is not None and _select_due_rem() <= 0:
+                    use_local_due = True
+                    break
+                raise
 
+            due_list = _adapter_require_list(resp.get('due'), 'select_due.due')
+            batch_names = {c['name'] for c in batch}
+            for idx, item in enumerate(due_list):
+                _adapter_require_dict(item, f'select_due.due[{idx}]')
+                name = _adapter_require_str(item.get('name'), f'select_due.due[{idx}].name')
+                clock_anomaly = _adapter_require_bool(item.get('clock_anomaly'), f'select_due.due[{idx}].clock_anomaly')
+                priority_group = _adapter_require_int(
+                    item.get('priority_group'), f'select_due.due[{idx}].priority_group', min_value=0, max_value=2,
+                )
+                toml_order = _adapter_require_int(
+                    item.get('toml_order'), f'select_due.due[{idx}].toml_order',
+                    min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX,
+                )
+                ls_ts_raw = item.get('last_started_ts')
+                ls_ts = None if ls_ts_raw is None else _adapter_require_num(
+                    ls_ts_raw, f'select_due.due[{idx}].last_started_ts',
+                )
+                la_ts_raw = item.get('last_actual_started_at_ts')
+                la_ts = None if la_ts_raw is None else _adapter_require_num(
+                    la_ts_raw, f'select_due.due[{idx}].last_actual_started_at_ts',
+                )
+                if name not in row_by_name or name not in cfg_by_name or name not in batch_names:
+                    raise CoreAdapterError(f'select_due returned unknown check name {name!r}')
+                if name in seen_names:
+                    raise CoreAdapterError(f'select_due returned duplicate check name {name!r}')
+                seen_names.add(name)
+                row = row_by_name[name]
+                cfg = cfg_by_name[name]
+                ls_key = (0, 0.0) if ls_ts is None else (1, ls_ts)
+                la_key = (0, 0.0) if la_ts is None else (1, la_ts)
+                collected.append((
+                    (priority_group, ls_key, la_key, toml_order),
+                    {
+                        **cfg,
+                        'clock_anomaly': clock_anomaly,
+                        'last_started': row['last_started'],
+                        'last_actual_started_at': row['last_actual_started_at'],
+                        'last_outcome': row['last_outcome'],
+                        'fault_count': row['fault_count'],
+                    },
+                ))
+    if not use_local_due:
+        collected.sort(key=lambda pair: pair[0])
+        return [entry for _, entry in collected]
+
+    # 期限切れで select_due を呼べなかった場合のみ checks_deferred 計数用にローカル判定する
+    # (アダプタ不在・障害時は CoreAdapterError を送出して fail-closed)。
     due_entries = []
     for row in rows:
         cfg = cfg_by_name.get(row['name'])
@@ -2966,80 +2522,29 @@ def select_due_checks(db_path, checks_cfg, tick_started_ts, *, deadline=None, mo
     return [entry for _, entry in due_entries]
 
 
-def parse_check_jsonl(raw_stdout, *, engine='python', timeout=CHECK_ADAPTER_TIMEOUT_SEC):
+def parse_check_jsonl(raw_stdout, *, timeout=CHECK_ADAPTER_TIMEOUT_SEC):
     """stdout バイト列を DB 書き込み前に全行まとめて検証する。
     違反があれば (False, None)、正常なら (True, [(dedup_key, title, body), ...]) を返す。"""
-    _validate_core_engine_arg(engine)
-    if engine == 'rust':
-        bounded_stdout = raw_stdout[:CHECK_STDOUT_LIMIT + 1]
-        stdout_b64 = base64.b64encode(bounded_stdout).decode('ascii')
-        resp = _invoke_core_adapter(
-            {'op': 'parse_events', 'stdout_b64': stdout_b64},
-            op='parse_events',
-            timeout=timeout,
-        )
-        valid_flag = _adapter_require_bool(resp.get('valid'), 'parse_events.valid')
-        if not valid_flag:
-            return False, None
-        raw_events = _adapter_require_list(resp.get('events'), 'parse_events.events')
-        out_events = []
-        for idx, ev in enumerate(raw_events):
-            _adapter_require_dict(ev, f'parse_events.events[{idx}]')
-            out_events.append((
-                _adapter_require_str(ev.get('dedup_key'), f'parse_events.events[{idx}].dedup_key'),
-                _adapter_require_str(ev.get('title'), f'parse_events.events[{idx}].title'),
-                _adapter_require_str(ev.get('body'), f'parse_events.events[{idx}].body'),
-            ))
-        return True, out_events
-
-    if len(raw_stdout) > CHECK_STDOUT_LIMIT:
+    bounded_stdout = raw_stdout[:CHECK_STDOUT_LIMIT + 1]
+    stdout_b64 = base64.b64encode(bounded_stdout).decode('ascii')
+    resp = _invoke_core_adapter(
+        {'op': 'parse_events', 'stdout_b64': stdout_b64},
+        op='parse_events',
+        timeout=timeout,
+    )
+    valid_flag = _adapter_require_bool(resp.get('valid'), 'parse_events.valid')
+    if not valid_flag:
         return False, None
-    try:
-        decoded = raw_stdout.decode('utf-8')
-    except UnicodeDecodeError:
-        return False, None
-
-    def _reject_constant(_value):
-        raise ValueError('invalid JSON constant')
-
-    events = []
-    seen_keys = set()
-    for raw_line in decoded.split('\n'):
-        line = raw_line.rstrip('\r')
-        if not line.strip():
-            continue
-        if _json_nesting_depth_exceeds(line, CHECK_EVENT_JSON_MAX_DEPTH):
-            return False, None
-        try:
-            obj = json.loads(
-                line,
-                parse_constant=_reject_constant,
-                object_pairs_hook=_json_pairs_reject_surrogates,
-            )
-        except (ValueError, RecursionError):
-            return False, None
-        if type(obj) is not dict or _json_contains_surrogate(obj):
-            return False, None
-        if 'title' not in obj or 'body' not in obj:
-            return False, None
-        title = obj['title']
-        body = obj['body']
-        if type(title) is not str or not (1 <= len(title) <= 200) or '\x00' in title or _has_surrogate(title):
-            return False, None
-        if type(body) is not str or _has_surrogate(body):
-            return False, None
-        if 'key' in obj:
-            key = obj['key']
-            if type(key) is not str or not key or not CHECK_KEY_RE.fullmatch(key):
-                return False, None
-            dedup_key = key
-        else:
-            dedup_key = ''
-        if dedup_key in seen_keys:
-            return False, None
-        seen_keys.add(dedup_key)
-        events.append((dedup_key, title, body))
-    return True, events
+    raw_events = _adapter_require_list(resp.get('events'), 'parse_events.events')
+    out_events = []
+    for idx, ev in enumerate(raw_events):
+        _adapter_require_dict(ev, f'parse_events.events[{idx}]')
+        out_events.append((
+            _adapter_require_str(ev.get('dedup_key'), f'parse_events.events[{idx}].dedup_key'),
+            _adapter_require_str(ev.get('title'), f'parse_events.events[{idx}].title'),
+            _adapter_require_str(ev.get('body'), f'parse_events.events[{idx}].body'),
+        ))
+    return True, out_events
 
 
 def _drain_pipe(stream, limit, state):
@@ -3215,11 +2720,14 @@ def _is_sqlite_retryable_contention(error):
     return 'locked' in msg or 'busy' in msg
 
 
-def _commit_check_run_rust(
+def commit_check_run(
     db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
     *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
-    busy_timeout_ms, c3_engine, deadline=None, mono_fn=time.monotonic,
+    busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
+    deadline=None, mono_fn=time.monotonic,
 ):
+    """1 回の check 実行結果を 1 つの BEGIN IMMEDIATE トランザクションで確定する。
+    aborted の場合は check_runs の INSERT のみを行い、checks の実行状態カラムは一切更新しない。""" 
     stdout_excerpt = _excerpt_4k(raw_stdout)
     stderr_excerpt = _excerpt_4k(raw_stderr)
     clock_anomaly_int = 1 if chk['clock_anomaly'] else 0
@@ -3238,8 +2746,8 @@ def _commit_check_run_rust(
         case_stdout = stdout_excerpt
         event_keys = []
     else:
-        parse_timeout = CHECK_ADAPTER_TIMEOUT_SEC if c3_engine == 'python' else _commit_rem_timeout()
-        valid, events = parse_check_jsonl(raw_stdout, engine=c3_engine, timeout=parse_timeout)
+        parse_timeout = _commit_rem_timeout()
+        valid, events = parse_check_jsonl(raw_stdout, timeout=parse_timeout)
         if not valid:
             case_stdout = '{invalid'
             event_keys = []
@@ -3467,180 +2975,8 @@ def _commit_check_run_rust(
         return {'run_id': run_id, 'outcome': outcome, 'events_deferred': events_deferred, 'created_task_ids': created_task_ids}
 
 
-def commit_check_run(
-    db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
-    *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
-    busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
-    c3_engine='python', c4_c8_engine='python',
-    deadline=None, mono_fn=time.monotonic,
-):
-    """1 回の check 実行結果を 1 つの BEGIN IMMEDIATE トランザクションで確定する。
-    aborted の場合は check_runs の INSERT のみを行い、checks の実行状態カラムは一切更新しない。"""
-    _validate_core_engine_arg(c3_engine)
-    _validate_core_engine_arg(c4_c8_engine)
-    if c4_c8_engine == 'rust':
-        return _commit_check_run_rust(
-            db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
-            exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
-            timed_out=timed_out, aborted=aborted,
-            busy_timeout_ms=busy_timeout_ms, c3_engine=c3_engine,
-            deadline=deadline, mono_fn=mono_fn,
-        )
-
-    stdout_excerpt = _excerpt_4k(raw_stdout)
-    stderr_excerpt = _excerpt_4k(raw_stderr)
-    clock_anomaly_int = 1 if chk['clock_anomaly'] else 0
-    real_deadline = time.monotonic() + max(0.0, deadline - mono_fn()) if deadline is not None else None
-
-    # outcome 優先順位: failed_timeout > aborted > failed_exit > failed_output > 正常系
-    events = None
-    if timed_out:
-        pre_outcome = 'failed_timeout'
-    elif aborted:
-        pre_outcome = 'aborted'
-    elif exit_code != 0:
-        pre_outcome = 'failed_exit'
-    else:
-        parse_timeout = CHECK_ADAPTER_TIMEOUT_SEC
-        if c3_engine == 'rust' and deadline is not None:
-            rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
-            if rem <= 0:
-                raise CoreAdapterTimeoutError('parse_events deadline exceeded')
-            parse_timeout = min(CHECK_ADAPTER_TIMEOUT_SEC, rem)
-        valid, events = parse_check_jsonl(raw_stdout, engine=c3_engine, timeout=parse_timeout)
-        pre_outcome = None if valid else 'failed_output'
-
-    effective_busy_ms = busy_timeout_ms
-    if deadline is not None:
-        rem = min(deadline - mono_fn(), real_deadline - time.monotonic())
-        if rem <= 0:
-            raise sqlite3.OperationalError('commit deadline exceeded before write')
-        effective_busy_ms = min(max(0, int(busy_timeout_ms)), max(0, int(rem * 1000)))
-
-    with _check_db(db_path, busy_timeout_ms=effective_busy_ms) as connection:
-        connection.execute('BEGIN IMMEDIATE')
-        if pre_outcome == 'aborted':
-            cursor = connection.execute(
-                '''INSERT INTO check_runs(
-                       tick_id, check_name, started_at, finished_at, exit_code, outcome,
-                       stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly)
-                   VALUES(?, ?, ?, ?, NULL, 'aborted', ?, ?, 0, ?)''',
-                (tick_id, chk['name'], actual_started_iso, finished_iso, stdout_excerpt, stderr_excerpt, clock_anomaly_int),
-            )
-            return {'run_id': cursor.lastrowid, 'outcome': 'aborted', 'events_deferred': 0, 'created_task_ids': []}
-
-        created_task_ids = []
-        run_events = []
-        events_deferred = 0
-
-        if pre_outcome is None:
-            fired_count = 0
-            suppressed_count = 0
-            for dedup_key, title, body in events:
-                existing_row = connection.execute(
-                    '''SELECT ct.task_id
-                       FROM check_tasks ct
-                       JOIN tasks t ON t.id = ct.task_id
-                       WHERE ct.check_name=? AND ct.kind='event' AND ct.dedup_key=? AND t.lane != 'done'
-                       ORDER BY ct.created_at ASC, ct.task_id ASC
-                       LIMIT 1''',
-                    (chk['name'], dedup_key),
-                ).fetchone()
-                if existing_row is not None:
-                    suppressed_count += 1
-                    run_events.append((dedup_key, 'suppressed', None, existing_row['task_id']))
-                elif fired_count < CHECK_EVENT_CAP:
-                    task_id = uuid.uuid4().hex
-                    safe_request = body.replace('\x00', '')[:TASK_LIMITS['request']]
-                    done_when = f"skill:{chk['skill']} の手順で対応し完了する"[:TASK_LIMITS['done_when']]
-                    connection.execute(
-                        '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
-                           VALUES(?, ?, ?, '', '', '', '', 'todo', NULL, ?, ?, '', 'monitor', ?)''',
-                        (task_id, title, safe_request, finished_iso, finished_iso, done_when),
-                    )
-                    connection.execute(
-                        '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
-                           VALUES(?, ?, 'event', ?, ?, 1, NULL, NULL, ?)''',
-                        (task_id, chk['name'], dedup_key, chk['skill'], finished_iso),
-                    )
-                    fired_count += 1
-                    created_task_ids.append(task_id)
-                    run_events.append((dedup_key, 'fired', task_id, None))
-                else:
-                    events_deferred += 1
-
-            if fired_count > 0 and suppressed_count > 0:
-                outcome = 'mixed'
-            elif fired_count > 0:
-                outcome = 'fired'
-            elif suppressed_count > 0:
-                outcome = 'suppressed'
-            else:
-                outcome = 'ok_silent'
-            new_fault_count = 0
-        else:
-            outcome = pre_outcome
-            open_fault = connection.execute(
-                '''SELECT ct.task_id
-                   FROM check_tasks ct
-                   JOIN tasks t ON t.id = ct.task_id
-                   WHERE ct.check_name=? AND ct.kind='fault' AND ct.dedup_key='' AND t.lane != 'done'
-                   LIMIT 1''',
-                (chk['name'],),
-            ).fetchone()
-            if open_fault is not None:
-                # 未完了の故障タスクが存在する間は fault_count を進めない (0 のまま維持する)
-                new_fault_count = 0
-            else:
-                cur_row = connection.execute('SELECT fault_count, fault_threshold FROM checks WHERE name=?', (chk['name'],)).fetchone()
-                cur_fc = cur_row['fault_count'] if cur_row is not None else 0
-                threshold = cur_row['fault_threshold'] if cur_row is not None else chk['fault_threshold']
-                next_fc = cur_fc + 1
-                if next_fc >= threshold:
-                    task_id = uuid.uuid4().hex
-                    fault_title = f"[check-fault] {chk['name']} ({outcome})"[:TASK_LIMITS['title']]
-                    fault_body = f"check={chk['name']} outcome={outcome} exit_code={exit_code}\n{stderr_excerpt}".strip()[:TASK_LIMITS['request']]
-                    done_when = f"skill:{CHECK_FAULT_SKILL} の手順で {chk['name']} の故障を解消する"[:TASK_LIMITS['done_when']]
-                    connection.execute(
-                        '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id, created_at, updated_at, machine, kind, done_when)
-                           VALUES(?, ?, ?, '', '', '', '', 'todo', NULL, ?, ?, '', 'monitor', ?)''',
-                        (task_id, fault_title, fault_body, finished_iso, finished_iso, done_when),
-                    )
-                    connection.execute(
-                        '''INSERT INTO check_tasks(task_id, check_name, kind, dedup_key, skill, needs_wake, notified_at, last_wake_attempt_at, created_at)
-                           VALUES(?, ?, 'fault', '', ?, 1, NULL, NULL, ?)''',
-                        (task_id, chk['name'], CHECK_FAULT_SKILL, finished_iso),
-                    )
-                    created_task_ids.append(task_id)
-                    new_fault_count = 0
-                else:
-                    new_fault_count = next_fc
-
-        cursor = connection.execute(
-            '''INSERT INTO check_runs(
-                   tick_id, check_name, started_at, finished_at, exit_code, outcome,
-                   stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (tick_id, chk['name'], actual_started_iso, finished_iso, exit_code, outcome, stdout_excerpt, stderr_excerpt, events_deferred, clock_anomaly_int),
-        )
-        run_id = cursor.lastrowid
-        if run_events:
-            connection.executemany(
-                'INSERT INTO check_run_events(run_id, dedup_key, outcome, task_id, suppressed_by_task_id) VALUES(?, ?, ?, ?, ?)',
-                [(run_id, dk, ev_out, tid, sup_id) for dk, ev_out, tid, sup_id in run_events],
-            )
-        connection.execute(
-            '''UPDATE checks
-               SET last_started=?, last_actual_started_at=?, last_outcome=?, fault_count=?, updated_at=?
-               WHERE name=?''',
-            (tick_started_iso, actual_started_iso, outcome, new_fault_count, finished_iso, chk['name']),
-        )
-        return {'run_id': run_id, 'outcome': outcome, 'events_deferred': events_deferred, 'created_task_ids': created_task_ids}
-
-
-def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mono_fn, engine='python'):
-    """窓口の run-inbox へ 1 件投入する (本文に非信頼テキストは混ぜない)。"""
-    _validate_core_engine_arg(engine)
+def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mono_fn):
+    """窓口の run-inbox へ 1 件投入する (本文に非信頼テキストは混ぜない)。""" 
     deadline = mono_fn() + timeout
     real_deadline = time.monotonic() + max(0.0, float(timeout))
 
@@ -3661,146 +2997,99 @@ def _deliver_wake_run_inbox(candidate, *, run_inbox_bin, run_id_box, timeout, mo
         target_run = resolved[0].strip()
         run_id_box[0] = target_run
 
-    if engine == 'rust':
-        rem = _rem_budget()
-        if rem <= 0:
-            return False, 'issue-periodic timeout'
-        cand_payload = {
-            'task_id': candidate['task_id'],
-            'check_name': candidate['check_name'],
-            'kind': candidate['kind'],
-            'skill': candidate['skill'],
-        }
-        try:
-            plan1 = _invoke_core_adapter(
-                {'op': 'wake_plan_delivery', 'candidate': cand_payload, 'issue_result': None},
-                op='wake_plan_delivery',
-                timeout=rem,
-            )
-            issue_args = _adapter_require_list(plan1.get('issue_periodic_args'), 'wake_plan_delivery.issue_periodic_args')
-            for idx, arg in enumerate(issue_args):
-                _adapter_require_str(arg, f'wake_plan_delivery.issue_periodic_args[{idx}]')
-            issue_msg = _adapter_require_str(plan1.get('issue_message'), 'wake_plan_delivery.issue_message')
-        except CoreAdapterError as error:
-            if _rem_budget() <= 0 or 'timed out' in str(error) or 'budget exhausted' in str(error):
-                return False, 'issue-periodic timeout'
-            return False, f'core adapter error: {error}'
-
-        rem_issue = _rem_budget()
-        if rem_issue <= 0:
-            return False, 'issue-periodic timeout'
-        args = ['--run', target_run, '--req', candidate['task_id']]
-        automation_env = os.environ.copy()
-        automation_env.pop('HERDR_PANE_ID', None)
-        rc, _out, err, timed_out = _run_subprocess_bounded(
-            [run_inbox_bin, 'issue-periodic', *args, *issue_args, issue_msg],
-            env=automation_env,
-            timeout=rem_issue,
-            kill_grace=0.2,
-        )
-        if timed_out:
-            return False, 'issue-periodic timeout'
-        err_text = err.decode('utf-8', errors='replace')
-        rem_after = _rem_budget()
-        if rem_after <= 0:
-            issue_err_stripped = err_text.strip()
-            if rc != 0 and (
-                rc != 2 or issue_err_stripped.partition('\n')[0] not in (
-                    '--periodic は health / drift / review',
-                    '不明なオプション: --periodic',
-                )
-            ):
-                return False, f'run-inbox issue-periodic failed (rc={rc}): {issue_err_stripped}'
-            return False, 'send timeout'
-        try:
-            plan2 = _invoke_core_adapter(
-                {
-                    'op': 'wake_plan_delivery',
-                    'candidate': cand_payload,
-                    'issue_result': {
-                        'timed_out': False,
-                        'exit_code': rc,
-                        'stderr': err_text,
-                        'remaining_after_issue': float(rem_after),
-                    },
-                },
-                op='wake_plan_delivery',
-                timeout=rem_after,
-            )
-            post_issue = _adapter_require_dict(plan2.get('post_issue'), 'wake_plan_delivery.post_issue')
-            should_send = _adapter_require_bool(post_issue.get('should_send'), 'wake_plan_delivery.post_issue.should_send')
-            if not should_send:
-                err_val = post_issue.get('error')
-                if err_val is not None:
-                    _adapter_require_str(err_val, 'wake_plan_delivery.post_issue.error')
-                return False, err_val or 'wake_plan_delivery rejected send'
-            send_args = _adapter_require_list(post_issue.get('send_periodic_args'), 'wake_plan_delivery.post_issue.send_periodic_args')
-            for idx, arg in enumerate(send_args):
-                _adapter_require_str(arg, f'wake_plan_delivery.post_issue.send_periodic_args[{idx}]')
-            send_msg = _adapter_require_str(post_issue.get('send_message'), 'wake_plan_delivery.post_issue.send_message')
-        except CoreAdapterError as error:
-            if _rem_budget() <= 0 or 'timed out' in str(error) or 'budget exhausted' in str(error):
-                return False, 'send timeout'
-            return False, f'core adapter error: {error}'
-
-        rem_send = _rem_budget()
-        if rem_send <= 0:
-            return False, 'send timeout'
-        rc, _out, err, timed_out = _run_subprocess_bounded(
-            [run_inbox_bin, 'send', *args, *send_args, send_msg],
-            env=automation_env,
-            timeout=rem_send,
-            kill_grace=0.2,
-        )
-        if timed_out or rc != 0:
-            return False, f"run-inbox send failed (rc={rc}): {err.decode('utf-8', errors='replace').strip()}"
-        return True, ''
-
-    rem = deadline - mono_fn()
+    rem = _rem_budget()
     if rem <= 0:
         return False, 'issue-periodic timeout'
+    cand_payload = {
+        'task_id': candidate['task_id'],
+        'check_name': candidate['check_name'],
+        'kind': candidate['kind'],
+        'skill': candidate['skill'],
+    }
+    try:
+        plan1 = _invoke_core_adapter(
+            {'op': 'wake_plan_delivery', 'candidate': cand_payload, 'issue_result': None},
+            op='wake_plan_delivery',
+            timeout=rem,
+        )
+        issue_args = _adapter_require_list(plan1.get('issue_periodic_args'), 'wake_plan_delivery.issue_periodic_args')
+        for idx, arg in enumerate(issue_args):
+            _adapter_require_str(arg, f'wake_plan_delivery.issue_periodic_args[{idx}]')
+        issue_msg = _adapter_require_str(plan1.get('issue_message'), 'wake_plan_delivery.issue_message')
+    except CoreAdapterError as error:
+        if _rem_budget() <= 0 or 'timed out' in str(error) or 'budget exhausted' in str(error):
+            return False, 'issue-periodic timeout'
+        return False, f'core adapter error: {error}'
 
-    # 非信頼データ (title / body) は載せず、静的メタデータだけを発行と送信で揃える
+    rem_issue = _rem_budget()
+    if rem_issue <= 0:
+        return False, 'issue-periodic timeout'
     args = ['--run', target_run, '--req', candidate['task_id']]
-    periodic = ['--periodic', 'check']
-    body = f"check={candidate['check_name']} kind={candidate['kind']} task_id={candidate['task_id']} skill={candidate['skill']}"
-    message = f'[check] {body}'
-    # 手動 tick でも発行元は Cue なので、起動した pane の所属を通知に引き継がない
     automation_env = os.environ.copy()
     automation_env.pop('HERDR_PANE_ID', None)
     rc, _out, err, timed_out = _run_subprocess_bounded(
-        [run_inbox_bin, 'issue-periodic', *args, *periodic, message],
+        [run_inbox_bin, 'issue-periodic', *args, *issue_args, issue_msg],
         env=automation_env,
-        timeout=rem,
+        timeout=rem_issue,
         kill_grace=0.2,
     )
-    issue_error = err.decode('utf-8', errors='replace').strip()
     if timed_out:
         return False, 'issue-periodic timeout'
-    if rc != 0:
-        # 旧受信側へも通知を届けるため、機能未対応を明示した場合に限り従来の送信に戻す
-        if rc != 2 or issue_error.partition('\n')[0] not in (
-            '--periodic は health / drift / review',
-            # #829 より前の version はサブコマンド検査より先にオプション解析で止まる
-            '不明なオプション: --periodic',
+    err_text = err.decode('utf-8', errors='replace')
+    rem_after = _rem_budget()
+    if rem_after <= 0:
+        issue_err_stripped = err_text.strip()
+        if rc != 0 and (
+            rc != 2 or issue_err_stripped.partition('\n')[0] not in (
+                '--periodic は health / drift / review',
+                '不明なオプション: --periodic',
+            )
         ):
-            return False, f'run-inbox issue-periodic failed (rc={rc}): {issue_error}'
-        periodic = []
-        message = f'[info] {body}'
+            return False, f'run-inbox issue-periodic failed (rc={rc}): {issue_err_stripped}'
+        return False, 'send timeout'
+    try:
+        plan2 = _invoke_core_adapter(
+            {
+                'op': 'wake_plan_delivery',
+                'candidate': cand_payload,
+                'issue_result': {
+                    'timed_out': False,
+                    'exit_code': rc,
+                    'stderr': err_text,
+                    'remaining_after_issue': float(rem_after),
+                },
+            },
+            op='wake_plan_delivery',
+            timeout=rem_after,
+        )
+        post_issue = _adapter_require_dict(plan2.get('post_issue'), 'wake_plan_delivery.post_issue')
+        should_send = _adapter_require_bool(post_issue.get('should_send'), 'wake_plan_delivery.post_issue.should_send')
+        if not should_send:
+            err_val = post_issue.get('error')
+            if err_val is not None:
+                _adapter_require_str(err_val, 'wake_plan_delivery.post_issue.error')
+            return False, err_val or 'wake_plan_delivery rejected send'
+        send_args = _adapter_require_list(post_issue.get('send_periodic_args'), 'wake_plan_delivery.post_issue.send_periodic_args')
+        for idx, arg in enumerate(send_args):
+            _adapter_require_str(arg, f'wake_plan_delivery.post_issue.send_periodic_args[{idx}]')
+        send_msg = _adapter_require_str(post_issue.get('send_message'), 'wake_plan_delivery.post_issue.send_message')
+    except CoreAdapterError as error:
+        if _rem_budget() <= 0 or 'timed out' in str(error) or 'budget exhausted' in str(error):
+            return False, 'send timeout'
+        return False, f'core adapter error: {error}'
 
-    rem = deadline - mono_fn()
-    if rem <= 0:
+    rem_send = _rem_budget()
+    if rem_send <= 0:
         return False, 'send timeout'
     rc, _out, err, timed_out = _run_subprocess_bounded(
-        [run_inbox_bin, 'send', *args, *periodic, message],
+        [run_inbox_bin, 'send', *args, *send_args, send_msg],
         env=automation_env,
-        timeout=rem,
+        timeout=rem_send,
         kill_grace=0.2,
     )
     if timed_out or rc != 0:
         return False, f"run-inbox send failed (rc={rc}): {err.decode('utf-8', errors='replace').strip()}"
     return True, ''
-
 
 CHECK_WAKE_REASON_LOG_LIMIT = 200
 
@@ -3814,22 +3103,24 @@ def _sanitize_wake_failure_reason(reason, limit=CHECK_WAKE_REASON_LOG_LIMIT):
     return text
 
 
-def _format_wake_failure_reasons(reasons, *, engine='python', timeout=CHECK_ADAPTER_TIMEOUT_SEC):
-    _validate_core_engine_arg(engine)
-    if engine == 'rust':
-        resp = _invoke_core_adapter(
-            {
-                'op': 'wake_format_reasons',
-                'reasons': [str(r) for r in reasons],
-                'limit': CHECK_WAKE_REASON_LOG_LIMIT,
-            },
-            op='wake_format_reasons',
-            timeout=timeout,
-        )
-        return _adapter_require_str(resp.get('formatted'), 'wake_format_reasons.formatted')
+def _format_wake_failure_reasons_local(reasons):
+    """アダプタ不在・障害・予算切れ時に stderr 警告だけを安全に整形するグルー用ヘルパ。"""
     if not reasons:
         return ''
     return ' reasons=[' + '; '.join(_sanitize_wake_failure_reason(r) for r in reasons) + ']'
+
+
+def _format_wake_failure_reasons(reasons, *, timeout=CHECK_ADAPTER_TIMEOUT_SEC):
+    resp = _invoke_core_adapter(
+        {
+            'op': 'wake_format_reasons',
+            'reasons': [str(r) for r in reasons],
+            'limit': CHECK_WAKE_REASON_LOG_LIMIT,
+        },
+        op='wake_format_reasons',
+        timeout=timeout,
+    )
+    return _adapter_require_str(resp.get('formatted'), 'wake_format_reasons.formatted')
 
 
 def run_wake_pass(
@@ -3842,7 +3133,6 @@ def run_wake_pass(
     failed_ids_out=None,
     delivery_enabled=True,
     failure_reasons_out=None,
-    engine='python',
 ):
     """1 回の wake パスを実行する。
     (1) I/O ループ前に回収 (claim 済み・終了済みの needs_wake=0) を無条件に一括 UPDATE。
@@ -3854,7 +3144,6 @@ def run_wake_pass(
     pass_real_deadline = time.monotonic() + pass_budget_pos
     # 番兵 ID は失敗計上の内部表現であり、通常の check task ID として skip させない。
     skip = set(skip_task_ids or ()) - {'__wake_prepare__', '__wake_evaluate_pass__'}
-    _validate_core_engine_arg(engine)
 
     def _wake_rem_sec():
         return min(pass_deadline - mono_fn(), pass_real_deadline - time.monotonic())
@@ -3865,339 +3154,180 @@ def run_wake_pass(
             return 0
         return min(max(0, int(busy_timeout_ms)), int(rem * 1000))
 
-    if engine == 'rust':
-        rows_payload = []
+    rows_payload = []
 
-        def _run_local_recovery(conn):
-            conn.execute(
-                '''UPDATE check_tasks
-                   SET needs_wake = 0
-                   WHERE needs_wake = 1
-                     AND NOT EXISTS (
-                         SELECT 1 FROM tasks
-                         WHERE tasks.id = check_tasks.task_id
-                           AND tasks.lane = 'todo'
-                           AND tasks.pane = ''
-                           AND tasks.run = ''
-                     )'''
-            )
+    def _run_local_recovery(conn):
+        conn.execute(
+            '''UPDATE check_tasks
+               SET needs_wake = 0
+               WHERE needs_wake = 1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM tasks
+                     WHERE tasks.id = check_tasks.task_id
+                       AND tasks.lane = 'todo'
+                       AND tasks.pane = ''
+                       AND tasks.run = ''
+                 )'''
+        )
 
-        if not delivery_enabled:
-            try:
-                with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
-                    connection.execute('BEGIN IMMEDIATE')
-                    _run_local_recovery(connection)
-            except sqlite3.Error as db_error:
-                if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                    return set(), True, 0
-                raise
-            return set(), False, 0
-
-        local_recovery_done = False
-        failed_ids = set()
+    if not delivery_enabled:
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                raw_rows = connection.execute(
-                    '''SELECT ct.task_id, ct.check_name, ct.kind, ct.dedup_key, ct.skill,
-                              ct.needs_wake, ct.notified_at, ct.last_wake_attempt_at, ct.created_at,
-                              t.lane AS task_lane, t.pane AS task_pane, t.run AS task_run
-                       FROM check_tasks ct
-                       LEFT JOIN tasks t ON t.id = ct.task_id
-                       WHERE ct.needs_wake = 1'''
-                ).fetchall()
-                for row in raw_rows:
-                    task_obj = None
-                    if row['task_lane'] is not None:
-                        task_obj = {
-                            'lane': row['task_lane'],
-                            'pane': row['task_pane'],
-                            'run': row['task_run'],
-                        }
-                    rows_payload.append({
-                        'task_id': row['task_id'],
-                        'check_name': row['check_name'],
-                        'kind': row['kind'],
-                        'dedup_key': row['dedup_key'],
-                        'skill': row['skill'],
-                        'needs_wake': int(row['needs_wake']),
-                        'notified_at': row['notified_at'],
-                        'last_wake_attempt_at': row['last_wake_attempt_at'],
-                        'created_at': row['created_at'],
-                        'task': task_obj,
-                    })
-                eligible_ids = {
-                    r['task_id']
-                    for r in rows_payload
-                    if r['needs_wake']
-                    and r['task_id'] not in skip
-                    and r['task'] is not None
-                    and r['task']['lane'] == 'todo'
-                    and r['task']['pane'] == ''
-                    and r['task']['run'] == ''
-                }
-                budget_exhausted_on_prepare = False
-                failed_ids = set()
-                try:
-                    prep_rem = _wake_rem_sec()
-                    if prep_rem <= 0:
-                        _run_local_recovery(connection)
-                        local_recovery_done = True
-                        budget_exhausted_on_prepare = True
-                    if not local_recovery_done:
-                        try:
-                            prep = _invoke_core_adapter(
-                                {
-                                    'op': 'wake_prepare',
-                                    'rows': rows_payload,
-                                    'skip_task_ids': list(skip),
-                                    'delivery_enabled': bool(delivery_enabled),
-                                },
-                                op='wake_prepare',
-                                timeout=prep_rem,
-                            )
-                        except CoreAdapterTimeoutError:
-                            # 起動時に十分な予算があった timeout はアダプタの異常として
-                            # 失敗に計上する。数 ms しか残っていない終了時 wake だけを
-                            # 予算不足として扱い、偽陽性を避ける。
-                            if prep_rem <= CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC:
-                                _run_local_recovery(connection)
-                                local_recovery_done = True
-                                budget_exhausted_on_prepare = True
-                            else:
-                                raise
-                    if not local_recovery_done:
-                        recovery_obj = _adapter_require_dict(prep.get('recovery'), 'wake_prepare.recovery')
-                        recovery_ids = _adapter_require_list(recovery_obj.get('task_ids'), 'wake_prepare.recovery.task_ids')
-                        for idx, tid in enumerate(recovery_ids):
-                            _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
-                        candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
-                        seen_candidate_ids = set()
-                        for idx, cand in enumerate(candidates):
-                            cand_ctx = f'wake_prepare.candidates[{idx}]'
-                            _adapter_require_dict(cand, cand_ctx)
-                            tid = _adapter_require_str(cand.get('task_id'), f'{cand_ctx}.task_id')
-                            if tid in seen_candidate_ids:
-                                raise CoreAdapterError(f'{cand_ctx}.task_id duplicate: {tid!r}')
-                            if tid not in eligible_ids:
-                                raise CoreAdapterError(f'{cand_ctx}.task_id is not eligible: {tid!r}')
-                            seen_candidate_ids.add(tid)
-                            _adapter_require_str(cand.get('check_name'), f'{cand_ctx}.check_name')
-                            _adapter_require_str(cand.get('kind'), f'{cand_ctx}.kind')
-                            _adapter_require_str(
-                                _adapter_require_key(cand, 'dedup_key', cand_ctx),
-                                f'{cand_ctx}.dedup_key',
-                            )
-                            _adapter_require_str(cand.get('skill'), f'{cand_ctx}.skill')
-                            _adapter_require_str(cand.get('created_at'), f'{cand_ctx}.created_at')
-                            last_attempt = _adapter_require_key(cand, 'last_wake_attempt_at', cand_ctx)
-                            if last_attempt is not None:
-                                _adapter_require_str(last_attempt, f'{cand_ctx}.last_wake_attempt_at')
-                except CoreAdapterError as adapter_error:
-                    # 失敗の記録を recovery より先に行い、recovery 中の sqlite 競合で
-                    # 早期 return しても計上と理由を落とさない。
-                    if failure_reasons_out is not None:
-                        failure_reasons_out.append(f'wake_prepare: {adapter_error}')
-                    # wake_prepare が失敗したら配送は 1 件も試行していない。
-                    # wake_evaluate_pass と同じ番兵でパス失敗を failed_ids にも残し、
-                    # 呼び出し側の wake_failed 集計から監視できるようにする。
-                    failed_ids = {'__wake_prepare__'}
-                    if failed_ids_out is not None:
-                        failed_ids_out.update(failed_ids)
-                    if not local_recovery_done:
-                        _run_local_recovery(connection)
-                        local_recovery_done = True
-                    return failed_ids, True, 0
-
-                if not local_recovery_done:
-                    for tid in recovery_ids:
-                        connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
+                _run_local_recovery(connection)
         except sqlite3.Error as db_error:
             if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                return failed_ids, True, 0
+                return set(), True, 0
             raise
+        return set(), False, 0
 
-        if budget_exhausted_on_prepare:
-            return set(), bool(eligible_ids), 0
-
-        outcomes = []
-        delivery_failed_ids = set()
-        delivery_reasons = []
-        consecutive_failures = 0
-        attempted = 0
-        loop_truncated = False
-        run_id_box = [wake_run_id or os.environ.get('CUE_WAKE_RUN_ID') or None]
-        inbox_bin = run_inbox_bin or default_run_inbox_bin()
-
-        for candidate in candidates:
-            remaining = _wake_rem_sec()
-            if remaining < item_timeout or remaining <= 0:
-                loop_truncated = True
-                outcome_rem = remaining if remaining < item_timeout else (item_timeout - 1e-9)
-                outcomes.append({
-                    'task_id': candidate['task_id'],
-                    'delivered': False,
-                    'attempt_at': None,
-                    'remaining_budget_sec': float(outcome_rem),
-                })
-                break
-            attempted += 1
-            attempt_iso = now_iso_fn()
-            if deliver_fn is not None:
-                delivered = deliver_fn(candidate, item_timeout)
-                if isinstance(delivered, tuple):
-                    ok = bool(delivered[0])
-                    reason = str(delivered[1]) if len(delivered) > 1 and delivered[1] is not None else ''
-                else:
-                    ok = bool(delivered)
-                    reason = '' if ok else 'deliver_fn returned false'
-            else:
-                ok, reason = _deliver_wake_run_inbox(
-                    candidate, run_inbox_bin=inbox_bin, run_id_box=run_id_box,
-                    timeout=min(item_timeout, max(0.0, _wake_rem_sec())), mono_fn=mono_fn, engine='rust',
-                )
-            outcomes.append({
-                'task_id': candidate['task_id'],
-                'delivered': bool(ok),
-                'attempt_at': attempt_iso,
-                'remaining_budget_sec': float(remaining),
-            })
-            if ok:
-                consecutive_failures = 0
-            else:
-                reason_line = f"{candidate['task_id']}: {reason or 'unknown failure reason'}"
-                delivery_failed_ids.add(candidate['task_id'])
-                delivery_reasons.append(reason_line)
-                if failed_ids_out is not None:
-                    failed_ids_out.add(candidate['task_id'])
-                if failure_reasons_out is not None:
-                    failure_reasons_out.append(reason_line)
-                consecutive_failures += 1
-            # 配送 attempt ごとに即時永続化し、後続の wake_evaluate_pass 失敗でも記録を失わない
-            try:
-                with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
-                    connection.execute('BEGIN IMMEDIATE')
-                    if ok:
-                        connection.execute(
-                            'UPDATE check_tasks SET needs_wake=0, notified_at=?, last_wake_attempt_at=? WHERE task_id=?',
-                            (attempt_iso, attempt_iso, candidate['task_id']),
-                        )
-                    else:
-                        connection.execute(
-                            'UPDATE check_tasks SET last_wake_attempt_at=? WHERE task_id=?',
-                            (attempt_iso, candidate['task_id']),
-                        )
-            except sqlite3.Error as db_error:
-                if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                    return delivery_failed_ids, True, attempted
-                raise
-            if consecutive_failures >= cb_limit:
-                break
-
-        eval_rem = _wake_rem_sec()
-        if eval_rem <= 0:
-            return set(delivery_failed_ids), loop_truncated, attempted
-
-        try:
-            decision = _invoke_core_adapter(
-                {
-                    'op': 'wake_evaluate_pass',
-                    'candidates': candidates,
-                    'outcomes': outcomes,
-                    'item_timeout_sec': float(item_timeout),
-                    'cb_limit': int(cb_limit),
-                },
-                op='wake_evaluate_pass',
-                timeout=eval_rem,
-            )
-            raw_failed_ids = _adapter_require_list(decision.get('failed_task_ids'), 'wake_evaluate_pass.failed_task_ids')
-            for idx, tid in enumerate(raw_failed_ids):
-                _adapter_require_str(tid, f'wake_evaluate_pass.failed_task_ids[{idx}]')
-            truncated = _adapter_require_bool(decision.get('truncated'), 'wake_evaluate_pass.truncated')
-            attempted_count = _adapter_require_int(decision.get('attempted_count'), 'wake_evaluate_pass.attempted_count', min_value=0, max_value=SQLITE_INT64_MAX)
-        except CoreAdapterTimeoutError as adapter_error:
-            if _wake_rem_sec() <= 0:
-                return set(delivery_failed_ids), loop_truncated, attempted
-            failed_ids = set(delivery_failed_ids)
-            if not failed_ids:
-                failed_ids = {'__wake_evaluate_pass__'}
-                if failed_ids_out is not None:
-                    failed_ids_out.update(failed_ids)
-            if failure_reasons_out is not None:
-                failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
-            return failed_ids, True, attempted
-        except CoreAdapterError as adapter_error:
-            failed_ids = set(delivery_failed_ids)
-            if not failed_ids:
-                failed_ids = {'__wake_evaluate_pass__'}
-                if failed_ids_out is not None:
-                    failed_ids_out.update(failed_ids)
-            if failure_reasons_out is not None:
-                failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
-            return failed_ids, True, attempted
-
-        failed_ids = set(raw_failed_ids)
-        if failed_ids_out is not None:
-            failed_ids_out.update(failed_ids)
-
-        return failed_ids, truncated, attempted_count
-
-    # 回収 (wake I/O ループの前に無条件で実行。notified_at は NULL のまま維持)
+    local_recovery_done = False
+    failed_ids = set()
     try:
         with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
             connection.execute('BEGIN IMMEDIATE')
-            connection.execute(
-                '''UPDATE check_tasks
-                   SET needs_wake = 0
-                   WHERE needs_wake = 1
-                     AND NOT EXISTS (
-                         SELECT 1 FROM tasks
-                         WHERE tasks.id = check_tasks.task_id
-                           AND tasks.lane = 'todo'
-                           AND tasks.pane = ''
-                           AND tasks.run = ''
-                     )'''
-            )
+            raw_rows = connection.execute(
+                '''SELECT ct.task_id, ct.check_name, ct.kind, ct.dedup_key, ct.skill,
+                          ct.needs_wake, ct.notified_at, ct.last_wake_attempt_at, ct.created_at,
+                          t.lane AS task_lane, t.pane AS task_pane, t.run AS task_run
+                   FROM check_tasks ct
+                   LEFT JOIN tasks t ON t.id = ct.task_id
+                   WHERE ct.needs_wake = 1'''
+            ).fetchall()
+            for row in raw_rows:
+                task_obj = None
+                if row['task_lane'] is not None:
+                    task_obj = {
+                        'lane': row['task_lane'],
+                        'pane': row['task_pane'],
+                        'run': row['task_run'],
+                    }
+                rows_payload.append({
+                    'task_id': row['task_id'],
+                    'check_name': row['check_name'],
+                    'kind': row['kind'],
+                    'dedup_key': row['dedup_key'],
+                    'skill': row['skill'],
+                    'needs_wake': int(row['needs_wake']),
+                    'notified_at': row['notified_at'],
+                    'last_wake_attempt_at': row['last_wake_attempt_at'],
+                    'created_at': row['created_at'],
+                    'task': task_obj,
+                })
+            eligible_ids = {
+                r['task_id']
+                for r in rows_payload
+                if r['needs_wake']
+                and r['task_id'] not in skip
+                and r['task'] is not None
+                and r['task']['lane'] == 'todo'
+                and r['task']['pane'] == ''
+                and r['task']['run'] == ''
+            }
+            budget_exhausted_on_prepare = False
+            failed_ids = set()
+            try:
+                prep_rem = _wake_rem_sec()
+                if prep_rem <= 0:
+                    _run_local_recovery(connection)
+                    local_recovery_done = True
+                    budget_exhausted_on_prepare = True
+                if not local_recovery_done:
+                    try:
+                        prep = _invoke_core_adapter(
+                            {
+                                'op': 'wake_prepare',
+                                'rows': rows_payload,
+                                'skip_task_ids': list(skip),
+                                'delivery_enabled': bool(delivery_enabled),
+                            },
+                            op='wake_prepare',
+                            timeout=prep_rem,
+                        )
+                    except CoreAdapterTimeoutError:
+                        # 起動時に十分な予算があった timeout はアダプタの異常として
+                        # 失敗に計上する。数 ms しか残っていない終了時 wake だけを
+                        # 予算不足として扱い、偽陽性を避ける。
+                        if prep_rem <= CHECK_WAKE_PREPARE_MIN_LAUNCH_SEC:
+                            _run_local_recovery(connection)
+                            local_recovery_done = True
+                            budget_exhausted_on_prepare = True
+                        else:
+                            raise
+                if not local_recovery_done:
+                    recovery_obj = _adapter_require_dict(prep.get('recovery'), 'wake_prepare.recovery')
+                    recovery_ids = _adapter_require_list(recovery_obj.get('task_ids'), 'wake_prepare.recovery.task_ids')
+                    for idx, tid in enumerate(recovery_ids):
+                        _adapter_require_str(tid, f'wake_prepare.recovery.task_ids[{idx}]')
+                    candidates = _adapter_require_list(prep.get('candidates'), 'wake_prepare.candidates')
+                    seen_candidate_ids = set()
+                    for idx, cand in enumerate(candidates):
+                        cand_ctx = f'wake_prepare.candidates[{idx}]'
+                        _adapter_require_dict(cand, cand_ctx)
+                        tid = _adapter_require_str(cand.get('task_id'), f'{cand_ctx}.task_id')
+                        if tid in seen_candidate_ids:
+                            raise CoreAdapterError(f'{cand_ctx}.task_id duplicate: {tid!r}')
+                        if tid not in eligible_ids:
+                            raise CoreAdapterError(f'{cand_ctx}.task_id is not eligible: {tid!r}')
+                        seen_candidate_ids.add(tid)
+                        _adapter_require_str(cand.get('check_name'), f'{cand_ctx}.check_name')
+                        _adapter_require_str(cand.get('kind'), f'{cand_ctx}.kind')
+                        _adapter_require_str(
+                            _adapter_require_key(cand, 'dedup_key', cand_ctx),
+                            f'{cand_ctx}.dedup_key',
+                        )
+                        _adapter_require_str(cand.get('skill'), f'{cand_ctx}.skill')
+                        _adapter_require_str(cand.get('created_at'), f'{cand_ctx}.created_at')
+                        last_attempt = _adapter_require_key(cand, 'last_wake_attempt_at', cand_ctx)
+                        if last_attempt is not None:
+                            _adapter_require_str(last_attempt, f'{cand_ctx}.last_wake_attempt_at')
+            except CoreAdapterError as adapter_error:
+                # 失敗の記録を recovery より先に行い、recovery 中の sqlite 競合で
+                # 早期 return しても計上と理由を落とさない。
+                if failure_reasons_out is not None:
+                    failure_reasons_out.append(f'wake_prepare: {adapter_error}')
+                # wake_prepare が失敗したら配送は 1 件も試行していない。
+                # wake_evaluate_pass と同じ番兵でパス失敗を failed_ids にも残し、
+                # 呼び出し側の wake_failed 集計から監視できるようにする。
+                failed_ids = {'__wake_prepare__'}
+                if failed_ids_out is not None:
+                    failed_ids_out.update(failed_ids)
+                if not local_recovery_done:
+                    _run_local_recovery(connection)
+                    local_recovery_done = True
+                return failed_ids, True, 0
 
-        if not delivery_enabled:
-            # 配送を無効化しても回収 (claim 済み・終了済みの needs_wake=0) は維持する。
-            return set(), False, 0
-
-        # 候補取得 (I/O 中はトランザクションを保持しない)
-        with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
-            candidates = [
-                dict(row)
-                for row in connection.execute(
-                    '''SELECT ct.task_id, ct.check_name, ct.kind, ct.dedup_key, ct.skill,
-                              ct.created_at, ct.last_wake_attempt_at
-                       FROM check_tasks ct
-                       JOIN tasks t ON t.id = ct.task_id
-                       WHERE ct.needs_wake = 1
-                         AND t.lane = 'todo'
-                         AND t.pane = ''
-                         AND t.run = ''
-                       ORDER BY COALESCE(ct.last_wake_attempt_at, ct.created_at) ASC,
-                                CASE WHEN ct.kind = 'fault' THEN 0 ELSE 1 END ASC,
-                                ct.task_id ASC'''
-                )
-            ]
+            if not local_recovery_done:
+                for tid in recovery_ids:
+                    connection.execute('UPDATE check_tasks SET needs_wake = 0 WHERE task_id = ?', (tid,))
     except sqlite3.Error as db_error:
         if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-            return set(), True, 0
+            return failed_ids, True, 0
         raise
 
-    candidates = [item for item in candidates if item['task_id'] not in skip]
-    failed_ids = set()
-    truncated = False
+    if budget_exhausted_on_prepare:
+        return set(), bool(eligible_ids), 0
+
+    outcomes = []
+    delivery_failed_ids = set()
+    delivery_reasons = []
     consecutive_failures = 0
     attempted = 0
+    loop_truncated = False
     run_id_box = [wake_run_id or os.environ.get('CUE_WAKE_RUN_ID') or None]
     inbox_bin = run_inbox_bin or default_run_inbox_bin()
 
     for candidate in candidates:
-        remaining = pass_deadline - mono_fn()
-        if remaining < item_timeout:
-            truncated = True
+        remaining = _wake_rem_sec()
+        if remaining < item_timeout or remaining <= 0:
+            loop_truncated = True
+            outcome_rem = remaining if remaining < item_timeout else (item_timeout - 1e-9)
+            outcomes.append({
+                'task_id': candidate['task_id'],
+                'delivered': False,
+                'attempt_at': None,
+                'remaining_budget_sec': float(outcome_rem),
+            })
             break
         attempted += 1
         attempt_iso = now_iso_fn()
@@ -4211,19 +3341,27 @@ def run_wake_pass(
                 reason = '' if ok else 'deliver_fn returned false'
         else:
             ok, reason = _deliver_wake_run_inbox(
-                candidate, run_inbox_bin=inbox_bin, run_id_box=run_id_box, timeout=item_timeout, mono_fn=mono_fn,
+                candidate, run_inbox_bin=inbox_bin, run_id_box=run_id_box,
+                timeout=min(item_timeout, max(0.0, _wake_rem_sec())), mono_fn=mono_fn,
             )
+        outcomes.append({
+            'task_id': candidate['task_id'],
+            'delivered': bool(ok),
+            'attempt_at': attempt_iso,
+            'remaining_budget_sec': float(remaining),
+        })
         if ok:
             consecutive_failures = 0
         else:
-            failed_ids.add(candidate['task_id'])
+            reason_line = f"{candidate['task_id']}: {reason or 'unknown failure reason'}"
+            delivery_failed_ids.add(candidate['task_id'])
+            delivery_reasons.append(reason_line)
             if failed_ids_out is not None:
                 failed_ids_out.add(candidate['task_id'])
             if failure_reasons_out is not None:
-                failure_reasons_out.append(
-                    f"{candidate['task_id']}: {reason or 'unknown failure reason'}"
-                )
+                failure_reasons_out.append(reason_line)
             consecutive_failures += 1
+        # 配送 attempt ごとに即時永続化し、後続の wake_evaluate_pass 失敗でも記録を失わない
         try:
             with _check_db(db_path, busy_timeout_ms=_wake_db_busy_ms()) as connection:
                 connection.execute('BEGIN IMMEDIATE')
@@ -4239,19 +3377,64 @@ def run_wake_pass(
                     )
         except sqlite3.Error as db_error:
             if stop_on_db_contention and _is_sqlite_retryable_contention(db_error):
-                return failed_ids, True, attempted
+                return delivery_failed_ids, True, attempted
             raise
         if consecutive_failures >= cb_limit:
             break
 
-    return failed_ids, truncated, attempted
+    eval_rem = _wake_rem_sec()
+    if eval_rem <= 0:
+        return set(delivery_failed_ids), loop_truncated, attempted
+
+    try:
+        decision = _invoke_core_adapter(
+            {
+                'op': 'wake_evaluate_pass',
+                'candidates': candidates,
+                'outcomes': outcomes,
+                'item_timeout_sec': float(item_timeout),
+                'cb_limit': int(cb_limit),
+            },
+            op='wake_evaluate_pass',
+            timeout=eval_rem,
+        )
+        raw_failed_ids = _adapter_require_list(decision.get('failed_task_ids'), 'wake_evaluate_pass.failed_task_ids')
+        for idx, tid in enumerate(raw_failed_ids):
+            _adapter_require_str(tid, f'wake_evaluate_pass.failed_task_ids[{idx}]')
+        truncated = _adapter_require_bool(decision.get('truncated'), 'wake_evaluate_pass.truncated')
+        attempted_count = _adapter_require_int(decision.get('attempted_count'), 'wake_evaluate_pass.attempted_count', min_value=0, max_value=SQLITE_INT64_MAX)
+    except CoreAdapterTimeoutError as adapter_error:
+        if _wake_rem_sec() <= 0:
+            return set(delivery_failed_ids), loop_truncated, attempted
+        failed_ids = set(delivery_failed_ids)
+        if not failed_ids:
+            failed_ids = {'__wake_evaluate_pass__'}
+            if failed_ids_out is not None:
+                failed_ids_out.update(failed_ids)
+        if failure_reasons_out is not None:
+            failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
+        return failed_ids, True, attempted
+    except CoreAdapterError as adapter_error:
+        failed_ids = set(delivery_failed_ids)
+        if not failed_ids:
+            failed_ids = {'__wake_evaluate_pass__'}
+            if failed_ids_out is not None:
+                failed_ids_out.update(failed_ids)
+        if failure_reasons_out is not None:
+            failure_reasons_out.append(f'wake_evaluate_pass: {adapter_error}')
+        return failed_ids, True, attempted
+
+    failed_ids = set(raw_failed_ids)
+    if failed_ids_out is not None:
+        failed_ids_out.update(failed_ids)
+
+    return failed_ids, truncated, attempted_count
 
 
 def _commit_check_run_with_retry(
     db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
     *, exit_code, raw_stdout, raw_stderr, timed_out, aborted,
     retry_deadline, mono_fn, busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
-    c3_engine='python', c4_c8_engine='python',
 ):
     """SQLite の一時的な書き込み競合 (locked / busy) に対し、command を再実行せず残り budget 内で commit を再試行する。
     rem <= 0 では commit を試行しない (初回を含む)。各試行の busy timeout は残り時間で clamp する。
@@ -4272,19 +3455,13 @@ def _commit_check_run_with_retry(
             )
         attempt_busy_ms = min(max(0, int(busy_timeout_ms)), max(0, int(rem * 1000))) if rem > 0 else 0
         try:
-            commit_kwargs = {'busy_timeout_ms': attempt_busy_ms}
-            if c3_engine != 'python':
-                commit_kwargs['c3_engine'] = c3_engine
-            if c4_c8_engine != 'python':
-                commit_kwargs['c4_c8_engine'] = c4_c8_engine
-            if c3_engine != 'python' or c4_c8_engine != 'python':
-                commit_kwargs['deadline'] = retry_deadline
-                commit_kwargs['mono_fn'] = mono_fn
             return commit_check_run(
                 db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_iso,
                 exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
                 timed_out=timed_out, aborted=aborted,
-                **commit_kwargs,
+                busy_timeout_ms=attempt_busy_ms,
+                deadline=retry_deadline,
+                mono_fn=mono_fn,
             )
         except sqlite3.Error as db_error:
             if not _is_sqlite_retryable_contention(db_error):
@@ -4383,7 +3560,6 @@ def prune_check_history(
     db_path, current_tick_id, cutoff_iso, *,
     batch_size=CHECK_PRUNE_BATCH, deadline=None, mono_fn=time.monotonic,
     busy_timeout_ms=CHECK_COMMIT_BUSY_TIMEOUT_MS,
-    engine='python',
 ):
     """30 日を超えた check_runs / check_run_events / check_ticks を小さいバッチに分けて削除する。
     deadline が指定されている場合は残り budget 内のバッチのみ実行し、DB 待ちも残り budget 内に抑え、
@@ -4391,7 +3567,6 @@ def prune_check_history(
 
     runs / ticks の予算は _PruneBudget が明示的な配分 (全体 deadline、フェーズ上限、
     finalize reserve) に従って決める。"""
-    _validate_core_engine_arg(engine)
     budget = _PruneBudget(deadline, mono_fn)
     runs_deadline = budget.runs_deadline
 
@@ -4420,49 +3595,40 @@ def prune_check_history(
         try:
             with _check_db(db_path, busy_timeout_ms=batch_busy_ms) as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                if engine == 'rust':
-                    runs_snapshot = [
-                        {'id': row['id'], 'tick_id': row['tick_id'], 'started_at': row['started_at']}
-                        for row in connection.execute(
-                            'SELECT id, tick_id, started_at FROM check_runs WHERE started_at < ? ORDER BY id LIMIT ?',
-                            (cutoff_iso, batch_size),
-                        )
-                    ]
-                    rem = budget.remaining(runs_deadline, mono_fn)
-                    if rem is not None and rem <= 0:
+                runs_snapshot = [
+                    {'id': row['id'], 'tick_id': row['tick_id'], 'started_at': row['started_at']}
+                    for row in connection.execute(
+                        'SELECT id, tick_id, started_at FROM check_runs WHERE started_at < ? ORDER BY id LIMIT ?',
+                        (cutoff_iso, batch_size),
+                    )
+                ]
+                rem = budget.remaining(runs_deadline, mono_fn)
+                if rem is not None and rem <= 0:
+                    return False
+                try:
+                    resp = _invoke_core_adapter(
+                        {
+                            'op': 'select_prune_targets',
+                            'cutoff_at': cutoff_iso,
+                            'current_tick_id': int(current_tick_id),
+                            'batch_size': int(batch_size),
+                            'runs': runs_snapshot,
+                            'ticks': [],
+                        },
+                        op='select_prune_targets',
+                        timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
+                    )
+                except CoreAdapterTimeoutError:
+                    if runs_deadline is not None and budget.remaining(runs_deadline, mono_fn) <= 0:
                         return False
-                    try:
-                        resp = _invoke_core_adapter(
-                            {
-                                'op': 'select_prune_targets',
-                                'cutoff_at': cutoff_iso,
-                                'current_tick_id': int(current_tick_id),
-                                'batch_size': int(batch_size),
-                                'runs': runs_snapshot,
-                                'ticks': [],
-                            },
-                            op='select_prune_targets',
-                            timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
-                        )
-                    except CoreAdapterTimeoutError:
-                        if runs_deadline is not None and budget.remaining(runs_deadline, mono_fn) <= 0:
-                            return False
-                        raise
-                    raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
-                    run_ids = _validate_prune_ids(raw_run_ids, {row['id'] for row in runs_snapshot}, 'run_ids')
-                    if runs_snapshot and not run_ids:
-                        raise CoreAdapterError('select_prune_targets returned empty run_ids for non-empty snapshot')
-                    rem_after = budget.remaining(runs_deadline, mono_fn)
-                    if rem_after is not None and rem_after <= 0:
-                        return False
-                else:
-                    run_ids = [
-                        row['id']
-                        for row in connection.execute(
-                            'SELECT id FROM check_runs WHERE started_at < ? ORDER BY id LIMIT ?',
-                            (cutoff_iso, batch_size),
-                        )
-                    ]
+                    raise
+                raw_run_ids = _adapter_require_list(resp.get('run_ids'), 'select_prune_targets.run_ids')
+                run_ids = _validate_prune_ids(raw_run_ids, {row['id'] for row in runs_snapshot}, 'run_ids')
+                if runs_snapshot and not run_ids:
+                    raise CoreAdapterError('select_prune_targets returned empty run_ids for non-empty snapshot')
+                rem_after = budget.remaining(runs_deadline, mono_fn)
+                if rem_after is not None and rem_after <= 0:
+                    return False
                 if not run_ids:
                     break
                 marks = ','.join('?' * len(run_ids))
@@ -4481,58 +3647,45 @@ def prune_check_history(
         try:
             with _check_db(db_path, busy_timeout_ms=batch_busy_ms) as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                if engine == 'rust':
-                    ticks_snapshot = [
-                        {'id': row['id'], 'started_at': row['started_at'], 'has_runs': False}
-                        for row in connection.execute(
-                            '''SELECT ct.id, ct.started_at
-                               FROM check_ticks ct
-                               WHERE ct.started_at < ?
-                                 AND ct.id != ?
-                                 AND NOT EXISTS (SELECT 1 FROM check_runs cr WHERE cr.tick_id = ct.id)
-                               ORDER BY ct.id LIMIT ?''',
-                            (cutoff_iso, current_tick_id, batch_size),
-                        )
-                    ]
-                    rem = budget.remaining(ticks_deadline, mono_fn)
-                    if rem is not None and rem <= 0:
+                ticks_snapshot = [
+                    {'id': row['id'], 'started_at': row['started_at'], 'has_runs': False}
+                    for row in connection.execute(
+                        '''SELECT ct.id, ct.started_at
+                           FROM check_ticks ct
+                           WHERE ct.started_at < ?
+                             AND ct.id != ?
+                             AND NOT EXISTS (SELECT 1 FROM check_runs cr WHERE cr.tick_id = ct.id)
+                           ORDER BY ct.id LIMIT ?''',
+                        (cutoff_iso, current_tick_id, batch_size),
+                    )
+                ]
+                rem = budget.remaining(ticks_deadline, mono_fn)
+                if rem is not None and rem <= 0:
+                    return False
+                try:
+                    resp = _invoke_core_adapter(
+                        {
+                            'op': 'select_prune_targets',
+                            'cutoff_at': cutoff_iso,
+                            'current_tick_id': int(current_tick_id),
+                            'batch_size': int(batch_size),
+                            'runs': [],
+                            'ticks': ticks_snapshot,
+                        },
+                        op='select_prune_targets',
+                        timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
+                    )
+                except CoreAdapterTimeoutError:
+                    if ticks_deadline is not None and budget.remaining(ticks_deadline, mono_fn) <= 0:
                         return False
-                    try:
-                        resp = _invoke_core_adapter(
-                            {
-                                'op': 'select_prune_targets',
-                                'cutoff_at': cutoff_iso,
-                                'current_tick_id': int(current_tick_id),
-                                'batch_size': int(batch_size),
-                                'runs': [],
-                                'ticks': ticks_snapshot,
-                            },
-                            op='select_prune_targets',
-                            timeout=CHECK_ADAPTER_TIMEOUT_SEC if rem is None else rem,
-                        )
-                    except CoreAdapterTimeoutError:
-                        if ticks_deadline is not None and budget.remaining(ticks_deadline, mono_fn) <= 0:
-                            return False
-                        raise
-                    raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
-                    tick_ids = _validate_prune_ids(raw_tick_ids, {row['id'] for row in ticks_snapshot}, 'tick_ids')
-                    if ticks_snapshot and not tick_ids:
-                        raise CoreAdapterError('select_prune_targets returned empty tick_ids for non-empty snapshot')
-                    rem_after = budget.remaining(ticks_deadline, mono_fn)
-                    if rem_after is not None and rem_after <= 0:
-                        return False
-                else:
-                    tick_ids = [
-                        row['id']
-                        for row in connection.execute(
-                            '''SELECT id FROM check_ticks
-                               WHERE started_at < ?
-                                 AND id != ?
-                                 AND NOT EXISTS (SELECT 1 FROM check_runs WHERE check_runs.tick_id = check_ticks.id)
-                               ORDER BY id LIMIT ?''',
-                            (cutoff_iso, current_tick_id, batch_size),
-                        )
-                    ]
+                    raise
+                raw_tick_ids = _adapter_require_list(resp.get('tick_ids'), 'select_prune_targets.tick_ids')
+                tick_ids = _validate_prune_ids(raw_tick_ids, {row['id'] for row in ticks_snapshot}, 'tick_ids')
+                if ticks_snapshot and not tick_ids:
+                    raise CoreAdapterError('select_prune_targets returned empty tick_ids for non-empty snapshot')
+                rem_after = budget.remaining(ticks_deadline, mono_fn)
+                if rem_after is not None and rem_after <= 0:
+                    return False
                 if not tick_ids:
                     break
                 marks = ','.join('?' * len(tick_ids))
@@ -4624,15 +3777,12 @@ def run_check_tick(
         all_failed = set()
         wake_failure_reasons = []
         any_wake_truncated = False
-        engine_cfg = load_core_engine_config(config_path)
-
-        def _finalize_tick(status, exit_code, checks_deferred_val, *, error_msg=None, end_wake_skipped=False, c12_engine=None):
+        def _finalize_tick(status, exit_code, checks_deferred_val, *, error_msg=None, end_wake_skipped=False, local_finalize=False):
             nonlocal any_wake_truncated
             finished_iso = now_iso_fn()
             finalize_rem = tick_deadline - mono_fn()
             finalize_real_deadline = time.monotonic() + max(0.0, finalize_rem)
             finalize_busy_ms = min(CHECK_COMMIT_BUSY_TIMEOUT_MS, max(0, int(finalize_rem * 1000)))
-            use_c12 = engine_cfg['c12'] if c12_engine is None else c12_engine
             unnotified = None
             result_status = status
             result_exit_code = exit_code
@@ -4657,7 +3807,7 @@ def run_check_tick(
                 if result_error is None:
                     result_error = str(db_err)
 
-            if use_c12 == 'rust':
+            if not local_finalize:
                 pending_resp = None
                 try:
                     with _check_db(db_path, busy_timeout_ms=finalize_busy_ms) as connection:
@@ -4814,21 +3964,21 @@ def run_check_tick(
                 any_wake_truncated = True
 
             if all_failed or (wake_enabled and any_wake_truncated):
-                if engine_cfg['c11'] == 'rust':
+                if local_finalize:
+                    formatted_reasons = _format_wake_failure_reasons_local(wake_failure_reasons)
+                else:
                     fmt_rem = _finalize_rem_sec()
                     if fmt_rem <= 0:
-                        formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
+                        formatted_reasons = _format_wake_failure_reasons_local(wake_failure_reasons)
                     else:
                         try:
-                            formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons, engine='rust', timeout=fmt_rem)
+                            formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons, timeout=fmt_rem)
                         except CoreAdapterError as adapter_error:
                             if _is_finalize_budget_timeout(adapter_error):
-                                formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
+                                formatted_reasons = _format_wake_failure_reasons_local(wake_failure_reasons)
                             else:
                                 combined_reasons = [*wake_failure_reasons, f'wake_format_reasons failed: {adapter_error}']
-                                formatted_reasons = ' reasons=[' + '; '.join(_sanitize_wake_failure_reason(r) for r in combined_reasons) + ']'
-                else:
-                    formatted_reasons = _format_wake_failure_reasons(wake_failure_reasons)
+                                formatted_reasons = _format_wake_failure_reasons_local(combined_reasons)
                 print(
                     f'warning: check tick wake issue (wake_failed={len(all_failed)}, truncated={any_wake_truncated}, unnotified={unnotified})'
                     f'{formatted_reasons}',
@@ -4842,7 +3992,6 @@ def run_check_tick(
 
         # (3) tick 開始時 wake (config 検査より前に行う)
         try:
-            start_wake_kwargs = {'engine': 'rust'} if engine_cfg['c11'] == 'rust' else {}
             start_failed, start_truncated, _ = run_wake_pass(
                 db_path, now_iso_fn=now_iso_fn, mono_fn=mono_fn,
                 run_inbox_bin=run_inbox_bin, wake_run_id=wake_run_id,
@@ -4852,7 +4001,6 @@ def run_check_tick(
                 failed_ids_out=all_failed,
                 delivery_enabled=wake_enabled,
                 failure_reasons_out=wake_failure_reasons,
-                **start_wake_kwargs,
             )
         except sqlite3.Error as db_error:
             any_wake_truncated = True
@@ -4866,19 +4014,18 @@ def run_check_tick(
         try:
             if not config_path:
                 raise CheckConfigError('--config または CUE_CHECKS_CONFIG を指定してください')
-            loaded_cfg = load_and_validate_checks_config(config_path, mono_fn=mono_fn)
-            if len(loaded_cfg) == 4:
-                _checkout_root, config_dir, checks_cfg, stagnation_cfg = loaded_cfg
-            else:
-                _checkout_root, config_dir, checks_cfg, stagnation_cfg, engine_cfg = loaded_cfg
+            _checkout_root, config_dir, checks_cfg, stagnation_cfg = load_and_validate_checks_config(
+                config_path, mono_fn=mono_fn,
+            )
         except CheckConfigError as error:
-            # config_error: (5)〜(8) を飛ばし、(9) は必ず実行。軽量ローダの未検証 c12 は使わない。
+            # config_error: (5)〜(8) を飛ばし、(9) は決定的な local finalize で必ず終端させる。
             print(f'error: check tick config_error: {error}', file=sys.stderr)
-            tick_result = _finalize_tick('config_error', 1, None, error_msg=str(error), c12_engine='python')
+            tick_result = _finalize_tick('config_error', 1, None, error_msg=str(error), local_finalize=True)
             return tick_result
         except CoreAdapterError as adapter_error:
+            # config 検証時の adapter 障害はアダプタに依存しない local finalize で failed 記録する。
             print(f'error: failed to validate checks config for check tick {tick_id}: {adapter_error}', file=sys.stderr)
-            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error), c12_engine='python')
+            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error), local_finalize=True)
             raise
 
         effective_reserve = (
@@ -4895,15 +4042,10 @@ def run_check_tick(
             return tick_result
         mirror_busy_ms = min(max(0, int(commit_busy_timeout_ms)), max(0, int(mirror_rem * 1000)))
         try:
-            sync_kwargs = (
-                {'engine': 'rust', 'deadline': end_work_deadline, 'mono_fn': mono_fn}
-                if engine_cfg['c1'] == 'rust'
-                else {}
-            )
             sync_checks_mirror(
                 db_path, checks_cfg, now_iso_fn(),
                 busy_timeout_ms=mirror_busy_ms,
-                **sync_kwargs,
+                deadline=end_work_deadline, mono_fn=mono_fn,
             )
         except sqlite3.Error as db_error:
             print(f'error: failed to sync checks mirror for check tick {tick_id}: {db_error}', file=sys.stderr)
@@ -4916,12 +4058,10 @@ def run_check_tick(
 
         # (6) due な check の実行
         try:
-            select_kwargs = (
-                {'engine': 'rust', 'deadline': end_work_deadline, 'mono_fn': mono_fn}
-                if engine_cfg['c2'] == 'rust'
-                else {}
+            due_checks = select_due_checks(
+                db_path, checks_cfg, tick_started_ts,
+                deadline=end_work_deadline, mono_fn=mono_fn,
             )
-            due_checks = select_due_checks(db_path, checks_cfg, tick_started_ts, **select_kwargs)
         except CoreAdapterError as adapter_error:
             print(f'error: failed to select due checks for check tick {tick_id}: {adapter_error}', file=sys.stderr)
             tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error))
@@ -4976,18 +4116,12 @@ def run_check_tick(
                 cmd_duration = max(0.0, mono_fn() - cmd_mono_start) if otel.enabled else None
                 finished_run_iso = now_iso_fn()
                 try:
-                    retry_kwargs = {}
-                    if engine_cfg['c3'] != 'python':
-                        retry_kwargs['c3_engine'] = engine_cfg['c3']
-                    if engine_cfg['c4_c8'] != 'python':
-                        retry_kwargs['c4_c8_engine'] = engine_cfg['c4_c8']
                     run_result = _commit_check_run_with_retry(
                         db_path, tick_id, chk, tick_started_iso, actual_started_iso, finished_run_iso,
                         exit_code=exit_code, raw_stdout=raw_stdout, raw_stderr=raw_stderr,
                         timed_out=timed_out, aborted=aborted,
                         retry_deadline=end_work_deadline, mono_fn=mono_fn,
                         busy_timeout_ms=commit_busy_timeout_ms,
-                        **retry_kwargs,
                     )
                 except sqlite3.Error as db_error:
                     if otel.enabled:
@@ -5030,15 +4164,10 @@ def run_check_tick(
                     max(0, int(commit_busy_timeout_ms)), max(0, int(stagnation_rem * 1000)),
                 )
                 try:
-                    stag_kwargs = (
-                        {'engine': 'rust', 'deadline': stagnation_deadline, 'mono_fn': mono_fn}
-                        if engine_cfg['c10'] == 'rust'
-                        else {}
-                    )
                     stagnation_result = detect_task_stagnation(
                         db_path, tick_started_ts, stagnation_cfg,
                         busy_timeout_ms=stagnation_busy_ms,
-                        **stag_kwargs,
+                        deadline=stagnation_deadline, mono_fn=mono_fn,
                     )
                     if otel.enabled and isinstance(stagnation_result, dict) and stagnation_result.get('action') == 'created':
                         otel.record_counter('cue.tasks.created', 1, {'kind': 'monitor', 'source': 'stagnation'})
@@ -5055,7 +4184,6 @@ def run_check_tick(
             remaining_for_end = max(0.0, end_work_deadline - mono_fn())
             if remaining_for_end > 0:
                 end_wake_budget = min(wake_pass_budget, remaining_for_end)
-                end_wake_kwargs = {'engine': 'rust'} if engine_cfg['c11'] == 'rust' else {}
                 end_failed, end_truncated, _ = run_wake_pass(
                     db_path, now_iso_fn=now_iso_fn, mono_fn=mono_fn,
                     run_inbox_bin=run_inbox_bin, wake_run_id=wake_run_id,
@@ -5067,7 +4195,6 @@ def run_check_tick(
                     failed_ids_out=all_failed,
                     delivery_enabled=wake_enabled,
                     failure_reasons_out=wake_failure_reasons,
-                    **end_wake_kwargs,
                 )
                 all_failed |= end_failed
                 any_wake_truncated = any_wake_truncated or end_truncated
@@ -5077,11 +4204,9 @@ def run_check_tick(
             if mono_fn() < end_work_deadline:
                 cutoff_iso = _iso_utc(tick_started_ts - CHECK_RETENTION_DAYS * 86400)
                 try:
-                    prune_kwargs = {'engine': 'rust'} if engine_cfg['c12'] == 'rust' else {}
                     prune_check_history(
                         db_path, tick_id, cutoff_iso,
                         deadline=end_work_deadline, mono_fn=mono_fn,
-                        **prune_kwargs,
                     )
                 except CoreAdapterError as adapter_error:
                     print(f'error: failed to prune check history for check tick {tick_id}: {adapter_error}', file=sys.stderr)
@@ -5133,212 +4258,137 @@ def _check_readonly_db(db_path):
         connection.close()
 
 
-def check_event_keys(db_path, check_name, keys, *, engine='python'):
-    _validate_core_engine_arg(engine)
-    if engine == 'rust':
-        raw_keys = list(keys)
-        unique_keys = list(dict.fromkeys(raw_keys))
-        with _check_readonly_db(db_path) as connection:
-            if connection is None:
-                check_tasks = None
-            else:
-                connection.execute('BEGIN')
-                if not _table_exists(connection, 'check_tasks'):
-                    check_tasks = None
-                elif not unique_keys:
-                    check_tasks = []
-                else:
-                    matched_keys = []
-                    for start in range(0, len(unique_keys), 500):
-                        chunk = unique_keys[start:start + 500]
-                        marks = ','.join('?' * len(chunk))
-                        matched_keys.extend(
-                            row['dedup_key']
-                            for row in connection.execute(
-                                f'''SELECT DISTINCT dedup_key
-                                    FROM check_tasks
-                                    WHERE check_name=? AND kind='event' AND dedup_key IN ({marks})''',
-                                (check_name, *chunk),
-                            )
-                        )
-                    check_tasks = [
-                        {'check_name': check_name, 'kind': 'event', 'dedup_key': dk}
-                        for dk in matched_keys
-                    ]
-        resp = _invoke_core_adapter(
-            {
-                'op': 'check_event_keys',
-                'check_name': check_name,
-                'keys': raw_keys,
-                'check_tasks': check_tasks,
-            },
-            op='check_event_keys',
-        )
-        _adapter_require_bool(resp.get('table_present'), 'check_event_keys.table_present')
-        out_keys = _adapter_require_list(resp.get('keys'), 'check_event_keys.keys')
-        for idx, k in enumerate(out_keys):
-            _adapter_require_str(k, f'check_event_keys.keys[{idx}]')
-        return out_keys
-
+def check_event_keys(db_path, check_name, keys):
+    raw_keys = list(keys)
+    unique_keys = list(dict.fromkeys(raw_keys))
     with _check_readonly_db(db_path) as connection:
         if connection is None:
-            return []
-        connection.execute('BEGIN')
-        if not _table_exists(connection, 'check_tasks'):
-            return []
-        # 完了後も照合するため、起票時に確定した行をタスクの lane によらず読む。
-        # Rust 経路と同じく 500 件ずつまとめて照合し、入力順 (重複は初出のみ) を保って返す。
-        unique_keys = list(dict.fromkeys(keys))
-        if not unique_keys:
-            return []
-        matched = set()
-        for start in range(0, len(unique_keys), 500):
-            chunk = unique_keys[start:start + 500]
-            marks = ','.join('?' * len(chunk))
-            matched.update(
-                row['dedup_key']
-                for row in connection.execute(
-                    f'''SELECT DISTINCT dedup_key FROM check_tasks
-                        WHERE check_name=? AND kind='event' AND dedup_key IN ({marks})''',
-                    (check_name, *chunk),
-                )
-            )
-        return [key for key in unique_keys if key in matched]
+            check_tasks = None
+        else:
+            connection.execute('BEGIN')
+            if not _table_exists(connection, 'check_tasks'):
+                check_tasks = None
+            elif not unique_keys:
+                check_tasks = []
+            else:
+                matched_keys = []
+                for start in range(0, len(unique_keys), 500):
+                    chunk = unique_keys[start:start + 500]
+                    marks = ','.join('?' * len(chunk))
+                    matched_keys.extend(
+                        row['dedup_key']
+                        for row in connection.execute(
+                            f'''SELECT DISTINCT dedup_key
+                                FROM check_tasks
+                                WHERE check_name=? AND kind='event' AND dedup_key IN ({marks})''',
+                            (check_name, *chunk),
+                        )
+                    )
+                check_tasks = [
+                    {'check_name': check_name, 'kind': 'event', 'dedup_key': dk}
+                    for dk in matched_keys
+                ]
+    resp = _invoke_core_adapter(
+        {
+            'op': 'check_event_keys',
+            'check_name': check_name,
+            'keys': raw_keys,
+            'check_tasks': check_tasks,
+        },
+        op='check_event_keys',
+    )
+    _adapter_require_bool(resp.get('table_present'), 'check_event_keys.table_present')
+    out_keys = _adapter_require_list(resp.get('keys'), 'check_event_keys.keys')
+    for idx, k in enumerate(out_keys):
+        _adapter_require_str(k, f'check_event_keys.keys[{idx}]')
+    return out_keys
 
 
-def _latest_check_runs(connection):
-    """check ごとの直近の実行 (check_runs の最大 id) を返す。Board の読み取り専用表示に使う。"""
-    if not _table_exists(connection, 'check_runs'):
-        return {}
-    rows = connection.execute(
-        '''SELECT check_name, started_at, finished_at, exit_code, outcome
-           FROM check_runs
-           WHERE id IN (SELECT MAX(id) FROM check_runs GROUP BY check_name)'''
-    ).fetchall()
-    return {
-        row['check_name']: {
-            'started_at': row['started_at'],
-            'finished_at': row['finished_at'],
-            'exit_code': row['exit_code'],
-            'outcome': row['outcome'],
-        }
-        for row in rows
-    }
-
-
-CHECK_LIST_FIELDS = (
-    'name', 'enabled', 'interval', 'command', 'skill', 'timeout', 'fault_threshold',
-)
-
-
-def check_list_data(db_path, *, include_diagnostics=False, engine='python'):
+def check_list_data(db_path, *, include_diagnostics=False):
     """Board が表示する項目だけを返す。env などの内部 mirror 設定は公開しない。
 
     CLI の `check list` は include_diagnostics=True で故障回数も返し、故障の診断表示を保つ。
     HTTP API の既定の戻り値には含めない。
     """
-    _validate_core_engine_arg(engine)
-    if engine == 'rust':
-        with _check_readonly_db(db_path) as connection:
-            if connection is None:
-                checks_rows = None
-                run_rows = None
-            else:
-                connection.execute('BEGIN')
-                if _table_exists(connection, 'checks'):
-                    checks_rows = [
-                        {
-                            'name': row['name'],
-                            'enabled': row['enabled'],
-                            'interval': row['interval'],
-                            'command': row['command'],
-                            'skill': row['skill'],
-                            'timeout': row['timeout'],
-                            'fault_threshold': row['fault_threshold'],
-                            'fault_count': row['fault_count'],
-                            'toml_order': row['toml_order'],
-                        }
-                        for row in connection.execute(
-                            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold, fault_count, toml_order FROM checks'
-                        )
-                    ]
-                else:
-                    checks_rows = None
-                if _table_exists(connection, 'check_runs'):
-                    run_rows = [
-                        {
-                            'id': row['id'],
-                            'check_name': row['check_name'],
-                            'started_at': row['started_at'],
-                            'finished_at': row['finished_at'],
-                            'exit_code': row['exit_code'],
-                            'outcome': row['outcome'],
-                        }
-                        for row in connection.execute(
-                            '''SELECT id, check_name, started_at, finished_at, exit_code, outcome
-                               FROM check_runs
-                               WHERE id IN (SELECT MAX(id) FROM check_runs GROUP BY check_name)'''
-                        )
-                    ]
-                else:
-                    run_rows = None
-        resp = _invoke_core_adapter(
-            {
-                'op': 'check_list_data',
-                'include_diagnostics': bool(include_diagnostics),
-                'checks': checks_rows,
-                'check_runs': run_rows,
-            },
-            op='check_list_data',
-        )
-        _adapter_require_bool(_adapter_require_key(resp, 'table_present', 'check_list_data'), 'check_list_data.table_present')
-        checks_out = _adapter_require_list(_adapter_require_key(resp, 'checks', 'check_list_data'), 'check_list_data.checks')
-        for idx, item in enumerate(checks_out):
-            ctx = f'check_list_data.checks[{idx}]'
-            _adapter_require_dict(item, ctx)
-            _adapter_require_str(_adapter_require_key(item, 'name', ctx), f'{ctx}.name')
-            _adapter_require_bool(_adapter_require_key(item, 'enabled', ctx), f'{ctx}.enabled')
-            _adapter_require_num(_adapter_require_key(item, 'interval', ctx), f'{ctx}.interval', exclusive_min=0.0)
-            _adapter_require_str(_adapter_require_key(item, 'command', ctx), f'{ctx}.command')
-            _adapter_require_str(_adapter_require_key(item, 'skill', ctx), f'{ctx}.skill')
-            _adapter_require_num(_adapter_require_key(item, 'timeout', ctx), f'{ctx}.timeout', exclusive_min=0.0)
-            _adapter_require_int(_adapter_require_key(item, 'fault_threshold', ctx), f'{ctx}.fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
-            last_run = _adapter_require_key(item, 'last_run', ctx)
-            if last_run is not None:
-                lr_ctx = f'{ctx}.last_run'
-                _adapter_require_dict(last_run, lr_ctx)
-                _adapter_require_str(_adapter_require_key(last_run, 'started_at', lr_ctx), f'{lr_ctx}.started_at')
-                _adapter_require_str(_adapter_require_key(last_run, 'finished_at', lr_ctx), f'{lr_ctx}.finished_at')
-                lr_ec = _adapter_require_key(last_run, 'exit_code', lr_ctx)
-                if lr_ec is not None:
-                    _adapter_require_int(lr_ec, f'{lr_ctx}.exit_code', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
-                _adapter_require_str(_adapter_require_key(last_run, 'outcome', lr_ctx), f'{lr_ctx}.outcome')
-            if include_diagnostics:
-                _adapter_require_int(_adapter_require_key(item, 'fault_count', ctx), f'{ctx}.fault_count', min_value=0, max_value=SQLITE_INT64_MAX)
-            elif 'fault_count' in item:
-                raise CoreAdapterError(f'{ctx}: unexpected fault_count when include_diagnostics=false')
-        return {'checks': checks_out}
-
     with _check_readonly_db(db_path) as connection:
         if connection is None:
-            return {'checks': []}
-        connection.execute('BEGIN')
-        if not _table_exists(connection, 'checks'):
-            return {'checks': []}
-        latest_runs = _latest_check_runs(connection)
-        rows = connection.execute(
-            'SELECT name, enabled, interval, command, skill, timeout, fault_threshold, fault_count '
-            'FROM checks ORDER BY enabled DESC, toml_order ASC, name ASC'
-        ).fetchall()
-        items = []
-        for row in rows:
-            item = {key: row[key] for key in CHECK_LIST_FIELDS}
-            item['enabled'] = bool(item['enabled'])
-            item['last_run'] = latest_runs.get(item['name'])
-            if include_diagnostics:
-                item['fault_count'] = row['fault_count']
-            items.append(item)
-        return {'checks': items}
+            checks_rows = None
+            run_rows = None
+        else:
+            connection.execute('BEGIN')
+            if _table_exists(connection, 'checks'):
+                checks_rows = [
+                    {
+                        'name': row['name'],
+                        'enabled': row['enabled'],
+                        'interval': row['interval'],
+                        'command': row['command'],
+                        'skill': row['skill'],
+                        'timeout': row['timeout'],
+                        'fault_threshold': row['fault_threshold'],
+                        'fault_count': row['fault_count'],
+                        'toml_order': row['toml_order'],
+                    }
+                    for row in connection.execute(
+                        'SELECT name, enabled, interval, command, skill, timeout, fault_threshold, fault_count, toml_order FROM checks'
+                    )
+                ]
+            else:
+                checks_rows = None
+            if _table_exists(connection, 'check_runs'):
+                run_rows = [
+                    {
+                        'id': row['id'],
+                        'check_name': row['check_name'],
+                        'started_at': row['started_at'],
+                        'finished_at': row['finished_at'],
+                        'exit_code': row['exit_code'],
+                        'outcome': row['outcome'],
+                    }
+                    for row in connection.execute(
+                        '''SELECT id, check_name, started_at, finished_at, exit_code, outcome
+                           FROM check_runs
+                           WHERE id IN (SELECT MAX(id) FROM check_runs GROUP BY check_name)'''
+                    )
+                ]
+            else:
+                run_rows = None
+    resp = _invoke_core_adapter(
+        {
+            'op': 'check_list_data',
+            'include_diagnostics': bool(include_diagnostics),
+            'checks': checks_rows,
+            'check_runs': run_rows,
+        },
+        op='check_list_data',
+    )
+    _adapter_require_bool(_adapter_require_key(resp, 'table_present', 'check_list_data'), 'check_list_data.table_present')
+    checks_out = _adapter_require_list(_adapter_require_key(resp, 'checks', 'check_list_data'), 'check_list_data.checks')
+    for idx, item in enumerate(checks_out):
+        ctx = f'check_list_data.checks[{idx}]'
+        _adapter_require_dict(item, ctx)
+        _adapter_require_str(_adapter_require_key(item, 'name', ctx), f'{ctx}.name')
+        _adapter_require_bool(_adapter_require_key(item, 'enabled', ctx), f'{ctx}.enabled')
+        _adapter_require_num(_adapter_require_key(item, 'interval', ctx), f'{ctx}.interval', exclusive_min=0.0)
+        _adapter_require_str(_adapter_require_key(item, 'command', ctx), f'{ctx}.command')
+        _adapter_require_str(_adapter_require_key(item, 'skill', ctx), f'{ctx}.skill')
+        _adapter_require_num(_adapter_require_key(item, 'timeout', ctx), f'{ctx}.timeout', exclusive_min=0.0)
+        _adapter_require_int(_adapter_require_key(item, 'fault_threshold', ctx), f'{ctx}.fault_threshold', min_value=1, max_value=SQLITE_INT64_MAX)
+        last_run = _adapter_require_key(item, 'last_run', ctx)
+        if last_run is not None:
+            lr_ctx = f'{ctx}.last_run'
+            _adapter_require_dict(last_run, lr_ctx)
+            _adapter_require_str(_adapter_require_key(last_run, 'started_at', lr_ctx), f'{lr_ctx}.started_at')
+            _adapter_require_str(_adapter_require_key(last_run, 'finished_at', lr_ctx), f'{lr_ctx}.finished_at')
+            lr_ec = _adapter_require_key(last_run, 'exit_code', lr_ctx)
+            if lr_ec is not None:
+                _adapter_require_int(lr_ec, f'{lr_ctx}.exit_code', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
+            _adapter_require_str(_adapter_require_key(last_run, 'outcome', lr_ctx), f'{lr_ctx}.outcome')
+        if include_diagnostics:
+            _adapter_require_int(_adapter_require_key(item, 'fault_count', ctx), f'{ctx}.fault_count', min_value=0, max_value=SQLITE_INT64_MAX)
+        elif 'fault_count' in item:
+            raise CoreAdapterError(f'{ctx}: unexpected fault_count when include_diagnostics=false')
+    return {'checks': checks_out}
 
 
 def format_check_list(data):
@@ -5592,259 +4642,196 @@ def _iter_valid_status_checks(connection, *, enabled_only=False):
         yield row, interval_val
 
 
-def check_status_data(db_path, *, limit=20, now_fn=None, engine='python'):
-    _validate_core_engine_arg(engine)
+def check_status_data(db_path, *, limit=20, now_fn=None):
     env_now = _parse_check_now_env() if now_fn is None else None
     now_ts = float(now_fn()) if now_fn is not None else (env_now if env_now is not None else time.time())
     if not math.isfinite(now_ts) or now_ts < _MIN_UTC_TIMESTAMP or now_ts >= _MAX_UTC_TIMESTAMP_EXCLUSIVE:
         raise CoreAdapterError(f'check_status_data.now_ts out of range: {now_ts!r}')
     cutoff_ts, prefilter_date = _status_window_bounds(now_ts)
-    if engine == 'rust':
-        with _check_readonly_db(db_path) as connection:
-            if connection is None:
-                check_ticks = None
-                tick_summary = None
-                unnotified_tasks = None
-                check_runs = None
-                checks_rows = None
-            else:
-                connection.execute('BEGIN')
-                if _table_exists(connection, 'check_ticks'):
-                    effective_limit = max(1, int(limit))
-                    tick_columns = {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}
-                    wake_disabled_col = 'wake_disabled' if 'wake_disabled' in tick_columns else '0 AS wake_disabled'
-                    check_ticks = _status_recent_ticks_desc(connection, wake_disabled_col, effective_limit)
-                    tick_summary = _status_tick_summary(connection, wake_disabled_col, cutoff_ts, prefilter_date)
-                else:
-                    check_ticks = None
-                    tick_summary = None
-                if _table_exists(connection, 'check_tasks'):
-                    unnotified_tasks = connection.execute(
-                        'SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1'
-                    ).fetchone()[0]
-                else:
-                    unnotified_tasks = None
-                if _table_exists(connection, 'check_runs'):
-                    if prefilter_date is not None:
-                        run_cursor = connection.execute(
-                            'SELECT started_at, events_deferred FROM check_runs WHERE started_at >= ?',
-                            (prefilter_date,),
-                        )
-                    else:
-                        run_cursor = connection.execute('SELECT started_at, events_deferred FROM check_runs')
-                    check_runs = []
-                    for row in run_cursor:
-                        raw_deferred = row['events_deferred']
-                        if raw_deferred is not None:
-                            deferred_val = _parse_nonneg_int(raw_deferred)
-                            if deferred_val is None:
-                                continue
-                        else:
-                            deferred_val = None
-                        started_ts = _safe_parse_iso_ts(row['started_at'])
-                        if started_ts is None or started_ts < cutoff_ts:
-                            continue
-                        check_runs.append(
-                            {
-                                'started_at': row['started_at'],
-                                'events_deferred': deferred_val,
-                            }
-                        )
-                else:
-                    check_runs = None
-                if _table_exists(connection, 'checks'):
-                    checks_rows = [
-                        {
-                            'name': row['name'],
-                            'enabled': row['enabled'],
-                            'interval': interval_val,
-                            'last_started': row['last_started'],
-                            'last_actual_started_at': row['last_actual_started_at'],
-                            'last_outcome': row['last_outcome'],
-                        }
-                        for row, interval_val in _iter_valid_status_checks(connection)
-                    ]
-                else:
-                    checks_rows = None
-        status_payload = {
-            'op': 'check_status_data',
-            'now_ts': now_ts,
-            'limit': int(limit),
-            'check_ticks': check_ticks,
-            'unnotified_tasks': unnotified_tasks,
-            'check_runs': check_runs,
-            'checks': checks_rows,
-        }
-        if tick_summary is not None:
-            status_payload['tick_summary'] = tick_summary
-        resp = _invoke_core_adapter(
-            status_payload,
-            op='check_status_data',
-        )
-        if tick_summary is not None:
-            applied = _adapter_require_bool(
-                _adapter_require_key(resp, 'tick_summary_applied', 'check_status_data'),
-                'check_status_data.tick_summary_applied',
-            )
-            if applied is not True:
-                raise CoreAdapterError('check_status_data.tick_summary_applied: expected true when tick_summary is sent')
-        elif 'tick_summary_applied' in resp:
-            applied = _adapter_require_bool(
-                resp['tick_summary_applied'],
-                'check_status_data.tick_summary_applied',
-            )
-            if applied is not False:
-                raise CoreAdapterError('check_status_data.tick_summary_applied: unexpected true without tick_summary')
-        last_ok_tick_at = _adapter_require_key(resp, 'last_ok_tick_at', 'check_status_data')
-        if last_ok_tick_at is not None:
-            _adapter_require_str(last_ok_tick_at, 'check_status_data.last_ok_tick_at')
-        recent_ticks = _adapter_require_list(
-            _adapter_require_key(resp, 'recent_ticks', 'check_status_data'),
-            'check_status_data.recent_ticks',
-        )
-        for idx, tick in enumerate(recent_ticks):
-            t_ctx = f'check_status_data.recent_ticks[{idx}]'
-            _adapter_require_dict(tick, t_ctx)
-            _adapter_require_int(_adapter_require_key(tick, 'id', t_ctx), f'{t_ctx}.id', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
-            _adapter_require_str(_adapter_require_key(tick, 'started_at', t_ctx), f'{t_ctx}.started_at')
-            fin_at = _adapter_require_key(tick, 'finished_at', t_ctx)
-            if fin_at is not None:
-                _adapter_require_str(fin_at, f'{t_ctx}.finished_at')
-            t_status = _adapter_require_str(_adapter_require_key(tick, 'status', t_ctx), f'{t_ctx}.status')
-            if t_status not in ('running', 'skipped', 'ok', 'aborted', 'config_error', 'failed'):
-                raise CoreAdapterError(f'{t_ctx}.status: invalid {t_status!r}')
-            _adapter_require_int(_adapter_require_key(tick, 'wake_failed', t_ctx), f'{t_ctx}.wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
-            _adapter_require_int(_adapter_require_key(tick, 'unnotified_tasks', t_ctx), f'{t_ctx}.unnotified_tasks', min_value=0, max_value=SQLITE_INT64_MAX)
-            t_deferred = _adapter_require_key(tick, 'checks_deferred', t_ctx)
-            if t_deferred is not None:
-                _adapter_require_int(t_deferred, f'{t_ctx}.checks_deferred', min_value=0, max_value=SQLITE_INT64_MAX)
-            t_wd = _adapter_require_int(_adapter_require_key(tick, 'wake_disabled', t_ctx), f'{t_ctx}.wake_disabled', min_value=0, max_value=1)
-            if t_wd not in (0, 1):
-                raise CoreAdapterError(f'{t_ctx}.wake_disabled: expected 0 or 1, got {t_wd!r}')
-        running_leftover = _adapter_require_int(
-            _adapter_require_key(resp, 'running_leftover_count', 'check_status_data'),
-            'check_status_data.running_leftover_count',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        running_in_prog = _adapter_require_int(
-            _adapter_require_key(resp, 'running_in_progress_count', 'check_status_data'),
-            'check_status_data.running_in_progress_count',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        unnotified_out = _adapter_require_int(
-            _adapter_require_key(resp, 'unnotified_tasks', 'check_status_data'),
-            'check_status_data.unnotified_tasks',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        last_comp_wf = _adapter_require_key(resp, 'last_completed_wake_failed', 'check_status_data')
-        if last_comp_wf is not None:
-            _adapter_require_int(last_comp_wf, 'check_status_data.last_completed_wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
-        checks_def_24h = _adapter_require_dict(
-            _adapter_require_key(resp, 'checks_deferred_24h', 'check_status_data'),
-            'check_status_data.checks_deferred_24h',
-        )
-        _adapter_require_int(
-            _adapter_require_key(checks_def_24h, 'total', 'check_status_data.checks_deferred_24h'),
-            'check_status_data.checks_deferred_24h.total',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        _adapter_require_int(
-            _adapter_require_key(checks_def_24h, 'ticks', 'check_status_data.checks_deferred_24h'),
-            'check_status_data.checks_deferred_24h.ticks',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        events_def_24h = _adapter_require_int(
-            _adapter_require_key(resp, 'events_deferred_24h', 'check_status_data'),
-            'check_status_data.events_deferred_24h',
-            min_value=0,
-            max_value=SQLITE_INT64_MAX,
-        )
-        max_overdue_sec = _adapter_require_num(
-            _adapter_require_key(resp, 'max_overdue_sec', 'check_status_data'),
-            'check_status_data.max_overdue_sec',
-            min_value=0.0,
-        )
-        max_overdue_check = _adapter_require_key(resp, 'max_overdue_check', 'check_status_data')
-        if max_overdue_check is not None:
-            _adapter_require_str(max_overdue_check, 'check_status_data.max_overdue_check')
-        return {
-            'last_ok_tick_at': last_ok_tick_at,
-            'recent_ticks': recent_ticks,
-            'running_leftover_count': running_leftover,
-            'running_in_progress_count': running_in_prog,
-            'unnotified_tasks': unnotified_out,
-            'last_completed_wake_failed': last_comp_wf,
-            'checks_deferred_24h': checks_def_24h,
-            'events_deferred_24h': events_def_24h,
-            'max_overdue_sec': max_overdue_sec,
-            'max_overdue_check': max_overdue_check,
-        }
-
-    empty = {
-        'last_ok_tick_at': None,
-        'recent_ticks': [],
-        'running_leftover_count': 0,
-        'running_in_progress_count': 0,
-        'unnotified_tasks': 0,
-        'last_completed_wake_failed': None,
-        'checks_deferred_24h': {'total': 0, 'ticks': 0},
-        'events_deferred_24h': 0,
-        'max_overdue_sec': 0.0,
-        'max_overdue_check': None,
-    }
     with _check_readonly_db(db_path) as connection:
         if connection is None:
-            return empty
-        # 最初の table probe の前に read transaction を開始し、全クエリを単一スナップショットから読む
-        connection.execute('BEGIN')
-        if _table_exists(connection, 'check_ticks'):
-            tick_columns = {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}
-            wake_disabled_col = 'wake_disabled' if 'wake_disabled' in tick_columns else '0 AS wake_disabled'
-            ticks = _status_recent_ticks_desc(connection, wake_disabled_col, max(1, int(limit)))
-            ticks.reverse()
-            empty['recent_ticks'] = ticks
-            tick_summary = _status_tick_summary(connection, wake_disabled_col, cutoff_ts, prefilter_date)
-            empty['last_ok_tick_at'] = tick_summary['last_ok_tick_at']
-            empty['running_leftover_count'] = tick_summary['running_leftover_count']
-            empty['running_in_progress_count'] = tick_summary['running_in_progress_count']
-            empty['last_completed_wake_failed'] = tick_summary['last_completed_wake_failed']
-            empty['checks_deferred_24h'] = tick_summary['checks_deferred_24h']
-
-        if _table_exists(connection, 'check_tasks'):
-            empty['unnotified_tasks'] = connection.execute(
-                'SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1'
-            ).fetchone()[0]
-
-        if _table_exists(connection, 'check_runs'):
-            events_total, _events_ticks = _status_deferred_summary(
-                connection,
-                'check_runs',
-                'events_deferred',
-                cutoff_ts,
-                prefilter_date,
-            )
-            empty['events_deferred_24h'] = events_total
-
-        if _table_exists(connection, 'checks'):
-            max_overdue = 0.0
-            max_name = None
-            for row, interval_val in _iter_valid_status_checks(connection, enabled_only=True):
-                if row['last_started'] is None or row['last_actual_started_at'] is None or row['last_outcome'] is None:
-                    continue
-                base_iso = row['last_started'] if row['last_outcome'] in CHECK_SUCCESS_OUTCOMES else row['last_actual_started_at']
-                overdue = (now_ts - _parse_iso_ts(base_iso)) - interval_val
-                if overdue > max_overdue:
-                    max_overdue = overdue
-                    max_name = row['name']
-            empty['max_overdue_sec'] = round(max_overdue, 3)
-            empty['max_overdue_check'] = max_name
-
-    return empty
+            check_ticks = None
+            tick_summary = None
+            unnotified_tasks = None
+            check_runs = None
+            checks_rows = None
+        else:
+            connection.execute('BEGIN')
+            if _table_exists(connection, 'check_ticks'):
+                effective_limit = max(1, int(limit))
+                tick_columns = {row['name'] for row in connection.execute('PRAGMA table_info(check_ticks)')}
+                wake_disabled_col = 'wake_disabled' if 'wake_disabled' in tick_columns else '0 AS wake_disabled'
+                check_ticks = _status_recent_ticks_desc(connection, wake_disabled_col, effective_limit)
+                tick_summary = _status_tick_summary(connection, wake_disabled_col, cutoff_ts, prefilter_date)
+            else:
+                check_ticks = None
+                tick_summary = None
+            if _table_exists(connection, 'check_tasks'):
+                unnotified_tasks = connection.execute(
+                    'SELECT COUNT(*) FROM check_tasks WHERE needs_wake=1'
+                ).fetchone()[0]
+            else:
+                unnotified_tasks = None
+            if _table_exists(connection, 'check_runs'):
+                if prefilter_date is not None:
+                    run_cursor = connection.execute(
+                        'SELECT started_at, events_deferred FROM check_runs WHERE started_at >= ?',
+                        (prefilter_date,),
+                    )
+                else:
+                    run_cursor = connection.execute('SELECT started_at, events_deferred FROM check_runs')
+                check_runs = []
+                for row in run_cursor:
+                    raw_deferred = row['events_deferred']
+                    if raw_deferred is not None:
+                        deferred_val = _parse_nonneg_int(raw_deferred)
+                        if deferred_val is None:
+                            continue
+                    else:
+                        deferred_val = None
+                    started_ts = _safe_parse_iso_ts(row['started_at'])
+                    if started_ts is None or started_ts < cutoff_ts:
+                        continue
+                    check_runs.append(
+                        {
+                            'started_at': row['started_at'],
+                            'events_deferred': deferred_val,
+                        }
+                    )
+            else:
+                check_runs = None
+            if _table_exists(connection, 'checks'):
+                checks_rows = [
+                    {
+                        'name': row['name'],
+                        'enabled': row['enabled'],
+                        'interval': interval_val,
+                        'last_started': row['last_started'],
+                        'last_actual_started_at': row['last_actual_started_at'],
+                        'last_outcome': row['last_outcome'],
+                    }
+                    for row, interval_val in _iter_valid_status_checks(connection)
+                ]
+            else:
+                checks_rows = None
+    status_payload = {
+        'op': 'check_status_data',
+        'now_ts': now_ts,
+        'limit': int(limit),
+        'check_ticks': check_ticks,
+        'unnotified_tasks': unnotified_tasks,
+        'check_runs': check_runs,
+        'checks': checks_rows,
+    }
+    if tick_summary is not None:
+        status_payload['tick_summary'] = tick_summary
+    resp = _invoke_core_adapter(
+        status_payload,
+        op='check_status_data',
+    )
+    if tick_summary is not None:
+        applied = _adapter_require_bool(
+            _adapter_require_key(resp, 'tick_summary_applied', 'check_status_data'),
+            'check_status_data.tick_summary_applied',
+        )
+        if applied is not True:
+            raise CoreAdapterError('check_status_data.tick_summary_applied: expected true when tick_summary is sent')
+    elif 'tick_summary_applied' in resp:
+        applied = _adapter_require_bool(
+            resp['tick_summary_applied'],
+            'check_status_data.tick_summary_applied',
+        )
+        if applied is not False:
+            raise CoreAdapterError('check_status_data.tick_summary_applied: unexpected true without tick_summary')
+    last_ok_tick_at = _adapter_require_key(resp, 'last_ok_tick_at', 'check_status_data')
+    if last_ok_tick_at is not None:
+        _adapter_require_str(last_ok_tick_at, 'check_status_data.last_ok_tick_at')
+    recent_ticks = _adapter_require_list(
+        _adapter_require_key(resp, 'recent_ticks', 'check_status_data'),
+        'check_status_data.recent_ticks',
+    )
+    for idx, tick in enumerate(recent_ticks):
+        t_ctx = f'check_status_data.recent_ticks[{idx}]'
+        _adapter_require_dict(tick, t_ctx)
+        _adapter_require_int(_adapter_require_key(tick, 'id', t_ctx), f'{t_ctx}.id', min_value=SQLITE_INT64_MIN, max_value=SQLITE_INT64_MAX)
+        _adapter_require_str(_adapter_require_key(tick, 'started_at', t_ctx), f'{t_ctx}.started_at')
+        fin_at = _adapter_require_key(tick, 'finished_at', t_ctx)
+        if fin_at is not None:
+            _adapter_require_str(fin_at, f'{t_ctx}.finished_at')
+        t_status = _adapter_require_str(_adapter_require_key(tick, 'status', t_ctx), f'{t_ctx}.status')
+        if t_status not in ('running', 'skipped', 'ok', 'aborted', 'config_error', 'failed'):
+            raise CoreAdapterError(f'{t_ctx}.status: invalid {t_status!r}')
+        _adapter_require_int(_adapter_require_key(tick, 'wake_failed', t_ctx), f'{t_ctx}.wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
+        _adapter_require_int(_adapter_require_key(tick, 'unnotified_tasks', t_ctx), f'{t_ctx}.unnotified_tasks', min_value=0, max_value=SQLITE_INT64_MAX)
+        t_deferred = _adapter_require_key(tick, 'checks_deferred', t_ctx)
+        if t_deferred is not None:
+            _adapter_require_int(t_deferred, f'{t_ctx}.checks_deferred', min_value=0, max_value=SQLITE_INT64_MAX)
+        t_wd = _adapter_require_int(_adapter_require_key(tick, 'wake_disabled', t_ctx), f'{t_ctx}.wake_disabled', min_value=0, max_value=1)
+        if t_wd not in (0, 1):
+            raise CoreAdapterError(f'{t_ctx}.wake_disabled: expected 0 or 1, got {t_wd!r}')
+    running_leftover = _adapter_require_int(
+        _adapter_require_key(resp, 'running_leftover_count', 'check_status_data'),
+        'check_status_data.running_leftover_count',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    running_in_prog = _adapter_require_int(
+        _adapter_require_key(resp, 'running_in_progress_count', 'check_status_data'),
+        'check_status_data.running_in_progress_count',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    unnotified_out = _adapter_require_int(
+        _adapter_require_key(resp, 'unnotified_tasks', 'check_status_data'),
+        'check_status_data.unnotified_tasks',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    last_comp_wf = _adapter_require_key(resp, 'last_completed_wake_failed', 'check_status_data')
+    if last_comp_wf is not None:
+        _adapter_require_int(last_comp_wf, 'check_status_data.last_completed_wake_failed', min_value=0, max_value=SQLITE_INT64_MAX)
+    checks_def_24h = _adapter_require_dict(
+        _adapter_require_key(resp, 'checks_deferred_24h', 'check_status_data'),
+        'check_status_data.checks_deferred_24h',
+    )
+    _adapter_require_int(
+        _adapter_require_key(checks_def_24h, 'total', 'check_status_data.checks_deferred_24h'),
+        'check_status_data.checks_deferred_24h.total',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    _adapter_require_int(
+        _adapter_require_key(checks_def_24h, 'ticks', 'check_status_data.checks_deferred_24h'),
+        'check_status_data.checks_deferred_24h.ticks',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    events_def_24h = _adapter_require_int(
+        _adapter_require_key(resp, 'events_deferred_24h', 'check_status_data'),
+        'check_status_data.events_deferred_24h',
+        min_value=0,
+        max_value=SQLITE_INT64_MAX,
+    )
+    max_overdue_sec = _adapter_require_num(
+        _adapter_require_key(resp, 'max_overdue_sec', 'check_status_data'),
+        'check_status_data.max_overdue_sec',
+        min_value=0.0,
+    )
+    max_overdue_check = _adapter_require_key(resp, 'max_overdue_check', 'check_status_data')
+    if max_overdue_check is not None:
+        _adapter_require_str(max_overdue_check, 'check_status_data.max_overdue_check')
+    return {
+        'last_ok_tick_at': last_ok_tick_at,
+        'recent_ticks': recent_ticks,
+        'running_leftover_count': running_leftover,
+        'running_in_progress_count': running_in_prog,
+        'unnotified_tasks': unnotified_out,
+        'last_completed_wake_failed': last_comp_wf,
+        'checks_deferred_24h': checks_def_24h,
+        'events_deferred_24h': events_def_24h,
+        'max_overdue_sec': max_overdue_sec,
+        'max_overdue_check': max_overdue_check,
+    }
 
 
 def format_check_status(data):
@@ -6140,8 +5127,7 @@ def main(argv=None):
                 print(json.dumps(result, ensure_ascii=False))
                 return exit_code
             if args.check_command == 'list':
-                c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
-                data = check_list_data(args.db, include_diagnostics=True, engine=c12_engine)
+                data = check_list_data(args.db, include_diagnostics=True)
                 print(json.dumps(data, ensure_ascii=False) if args.json else format_check_list(data))
                 return 0
             if args.check_command == 'event-keys':
@@ -6153,13 +5139,11 @@ def main(argv=None):
                     keys = None
                 if not isinstance(keys, list) or any(not isinstance(key, str) or not CHECK_KEY_RE.fullmatch(key) for key in keys):
                     raise AppError(400, '標準入力にはイベントキーの JSON 配列を指定してください')
-                c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
-                print(json.dumps(check_event_keys(args.db, args.check, keys, engine=c12_engine)))
+                print(json.dumps(check_event_keys(args.db, args.check, keys)))
                 return 0
             if args.limit < 1:
                 raise AppError(400, '--limit は 1 以上の整数を指定してください')
-            c12_engine = load_core_engine_config(os.environ.get('CUE_CHECKS_CONFIG'))['c12']
-            data = check_status_data(args.db, limit=args.limit, engine=c12_engine)
+            data = check_status_data(args.db, limit=args.limit)
             print(json.dumps(data, ensure_ascii=False) if args.json else format_check_status(data))
             return 0
         if args.command == 'tui':

@@ -399,7 +399,7 @@ class TaskStagnationTests(StoreTestCase):
         clock = _FakeClock()
         wake_budgets = []
 
-        def consuming_detect(db_path, now_ts, config, *, busy_timeout_ms=0):
+        def consuming_detect(db_path, now_ts, config, *, busy_timeout_ms=0, **_kwargs):
             clock.advance(busy_timeout_ms / 1000.0)
             return {'action': 'none'}
 
@@ -835,7 +835,7 @@ class TaskStagnationTests(StoreTestCase):
             self.stagnation_config(threshold=7200, active_threshold=300, renotify=600)
         )
         with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(adapter)}):
-            _root, _dir, _checks, stag_cfg, _ce = load_and_validate_checks_config(self.config, engine='rust')
+            _root, _dir, _checks, stag_cfg = load_and_validate_checks_config(self.config)
             self.assertEqual(
                 stag_cfg,
                 {
@@ -848,7 +848,7 @@ class TaskStagnationTests(StoreTestCase):
             now = 1_700_000_000.0
             self.seed_manual_task('todo-ok', now - 1000, lane='todo')
             self.seed_manual_task('doing-over', now - 500, lane='doing', claimed_ts=now - 301, updated_ts=now - 1)
-            res = detect_task_stagnation(self.db, now, stag_cfg, engine='rust')
+            res = detect_task_stagnation(self.db, now, stag_cfg)
             self.assertEqual(res['action'], 'created')
             self.assertEqual(res['oldest_task_id'], 'doing-over')
             notice = self.notices()[0]
@@ -862,7 +862,7 @@ class TaskStagnationTests(StoreTestCase):
                 'checks = []\n[task_stagnation]\nenabled = true\nactive_threshold_seconds = 0\n'
             )
             with self.assertRaises(CheckConfigError):
-                load_and_validate_checks_config(self.config, engine='rust')
+                load_and_validate_checks_config(self.config)
 
     def test_cross_lane_dedup_and_renotify_suppression(self):
         now = 1_700_000_000.0
@@ -995,7 +995,9 @@ class TaskStagnationTests(StoreTestCase):
         import uuid
 
         adapter = self._find_adapter_binary()
-        engines = ('python', 'rust') if adapter is not None else ('python',)
+        if adapter is None:
+            self.fail('cue-core-adapter binary not found')
+        engines = ('rust',)
         limit = TASK_LIMITS['request']
         now = 1_700_000_000.0
         cfg = {
@@ -1027,7 +1029,7 @@ class TaskStagnationTests(StoreTestCase):
 
                 env_patch = {'DECISION_INBOX_CORE_ADAPTER': str(adapter)} if adapter is not None else {}
                 with mock.patch.dict(os.environ, env_patch):
-                    res1 = detect_task_stagnation(db_path, now, cfg, engine=engine)
+                    res1 = detect_task_stagnation(db_path, now, cfg)
                     self.assertEqual(res1['action'], 'created', (count, engine, res1))
                     with contextlib.closing(sqlite3.connect(db_path)) as conn:
                         req = conn.execute('SELECT request FROM tasks WHERE id=?', (res1['task_id'],)).fetchone()[0]
@@ -1063,13 +1065,13 @@ class TaskStagnationTests(StoreTestCase):
                     done_at = now + 10.0
                     with mock.patch('cue_model.utc_now', return_value=_ts(done_at)):
                         Store(db_path).reconcile_lane(res1['task_id'], 'done')
-                    res2 = detect_task_stagnation(db_path, done_at + 1.0, cfg, engine=engine)
+                    res2 = detect_task_stagnation(db_path, done_at + 1.0, cfg)
                     self.assertEqual(res2['action'], 'suppressed', (count, engine, res2))
-                    res3 = detect_task_stagnation(db_path, done_at + 599.0, cfg, engine=engine)
+                    res3 = detect_task_stagnation(db_path, done_at + 599.0, cfg)
                     self.assertEqual(res3['action'], 'suppressed', (count, engine, res3))
 
                     # 間隔ちょうどでは再起票する
-                    res_after = detect_task_stagnation(db_path, done_at + 600.0, cfg, engine=engine)
+                    res_after = detect_task_stagnation(db_path, done_at + 600.0, cfg)
                     self.assertEqual(res_after['action'], 'created', (count, engine, res_after))
                     with mock.patch('cue_model.utc_now', return_value=_ts(done_at + 601.0)):
                         Store(db_path).reconcile_lane(res_after['task_id'], 'done')
@@ -1084,7 +1086,7 @@ class TaskStagnationTests(StoreTestCase):
                                VALUES(?, 'new', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
                             (new_uid, ts_new, ts_new),
                         )
-                    res_new = detect_task_stagnation(db_path, done_at + 602.0, cfg, engine=engine)
+                    res_new = detect_task_stagnation(db_path, done_at + 602.0, cfg)
                     self.assertEqual(res_new['action'], 'created', (count, engine, res_new))
                     with mock.patch('cue_model.utc_now', return_value=_ts(done_at + 603.0)):
                         Store(db_path).reconcile_lane(res_new['task_id'], 'done')
@@ -1101,7 +1103,7 @@ class TaskStagnationTests(StoreTestCase):
                                    VALUES(?, 'swapped', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
                                 (swapped_uid, ts_sw, ts_sw),
                             )
-                        res_swap = detect_task_stagnation(db_path, done_at + 604.0, cfg, engine=engine)
+                        res_swap = detect_task_stagnation(db_path, done_at + 604.0, cfg)
                         self.assertEqual(res_swap['action'], 'created', (count, engine, res_swap))
 
             if len(requests_by_engine) == 2:
@@ -1193,7 +1195,7 @@ class TaskStagnationTests(StoreTestCase):
                    VALUES(?, 'huge', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
                 (huge_id, ts, ts),
             )
-        res_h = detect_task_stagnation(db_huge, now, cfg, engine='python')
+        res_h = detect_task_stagnation(db_huge, now, cfg)
         self.assertEqual(res_h['action'], 'created')
         with contextlib.closing(sqlite3.connect(db_huge)) as conn:
             huge_req = conn.execute('SELECT request FROM tasks WHERE id=?', (res_h['task_id'],)).fetchone()[0]
@@ -1202,7 +1204,7 @@ class TaskStagnationTests(StoreTestCase):
         self.assertTrue(huge_req.endswith('stagnated_count=1\nopen_tasks=1'))
         with mock.patch('cue_model.utc_now', return_value=_ts(now + 1)):
             Store(db_huge).reconcile_lane(res_h['task_id'], 'done')
-        self.assertEqual(detect_task_stagnation(db_huge, now + 2, cfg, engine='python')['action'], 'suppressed')
+        self.assertEqual(detect_task_stagnation(db_huge, now + 2, cfg)['action'], 'suppressed')
 
         # Prefix collision check: a task whose ID equals the truncated oldest_task_id must NOT be suppressed
         trunc_prefix = next(l[len('oldest_task_id='):] for l in huge_req.split('\n') if l.startswith('oldest_task_id='))
@@ -1215,39 +1217,37 @@ class TaskStagnationTests(StoreTestCase):
                    VALUES(?, 'prefix', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
                 (trunc_prefix, ts, ts),
             )
-        self.assertEqual(detect_task_stagnation(db_huge, now + 3, cfg, engine='python')['action'], 'created')
+        self.assertEqual(detect_task_stagnation(db_huge, now + 3, cfg)['action'], 'created')
 
-        # 5. Multi-byte UTF-8 IDs parity between Python and Rust
+        # 5. Multi-byte UTF-8 IDs respect the 1000-char request cap via Rust core
         if adapter is not None:
             jp_ids = [f'課題{i:02d}_' + 'あ' * 30 for i in range(18)]
-            db_jp_py = self.root / 'jp-py.sqlite3'
             db_jp_rs = self.root / 'jp-rs.sqlite3'
-            for db_jp in (db_jp_py, db_jp_rs):
-                Store(db_jp)
-                ensure_check_schema(db_jp)
-                with contextlib.closing(sqlite3.connect(db_jp)) as conn, conn:
-                    for i, tid in enumerate(jp_ids):
-                        t = _ts(now - 500 + i)
-                        conn.execute(
-                            '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
-                                                created_at, updated_at, machine, kind, done_when, claimed_at)
-                               VALUES(?, 'jp', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
-                            (tid, t, t),
-                        )
+            Store(db_jp_rs)
+            ensure_check_schema(db_jp_rs)
+            with contextlib.closing(sqlite3.connect(db_jp_rs)) as conn, conn:
+                for i, tid in enumerate(jp_ids):
+                    t = _ts(now - 500 + i)
+                    conn.execute(
+                        '''INSERT INTO tasks(id, title, request, pane, run, result, remaining, lane, decision_id,
+                                            created_at, updated_at, machine, kind, done_when, claimed_at)
+                           VALUES(?, 'jp', '', '', '', '', '', 'todo', NULL, ?, ?, '', 'implement', 'done', '')''',
+                        (tid, t, t),
+                    )
             with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(adapter)}):
-                r_py = detect_task_stagnation(db_jp_py, now, cfg, engine='python')
-                r_rs = detect_task_stagnation(db_jp_rs, now, cfg, engine='rust')
-            with contextlib.closing(sqlite3.connect(db_jp_py)) as c_py, contextlib.closing(sqlite3.connect(db_jp_rs)) as c_rs:
-                req_py = c_py.execute('SELECT request FROM tasks WHERE id=?', (r_py['task_id'],)).fetchone()[0]
+                r_rs = detect_task_stagnation(db_jp_rs, now, cfg)
+            with contextlib.closing(sqlite3.connect(db_jp_rs)) as c_rs:
                 req_rs = c_rs.execute('SELECT request FROM tasks WHERE id=?', (r_rs['task_id'],)).fetchone()[0]
-            self.assertEqual(req_py, req_rs)
-            self.assertLessEqual(len(req_py), 1000)
+            self.assertEqual(r_rs['action'], 'created')
+            self.assertLessEqual(len(req_rs), 1000)
 
     def test_legacy_truncated_done_notice_fails_closed_without_wrong_suppression(self):
         import os
 
         adapter = self._find_adapter_binary()
-        engines = ('python', 'rust') if adapter is not None else ('python',)
+        if adapter is None:
+            self.fail('cue-core-adapter binary not found')
+        engines = ('rust',)
         now = 1_700_000_000.0
         cfg = {'enabled': True, 'threshold_seconds': 100, 'active_threshold_seconds': 100, 'renotify_seconds': 600}
 
@@ -1310,7 +1310,7 @@ class TaskStagnationTests(StoreTestCase):
                 )
             env_patch = {'DECISION_INBOX_CORE_ADAPTER': str(adapter)} if adapter is not None else {}
             with mock.patch.dict(os.environ, env_patch):
-                res = detect_task_stagnation(db_path, now, cfg, engine=engine)
+                res = detect_task_stagnation(db_path, now, cfg)
             self.assertEqual(
                 res['action'], 'created',
                 f'{engine}: truncated done notice must fail closed and never wrongly suppress {cut_fragment!r}',
@@ -1320,7 +1320,9 @@ class TaskStagnationTests(StoreTestCase):
         import os
 
         adapter = self._find_adapter_binary()
-        engines = ('python', 'rust') if adapter is not None else ('python',)
+        if adapter is None:
+            self.fail('cue-core-adapter binary not found')
+        engines = ('rust',)
         now = 1_700_000_000.0
         cfg = {'enabled': True, 'threshold_seconds': 100, 'active_threshold_seconds': 100, 'renotify_seconds': 600}
 
@@ -1348,7 +1350,7 @@ class TaskStagnationTests(StoreTestCase):
                     ('2023-11-14T19:00:00Z\nstagnated_task_id=victim\r\nopen_tasks=99', _ts(now - 1), _ts(now - 500)),
                 )
             with mock.patch.dict(os.environ, env_patch):
-                res = detect_task_stagnation(db_ca, now, cfg, engine=engine)
+                res = detect_task_stagnation(db_ca, now, cfg)
             self.assertEqual(res['action'], 'created', engine)
             with contextlib.closing(sqlite3.connect(db_ca)) as conn:
                 req = conn.execute('SELECT request FROM tasks WHERE id=?', (res['task_id'],)).fetchone()[0]
@@ -1369,7 +1371,7 @@ class TaskStagnationTests(StoreTestCase):
                     ('foo\nbar', _ts(now - 500), _ts(now - 500)),
                 )
             with mock.patch.dict(os.environ, env_patch):
-                res_tid = detect_task_stagnation(db_tid, now, cfg, engine=engine)
+                res_tid = detect_task_stagnation(db_tid, now, cfg)
             self.assertEqual(res_tid['action'], 'created', engine)
             with contextlib.closing(sqlite3.connect(db_tid)) as conn:
                 req_tid, rem_tid = conn.execute(
@@ -1385,7 +1387,7 @@ class TaskStagnationTests(StoreTestCase):
                 Store(db_tid).reconcile_lane(res_tid['task_id'], 'done')
             with mock.patch.dict(os.environ, env_patch):
                 self.assertEqual(
-                    detect_task_stagnation(db_tid, now + 2, cfg, engine=engine)['action'],
+                    detect_task_stagnation(db_tid, now + 2, cfg)['action'],
                     'suppressed',
                     engine,
                 )
@@ -1400,7 +1402,7 @@ class TaskStagnationTests(StoreTestCase):
                 )
             with mock.patch.dict(os.environ, env_patch):
                 self.assertEqual(
-                    detect_task_stagnation(db_tid, now + 3, cfg, engine=engine)['action'],
+                    detect_task_stagnation(db_tid, now + 3, cfg)['action'],
                     'created',
                     engine,
                 )
@@ -1430,7 +1432,7 @@ class TaskStagnationTests(StoreTestCase):
                 )
             with mock.patch.dict(os.environ, env_patch):
                 self.assertEqual(
-                    detect_task_stagnation(db_u2028, now, cfg, engine=engine)['action'],
+                    detect_task_stagnation(db_u2028, now, cfg)['action'],
                     'created',
                     engine,
                 )

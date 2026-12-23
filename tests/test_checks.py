@@ -1769,7 +1769,14 @@ for key in keys:
                     actual_calls.append(mock.call(*call.args, detached=env is not None, **args))
                     if env is not None:
                         self.assertTrue('HERDR_PANE_ID' not in env)
-                self.assertEqual(actual_calls, expected_calls)
+                self.assertEqual(len(actual_calls), len(expected_calls))
+                for actual_call, expected_call in zip(actual_calls, expected_calls):
+                    self.assertEqual(actual_call.args, expected_call.args)
+                    self.assertEqual(actual_call.kwargs['detached'], expected_call.kwargs['detached'])
+                    self.assertEqual(actual_call.kwargs['kill_grace'], expected_call.kwargs['kill_grace'])
+                    # Rust wake_plan_delivery の IPC 消費分 (~数 ms) を許容しつつ共有 deadline を検証
+                    self.assertGreater(actual_call.kwargs['timeout'], 0)
+                    self.assertLessEqual(actual_call.kwargs['timeout'], expected_call.kwargs['timeout'])
 
     def test_wake_delivery_gc_retry_cb_order_and_budget(self):
         self.commit_config(
@@ -2677,6 +2684,8 @@ for key in keys:
 
             def interrupting_thread_start(thread_self, *args, **kwargs):
                 if getattr(thread_self, '_target', None) is sys.modules['app']._drain_pipe:
+                    if not drain_pid_file.exists():
+                        return orig_thread_start(thread_self, *args, **kwargs)
                     drain_calls[0] += 1
                     if drain_calls[0] == interrupt_on_call:
                         dl = time.monotonic() + 5.0
@@ -2690,9 +2699,10 @@ for key in keys:
                 try:
                     return orig_terminate(proc, *args, **kwargs)
                 finally:
-                    d_pid_now = int(drain_pid_file.read_text(encoding='utf-8').strip())
-                    drain_child_stopped_at_cleanup.append(_pid_stopped(d_pid_now))
-                    drain_lock_held_after_cleanup.append(_check_lock_held(lock_file))
+                    if drain_lock_held:
+                        d_pid_now = int(drain_pid_file.read_text(encoding='utf-8').strip())
+                        drain_child_stopped_at_cleanup.append(_pid_stopped(d_pid_now))
+                        drain_lock_held_after_cleanup.append(_check_lock_held(lock_file))
 
             with mock.patch.object(_threading.Thread, 'start', interrupting_thread_start), \
                     mock.patch('app._terminate_process_group', side_effect=spy_terminate_c):
@@ -2932,7 +2942,8 @@ for key in keys:
                     "INSERT INTO check_runs(tick_id, check_name, started_at, finished_at, exit_code, outcome) VALUES(1, 'ev', ?, ?, 0, 'ok_silent')",
                     (old_iso, old_iso),
                 )
-        prune_ticks = [0.0, 10.0, 10.0]  # 1 バッチ目開始時は 0.0 < 5.0、2 バッチ目開始時は 10.0 >= 5.0
+        # Rust prune_check_history はバッチ開始・adapter 呼出前・adapter 呼出後・次バッチ開始で mono_fn を読む
+        prune_ticks = [0.0, 0.0, 0.0, 10.0, 10.0]
         prune_idx = {'i': 0}
 
         def prune_mono():
@@ -4860,31 +4871,22 @@ for key in keys:
                 commit_calls.append({'retry_deadline': kwargs.get('retry_deadline')})
                 return orig_commit_retry(*args, **kwargs)
 
-            def validate_with_rust_flags(*args, **kwargs):
-                checkout_root, config_dir, checks_cfg, stagnation_cfg, eng_cfg = orig_validate(*args, **kwargs)
-                eng_cfg = {**eng_cfg, 'c1': 'rust', 'c2': 'rust'}
-                return checkout_root, config_dir, checks_cfg, stagnation_cfg, eng_cfg
-
             def spy_sync(*args, **kwargs):
                 rust_calls['sync_deadline'] = kwargs.get('deadline')
-                py_kwargs = {k: v for k, v in kwargs.items() if k not in ('engine', 'deadline', 'mono_fn')}
-                return orig_sync(*args, **py_kwargs)
+                return orig_sync(*args, **kwargs)
 
             def spy_select(*args, **kwargs):
                 rust_calls['select_deadline'] = kwargs.get('deadline')
-                py_kwargs = {k: v for k, v in kwargs.items() if k not in ('engine', 'deadline', 'mono_fn')}
-                return orig_select(*args, **py_kwargs)
+                return orig_select(*args, **kwargs)
 
             def spy_prune(*args, **kwargs):
                 rust_calls['prune_deadline'] = kwargs.get('deadline')
-                py_kwargs = {k: v for k, v in kwargs.items() if k != 'engine'}
-                return orig_prune(*args, **py_kwargs)
+                return orig_prune(*args, **kwargs)
 
             stack = contextlib.ExitStack()
             stack.enter_context(mock.patch('app.run_check_command', side_effect=spy_run_cmd))
             stack.enter_context(mock.patch('app._commit_check_run_with_retry', side_effect=spy_commit_retry))
             if rust_deadlines:
-                stack.enter_context(mock.patch('app.load_and_validate_checks_config', side_effect=validate_with_rust_flags))
                 stack.enter_context(mock.patch('app.sync_checks_mirror', side_effect=spy_sync))
                 stack.enter_context(mock.patch('app.select_due_checks', side_effect=spy_select))
                 stack.enter_context(mock.patch('app.prune_check_history', side_effect=spy_prune))

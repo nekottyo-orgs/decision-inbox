@@ -249,12 +249,14 @@ records = difftest.extract_golden(db_path)
 difftest._write_jsonl(golden_path, records)
 "##;
 
+    let adapter_bin = env!("CARGO_BIN_EXE_cue-core-adapter");
     let output = Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(root)
         .arg(&db_path)
         .arg(&golden_path)
+        .env("DECISION_INBOX_CORE_ADAPTER", adapter_bin)
         .output()
         .expect("run python3 to build synthetic golden");
     assert!(
@@ -499,6 +501,7 @@ subprocess.run(
         .arg(&root)
         .arg(&temp.path)
         .arg(&golden_path)
+        .env("DECISION_INBOX_CORE_ADAPTER", adapter_bin)
         .output()
         .expect("run python3 CLI tick setup");
     assert!(
@@ -591,6 +594,28 @@ fn core_difftest_frozen_golden_matches_adapter() {
         fs::read_to_string(&report_path).unwrap_or_default()
     );
 
+    const FROZEN_GOLDEN_COUNT: u64 = 1055;
+    const FROZEN_GOLDEN_SHA256: &str =
+        "3952b45305a02ff60cc2b15708f89d085e28a0085a1b7d74ca04ef72283a3707";
+    const LEGACY_CORE_ENGINE_STRIPPED_COUNT: u64 = 15;
+
+    let sha_out = Command::new("python3")
+        .arg("-c")
+        .arg("import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())")
+        .arg(&golden_path)
+        .output()
+        .expect("compute frozen golden sha256");
+    assert!(
+        sha_out.status.success(),
+        "failed to compute sha256: {}",
+        String::from_utf8_lossy(&sha_out.stderr)
+    );
+    let actual_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+    assert_eq!(
+        actual_sha, FROZEN_GOLDEN_SHA256,
+        "frozen golden SHA-256 mismatch"
+    );
+
     let report: Value =
         serde_json::from_str(&fs::read_to_string(&report_path).expect("read report.json"))
             .expect("parse report.json");
@@ -600,10 +625,24 @@ fn core_difftest_frozen_golden_matches_adapter() {
     let matched = summary["matched_cases"].as_u64().unwrap();
     let mismatched = summary["mismatched_cases"].as_u64().unwrap();
     let errors = summary["error_cases"].as_u64().unwrap();
+    let excluded = summary["excluded_cases"].as_u64().unwrap();
     let by_op = summary["by_op"].as_object().expect("summary.by_op object");
 
-    assert!(compared > 0, "compared_cases must be > 0: {report}");
-    assert_eq!(compared, total, "not all cases compared: {report}");
+    assert_eq!(total, FROZEN_GOLDEN_COUNT, "frozen golden total_cases mismatch: {report}");
+    assert_eq!(
+        excluded, LEGACY_CORE_ENGINE_STRIPPED_COUNT,
+        "unexpected excluded_cases: {report}"
+    );
+    assert_eq!(
+        summary["excluded_by_reason"],
+        serde_json::json!({"legacy_core_engine_stripped": LEGACY_CORE_ENGINE_STRIPPED_COUNT}),
+        "unexpected excluded_by_reason: {report}"
+    );
+    assert_eq!(
+        compared,
+        total - excluded,
+        "compared_cases must equal total - excluded: {report}"
+    );
     assert_eq!(matched, compared, "not all cases matched: {report}");
     assert_eq!(mismatched, 0, "unexpected mismatches: {report}");
     assert_eq!(errors, 0, "unexpected errors: {report}");
@@ -612,9 +651,12 @@ fn core_difftest_frozen_golden_matches_adapter() {
     assert_eq!(by_op.len(), 15, "expected all 15 ops in summary.by_op: {report}");
     for (op, counts) in by_op {
         let op_total = counts["total"].as_u64().unwrap();
+        let op_compared = counts["compared"].as_u64().unwrap();
         let op_matched = counts["matched"].as_u64().unwrap();
+        let op_excluded = counts["excluded"].as_u64().unwrap();
         assert!(op_total > 0, "op {op} has 0 cases");
-        assert_eq!(op_matched, op_total, "op {op} mismatch: {counts}");
+        assert_eq!(op_compared + op_excluded, op_total, "op {op} count mismatch: {counts}");
+        assert_eq!(op_matched, op_compared, "op {op} mismatch: {counts}");
     }
 }
 
