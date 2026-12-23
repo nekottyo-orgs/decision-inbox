@@ -2659,6 +2659,138 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
                 difftest_mod._sqlite_ro(self.db)
         fake_conn_close_err.close.assert_called_once_with()
 
+    def test_golden_task_info_preserves_claimed_at_and_baseline(self):
+        records = [
+            {
+                'type': 'header',
+                'initial_tasks': [
+                    {
+                        'task_id': 'init-doing',
+                        'kind': 'event',
+                        'dedup_key': 'k1',
+                        'created_at': '2026-01-01T00:00:00Z',
+                        'claimed_at': '2026-01-01T00:05:00Z',
+                        'lane': 'doing',
+                        'updated_at': '2026-01-01T00:06:00Z',
+                    },
+                    {
+                        'task_id': 'init-empty',
+                        'kind': 'event',
+                        'dedup_key': 'k2',
+                        'created_at': '2026-01-01T00:00:00Z',
+                        'claimed_at': '',
+                        'lane': 'doing',
+                        'updated_at': '2026-01-01T00:06:00Z',
+                    },
+                    {
+                        'task_id': 'init-missing',
+                        'kind': 'event',
+                        'dedup_key': 'k3',
+                        'created_at': '2026-01-01T00:00:00Z',
+                        'lane': 'doing',
+                        'updated_at': '2026-01-01T00:06:00Z',
+                    },
+                ],
+            },
+            {
+                'type': 'run',
+                'tasks_created': [
+                    {
+                        'task_id': 'run-final-wins',
+                        'kind': 'event',
+                        'dedup_key': 'k4',
+                        'created_at': '2026-01-01T01:00:00Z',
+                        'claimed_at': '2026-01-01T01:02:00Z',
+                    },
+                    {
+                        'task_id': 'run-item-fallback',
+                        'kind': 'event',
+                        'dedup_key': 'k5',
+                        'created_at': '2026-01-01T01:00:00Z',
+                        'claimed_at': '2026-01-01T01:03:00Z',
+                    },
+                ],
+                'tasks_final': [
+                    {
+                        'task_id': 'run-final-wins',
+                        'lane': 'doing',
+                        'claimed_at': '2026-01-01T01:10:00Z',
+                        'updated_at': '2026-01-01T01:11:00Z',
+                    },
+                    {
+                        'task_id': 'run-item-fallback',
+                        'lane': 'doing',
+                        'updated_at': '2026-01-01T01:11:00Z',
+                    },
+                ],
+            },
+            {
+                'type': 'stagnation',
+                'created': True,
+                'task': {
+                    'task_id': 'stag-doing',
+                    'kind': 'stagnation',
+                    'dedup_key': '',
+                    'created_at': '2026-01-01T02:00:00Z',
+                    'claimed_at': '2026-01-01T02:05:00Z',
+                },
+                'task_final': {
+                    'lane': 'doing',
+                    'updated_at': '2026-01-01T02:06:00Z',
+                },
+            },
+        ]
+
+        info = difftest_mod._golden_task_info(records)
+        self.assertEqual(info['init-doing']['claimed_at'], '2026-01-01T00:05:00Z')
+        self.assertEqual(info['init-empty']['claimed_at'], '')
+        self.assertIsNone(info['init-missing']['claimed_at'])
+        self.assertEqual(info['run-final-wins']['claimed_at'], '2026-01-01T01:10:00Z')
+        self.assertEqual(info['run-item-fallback']['claimed_at'], '2026-01-01T01:03:00Z')
+        self.assertEqual(info['stag-doing']['claimed_at'], '2026-01-01T02:05:00Z')
+
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['init-doing'], None),
+            '2026-01-01T00:05:00Z',
+        )
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['run-final-wins'], None),
+            '2026-01-01T01:10:00Z',
+        )
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['run-item-fallback'], None),
+            '2026-01-01T01:03:00Z',
+        )
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['stag-doing'], None),
+            '2026-01-01T02:05:00Z',
+        )
+        # 境界値: claimed_at が空文字・欠落の doing task は created_at にフォールバックする。
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['init-empty'], None),
+            '2026-01-01T00:00:00Z',
+        )
+        self.assertEqual(
+            difftest_mod._golden_candidate_baseline_at(info['init-missing'], None),
+            '2026-01-01T00:00:00Z',
+        )
+
+    def test_main_disables_int_max_str_digits_when_supported(self):
+        fake_parser = mock.Mock()
+        fake_args = mock.Mock()
+        fake_args.func.return_value = 0
+        fake_parser.parse_args.return_value = fake_args
+
+        with mock.patch.object(difftest_mod, 'build_parser', return_value=fake_parser):
+            with mock.patch.object(difftest_mod.sys, 'set_int_max_str_digits') as mock_set:
+                self.assertEqual(difftest_mod.main([]), 0)
+                mock_set.assert_called_once_with(0)
+
+            with mock.patch.object(
+                difftest_mod.sys, 'set_int_max_str_digits', side_effect=AttributeError
+            ):
+                self.assertEqual(difftest_mod.main([]), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
