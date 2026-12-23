@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from scripts import core_difftest  # noqa: E402
 
 SCRIPT = ROOT / 'scripts' / 'core_difftest.py'
+GOLDEN_CASES_PATH = ROOT / 'tests' / 'fixtures' / 'core_difftest_cases.jsonl'
 
 
 def _find_cargo():
@@ -834,6 +836,35 @@ finally:
         self.assertEqual(mut_rep['summary']['error_cases'], 0)
         self.assertEqual(mut_rep['summary']['mismatched_cases'], 4)
         self.assertTrue(all(m['field'] == '$.error' for m in mut_rep['mismatches']))
+
+    def test_frozen_golden_cases_match_rust_adapter_and_mutation_fails(self):
+        # fail-closed: ゴールデン欠落・破損 JSON は skip せずそのまま失敗させる
+        cases = core_difftest._read_jsonl(GOLDEN_CASES_PATH)
+        self.assertGreater(len(cases), 0)
+
+        report = core_difftest.run_cases(cases, adapter_cmd=[self.adapter_bin])
+        summary = report['summary']
+        self.assertEqual(summary['total_cases'], len(cases), report['mismatches'][:3])
+        self.assertEqual(summary['compared_cases'], len(cases), report['mismatches'][:3])
+        self.assertEqual(summary['matched_cases'], len(cases), report['mismatches'][:3])
+        self.assertEqual(summary['mismatched_cases'], 0, report['mismatches'][:3])
+        self.assertEqual(summary['error_cases'], 0, report['mismatches'][:3])
+        self.assertEqual(report['mismatches'], [])
+        self.assertEqual(report['warnings'], [])
+        self.assertEqual(set(summary['by_op'].keys()), set(core_difftest.SUPPORTED_OPS))
+
+        # 変異チェック: 凍結ゴールデンの 1 ケースだけ expected を書き換えると不一致として失敗する
+        target = next((c for c in cases if c.get('op') == 'due_info' and c.get('expected', {}).get('ok') is True), None)
+        self.assertIsNotNone(target)
+        mutated = copy.deepcopy(target)
+        mutated['expected']['is_due'] = not mutated['expected']['is_due']
+        mut_rep = core_difftest.run_cases([mutated], adapter_cmd=[self.adapter_bin])
+        self.assertEqual(mut_rep['summary']['compared_cases'], 1)
+        self.assertEqual(mut_rep['summary']['matched_cases'], 0)
+        self.assertEqual(mut_rep['summary']['mismatched_cases'], 1)
+        self.assertEqual(mut_rep['summary']['error_cases'], 0)
+        self.assertEqual(mut_rep['mismatches'][0]['op'], 'due_info')
+        self.assertEqual(mut_rep['mismatches'][0]['field'], '$.is_due')
 
 
 if __name__ == '__main__':

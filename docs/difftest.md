@@ -160,7 +160,23 @@ header の `checks` で `fault_history_maybe_truncated` が立っている check
 
 §1–§4 の台帳ゴールデン再生 (`scripts/difftest.py`) は `commit_check_run` の run ケース (C4–C9) を扱うが、設定変更履歴や wake 試行履歴、tick 予算・deadline 等は台帳 DB に残らず、外部アダプタ使用時は滞留 (C10) も比較対象外 (`adapter_stagnation_unsupported`) となる。
 
-この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対して、`app.py` の実関数を期待値の正として決定的ケースを生成・比較する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。これにより、C1–C12 の全判断コアについて Python 実装と Rust core の出力一致を offline で再実行可能に検証できる。
+この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。
+
+agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (`core-rs` の `cue-core` / `cue-core-adapter`) を正とし、op 単位 difftest の期待値は `tests/fixtures/core_difftest_cases.jsonl` に凍結したゴールデンを正とする。現行 `app.py` の Python 実装はもう正ではなく (次段で撤去予定)、このゴールデン生成をもって Python 実装からの期待値生成は終了した。ゴールデンの再生成は Python 実装が存在した commit からのみ可能である。
+
+#### 凍結ゴールデンの由来
+
+| 項目 | 値 |
+| --- | --- |
+| ファイル | `tests/fixtures/core_difftest_cases.jsonl` |
+| 生成元 commit | `844f54a0502f2ce7dfbf6cdf60c38638c94c8360` |
+| 生成コマンド | `python3 scripts/core_difftest.py generate --out tests/fixtures/core_difftest_cases.jsonl` |
+| 乱数シード | `848` (既定 `DEFAULT_SEED`) |
+| ケース数 | `1055` (全 15 op、既定 `DEFAULT_RANDOM_COUNTS` + curated ケース) |
+| SHA-256 | `3952b45305a02ff60cc2b15708f89d085e28a0085a1b7d74ca04ef72283a3707` |
+| 生成時 Python | `Python 3.12.3` |
+
+`app.py` 撤去前に再生成が必要になった場合は、Python 実装が存在した commit (`844f54a0502f2ce7dfbf6cdf60c38638c94c8360` 以前) をチェックアウトして同じコマンドを実行し、決定性 (byte 単位の一致) と差分を検証すること。
 
 ### 5.2 両ハーネスの実行方法
 
@@ -193,18 +209,18 @@ python3 scripts/difftest.py replay \
 2. **op 単位 difftest (`scripts/core_difftest.py`)**:
 
 ```sh
-# 私的ディレクトリが未作成なら作成する
+# 凍結ゴールデンを使って Rust アダプタを検証する (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
 PRIV_DIR="${PRIV_DIR:-$(mktemp -d)}"
-
-# 決定的合成ケース生成 (app.py の実関数から expected を計算)
-python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
-
-# Rust アダプタに対して実行 (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
 python3 scripts/core_difftest.py run \
-  --cases "$PRIV_DIR/core-cases.jsonl" \
+  --cases tests/fixtures/core_difftest_cases.jsonl \
   --adapter-cmd ./core-rs/target/release/cue-core-adapter \
   --out "$PRIV_DIR/core-report.json"
+
+# (参考・履歴用) Python 実装が存在した commit でのみ実行できる生成コマンド
+python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
 ```
+
+CI では `tests/test_core_difftest.py` (`CoreDifftestRustAdapterTests.test_frozen_golden_cases_match_rust_adapter_and_mutation_fails`) と `core-rs/cue-core-adapter/tests/difftest_golden.rs` (`core_difftest_frozen_golden_matches_adapter`) が、この凍結ゴールデンに対する Rust アダプタの全件一致を自動検証する。
 
 3. **回帰テスト一式**:
 
@@ -232,7 +248,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 ### 5.4 fail-closed と比較規約
 
-- `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
+- 凍結ゴールデン生成時の `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も一時ディレクトリのスクラッチ DB 等のみを使った。なお、`app.py` の実関数による期待値生成は本 PR の凍結をもって完了し、次段以降は凍結ゴールデンと Rust 実装が検証の正となる。
 - `due_info` の curated ケースのうちオフセット後ろの小数秒 (`2023-11-14T22:13:20+00:00.500`) は CPython 3.12.3 の `datetime.fromisoformat` における 2 つの癖の複合 — (a) 秒を省略したオフセット小数 (`+HH:MM.fff`) の受理 (gh-115225 系) と (b) ゼロオフセット時の小数部無視 (gh-152079、`+00:00:00.500` でも起きる) — に合わせた仕様であり、現在は `app._parse_iso_ts` が Python バージョン非依存の直接パースで `core-rs` (`parse_iso_ts`) と同じ契約を実装している (`generate` 側の `app._parse_iso_ts` 事前プローブも互換ガードとして維持している)。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
 - `--cases` JSONL の読み込み段階 (`_read_jsonl`) で不正な JSON (RFC 8259 外の `NaN`/`Infinity` や `1e400` 等の非有限 float を含む) または JSON オブジェクト以外の行を検出した場合は、ケース実行・レポート生成に進む前に標準エラーへメッセージを出して終了コード `2` で失敗する (レポート JSON は出力されず、`error_cases` にも計上されない)。
