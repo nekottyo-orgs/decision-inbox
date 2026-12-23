@@ -2,7 +2,7 @@
 
 ## 0. 目的と位置づけ
 
-新旧実装の判断一致を機械的に測るための基盤を定義する。形式検証 (Lean / Alloy) が仕様レベルの性質を担うのに対し、この基盤は過去の実台帳に記録された判断をゴールデンとして、新しい実装 (将来の新言語コア) に同じ入力を流したときの判断が一致するかを測る。移行時の安全網として使う。
+判断コアの判断一致を機械的に測るための基盤を定義する。形式検証 (Lean / Alloy) が仕様レベルの性質を担うのに対し、この基盤は過去の実台帳に記録された判断および凍結ゴールデン (`tests/fixtures/core_difftest_cases.jsonl`) を期待値の正として、判断コア (Rust 実装: `core-rs`) に同じ入力を流したときの判断が一致するかを測る。
 
 判断の対象範囲は `docs/core-boundary.md` のコア区分に従う。
 
@@ -108,7 +108,7 @@ stagnation:
 
 - タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。`created_at` が同一のタスクが複数あり、ゴールデン側と再生側で選ばれた `oldest_task_id` が同着により異なる場合 (両タスクのゴールデン記録上の `created_at` が一致する場合) は、埋め込み ID をプレースホルダへ置換して一致とみなす。
 - Python アダプタは `app.py` の `commit_check_run` を直接呼び、コミット後の DB 差分から判断結果を組み立てる。
-- 外部アダプタ (将来の新言語実装) は `--adapter-cmd` で指定し、UTF-8 エンコードのケース JSON を標準入力で受け取り、UTF-8 エンコードの判断 JSON を標準出力に返す形とする。ケース JSON には run の判断入力 (check 設定、時刻、`exit_code`、`aborted` (run の `outcome` が `"aborted"` の場合 `true`)、`stdout_excerpt` / `stderr_excerpt`、`clock_anomaly`、入力側 `fidelity`) と、事前状態として必要な `checks` 行・open タスク一覧 (`dedup_key` と `kind`)・`tick`・`stagnation` 設定を含める。**ケース JSON には期待結果 (`outcome` / `events` / `events_deferred` / `tasks_created` / `tasks_final` / `fault_task_created`) を含めない**。
+- 外部アダプタ (Rust 実装 `cue-core-adapter` 等) は `--adapter-cmd` で指定し、UTF-8 エンコードのケース JSON を標準入力で受け取り、UTF-8 エンコードの判断 JSON を標準出力に返す形とする。ケース JSON には run の判断入力 (check 設定、時刻、`exit_code`、`aborted` (run の `outcome` が `"aborted"` の場合 `true`)、`stdout_excerpt` / `stderr_excerpt`、`clock_anomaly`、入力側 `fidelity`) と、事前状態として必要な `checks` 行・open タスク一覧 (`dedup_key` と `kind`)・`tick`・`stagnation` 設定を含める。**ケース JSON には期待結果 (`outcome` / `events` / `events_deferred` / `tasks_created` / `tasks_final` / `fault_task_created`) を含めない**。
 - `--adapter-cmd` には**信頼できるアダプタだけを指定すること**。外部アダプタは記録済み check 出力と再構成状態を受け取り、呼び出し元と同じ権限 (identity)・環境変数・作業ディレクトリを継承して実行され (文字列指定時はシェル経由)、タイムアウトは強制終了のための上限であって sandbox ではない。
 - 滞留の比較は、header に滞留設定がある場合に限り、tick ごとに `detect_task_stagnation` 相当を tick の終了時に呼び、起票の有無と作られたタスクの正規化内容を比較する。呼び出しの時刻引数にはその tick の開始時刻 (`check_ticks.started_at`) を渡す (`app.py` が `tick_started_ts` を渡す実装に合わせる)。ただし外部アダプタ (`--adapter-cmd`) 使用時は Python 実装による肩代わりを避けるため滞留レコードを比較対象外とし、レポートのサマリで `excluded` に理由 `adapter_stagnation_unsupported` 付きで数える。
 
@@ -139,7 +139,7 @@ header の `checks` で `fault_history_maybe_truncated` が立っている check
 ## 3. 基盤自体の検証 (完了条件との対応)
 
 - 抽出と再生が再実行可能な形 (スクリプトまたはテスト) になっていること → `scripts/difftest.py` の `extract` / `replay` サブコマンドと `tests/test_difftest.py`。
-- 現行 Python 実装同士で全件一致すること:
+- ゴールデンとの照合で全件一致すること (台帳再生ハーネスの自己整合テストでは Python アダプタ経路を使用):
   - 合成フィクスチャ台帳 (実際の tick を scripted check で駆動して作る台帳) では、**全ケース一致**をテストで要求する。フィクスチャは ok_silent / fired / suppressed / failed_exit / failed_output / fault 閾値到達による故障起票 / 滞留起票を含むこと。
   - 実台帳では、fidelity が完全なケース (切り詰め疑い・置換疑いなし、抑止が完了近似に依存しない) の全件一致を確認し、対象外ケースは件数と理由を報告する。
 - 基盤が差分を検出できることの証跡として、ゴールデンの判断を 1 件人為的に書き換えた場合に、レポートがそのケースだけを不一致として挙げることをテストで確認する。
@@ -160,7 +160,23 @@ header の `checks` で `fault_history_maybe_truncated` が立っている check
 
 §1–§4 の台帳ゴールデン再生 (`scripts/difftest.py`) は `commit_check_run` の run ケース (C4–C9) を扱うが、設定変更履歴や wake 試行履歴、tick 予算・deadline 等は台帳 DB に残らず、外部アダプタ使用時は滞留 (C10) も比較対象外 (`adapter_stagnation_unsupported`) となる。
 
-この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対して、`app.py` の実関数を期待値の正として決定的ケースを生成・比較する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。これにより、C1–C12 の全判断コアについて Python 実装と Rust core の出力一致を offline で再実行可能に検証できる。
+この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。
+
+agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (`core-rs` の `cue-core` / `cue-core-adapter`) を正とし、op 単位 difftest の期待値は `tests/fixtures/core_difftest_cases.jsonl` に凍結したゴールデンを正とする。現行 `app.py` の Python 実装はもう正ではなく (次段で撤去予定)、このゴールデン生成をもって Python 実装からの期待値生成は終了した。ゴールデンの再生成は Python 実装が存在した commit からのみ可能である。
+
+#### 凍結ゴールデンの由来
+
+| 項目 | 値 |
+| --- | --- |
+| ファイル | `tests/fixtures/core_difftest_cases.jsonl` |
+| 生成元 commit | `844f54a0502f2ce7dfbf6cdf60c38638c94c8360` |
+| 生成コマンド | `python3 scripts/core_difftest.py generate --out tests/fixtures/core_difftest_cases.jsonl` |
+| 乱数シード | `848` (既定 `DEFAULT_SEED`) |
+| ケース数 | `1055` (全 15 op、既定 `DEFAULT_RANDOM_COUNTS` + curated ケース) |
+| SHA-256 | `3952b45305a02ff60cc2b15708f89d085e28a0085a1b7d74ca04ef72283a3707` |
+| 生成時 Python | `Python 3.12.3` |
+
+凍結ゴールデンの再生成が必要になった場合は、`app.py` 内の Python 判断コア撤去後であっても、生成元 commit `844f54a0502f2ce7dfbf6cdf60c38638c94c8360` を別 worktree にチェックアウトして同じコマンドを実行し、決定性 (byte 単位の一致) と差分を検証すること。なお、fixture が既に存在する場所で実行する場合は `--overwrite` が必要である (`--overwrite` 無しでは終了コード `2` で拒否される)。
 
 ### 5.2 両ハーネスの実行方法
 
@@ -193,18 +209,18 @@ python3 scripts/difftest.py replay \
 2. **op 単位 difftest (`scripts/core_difftest.py`)**:
 
 ```sh
-# 私的ディレクトリが未作成なら作成する
+# 凍結ゴールデンを使って Rust アダプタを検証する (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
 PRIV_DIR="${PRIV_DIR:-$(mktemp -d)}"
-
-# 決定的合成ケース生成 (app.py の実関数から expected を計算)
-python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
-
-# Rust アダプタに対して実行 (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
 python3 scripts/core_difftest.py run \
-  --cases "$PRIV_DIR/core-cases.jsonl" \
+  --cases tests/fixtures/core_difftest_cases.jsonl \
   --adapter-cmd ./core-rs/target/release/cue-core-adapter \
   --out "$PRIV_DIR/core-report.json"
+
+# (参考・履歴用) Python 実装が存在した commit でのみ実行できる生成コマンド
+python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
 ```
+
+CI では `tests/test_core_difftest.py` (`CoreDifftestRustAdapterTests.test_frozen_golden_cases_match_rust_adapter_and_mutation_fails`) と `core-rs/cue-core-adapter/tests/difftest_golden.rs` (`core_difftest_frozen_golden_matches_adapter`) が、この凍結ゴールデンに対する Rust アダプタの全件一致を自動検証する。
 
 3. **回帰テスト一式**:
 
@@ -232,7 +248,7 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 ### 5.4 fail-closed と比較規約
 
-- `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も `app.py` の実関数をスクラッチ DB 等に対して直接駆動して期待出力を得る。
+- 凍結ゴールデン生成時の `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も一時ディレクトリのスクラッチ DB 等のみを使った。なお、op 単位 difftest の期待値は凍結ゴールデン (`tests/fixtures/core_difftest_cases.jsonl`) を正とし、判断コアは Rust 実装 (`core-rs`) を正とする (`app.py` 内の Python 判断コアからの期待値生成は完了済み)。
 - `due_info` の curated ケースのうちオフセット後ろの小数秒 (`2023-11-14T22:13:20+00:00.500`) は CPython 3.12.3 の `datetime.fromisoformat` における 2 つの癖の複合 — (a) 秒を省略したオフセット小数 (`+HH:MM.fff`) の受理 (gh-115225 系) と (b) ゼロオフセット時の小数部無視 (gh-152079、`+00:00:00.500` でも起きる) — に合わせた仕様であり、現在は `app._parse_iso_ts` が Python バージョン非依存の直接パースで `core-rs` (`parse_iso_ts`) と同じ契約を実装している (`generate` 側の `app._parse_iso_ts` 事前プローブも互換ガードとして維持している)。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
 - `--cases` JSONL の読み込み段階 (`_read_jsonl`) で不正な JSON (RFC 8259 外の `NaN`/`Infinity` や `1e400` 等の非有限 float を含む) または JSON オブジェクト以外の行を検出した場合は、ケース実行・レポート生成に進む前に標準エラーへメッセージを出して終了コード `2` で失敗する (レポート JSON は出力されず、`error_cases` にも計上されない)。

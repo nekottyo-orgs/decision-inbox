@@ -543,6 +543,82 @@ subprocess.run(
 }
 
 #[test]
+fn core_difftest_frozen_golden_matches_adapter() {
+    let root = repo_root();
+    let core_difftest_py = root.join("scripts").join("core_difftest.py");
+    let golden_path = root
+        .join("tests")
+        .join("fixtures")
+        .join("core_difftest_cases.jsonl");
+    let adapter_bin = env!("CARGO_BIN_EXE_cue-core-adapter");
+    assert!(
+        core_difftest_py.is_file(),
+        "core_difftest.py missing: {}",
+        core_difftest_py.display()
+    );
+    assert!(
+        golden_path.is_file(),
+        "frozen golden fixture missing: {}",
+        golden_path.display()
+    );
+    assert!(
+        Path::new(adapter_bin).is_file(),
+        "adapter binary missing: {adapter_bin}"
+    );
+
+    let temp = TempDir::new("cue-core-op-golden");
+    let report_path = temp.path.join("report.json");
+    let adapter_cmd = shell_quote(adapter_bin);
+
+    let output = Command::new("python3")
+        .arg(&core_difftest_py)
+        .arg("run")
+        .arg("--cases")
+        .arg(&golden_path)
+        .arg("--adapter-cmd")
+        .arg(&adapter_cmd)
+        .arg("--out")
+        .arg(&report_path)
+        .output()
+        .expect("run core_difftest.py run against frozen golden");
+
+    assert!(
+        output.status.success(),
+        "core_difftest frozen golden failed (rc={:?}): stdout={} stderr={} report={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&report_path).unwrap_or_default()
+    );
+
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).expect("read report.json"))
+            .expect("parse report.json");
+    let summary = &report["summary"];
+    let total = summary["total_cases"].as_u64().unwrap();
+    let compared = summary["compared_cases"].as_u64().unwrap();
+    let matched = summary["matched_cases"].as_u64().unwrap();
+    let mismatched = summary["mismatched_cases"].as_u64().unwrap();
+    let errors = summary["error_cases"].as_u64().unwrap();
+    let by_op = summary["by_op"].as_object().expect("summary.by_op object");
+
+    assert!(compared > 0, "compared_cases must be > 0: {report}");
+    assert_eq!(compared, total, "not all cases compared: {report}");
+    assert_eq!(matched, compared, "not all cases matched: {report}");
+    assert_eq!(mismatched, 0, "unexpected mismatches: {report}");
+    assert_eq!(errors, 0, "unexpected errors: {report}");
+    assert_eq!(report["mismatches"], serde_json::json!([]));
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    assert_eq!(by_op.len(), 15, "expected all 15 ops in summary.by_op: {report}");
+    for (op, counts) in by_op {
+        let op_total = counts["total"].as_u64().unwrap();
+        let op_matched = counts["matched"].as_u64().unwrap();
+        assert!(op_total > 0, "op {op} has 0 cases");
+        assert_eq!(op_matched, op_total, "op {op} mismatch: {counts}");
+    }
+}
+
+#[test]
 fn shell_quote_escapes_spaces_quotes_and_metacharacters() {
     assert_eq!(shell_quote("/tmp/cue-core-adapter"), "'/tmp/cue-core-adapter'");
     assert_eq!(
