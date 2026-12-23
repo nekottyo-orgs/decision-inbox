@@ -1,5 +1,6 @@
 import contextlib
 from datetime import datetime, timezone
+import os
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +27,29 @@ from app import (
     run_check_tick,
 )
 from test_app import StoreTestCase
+
+
+def _resolve_adapter_binary(repo_root=None, env=None):
+    """Resolve cue-core-adapter binary with env overrides before legacy paths."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    environ = os.environ if env is None else env
+    candidates = []
+    adapter_env = (environ.get('DECISION_INBOX_CORE_ADAPTER') or '').strip()
+    if adapter_env:
+        candidates.append(Path(adapter_env))
+    cargo_target = (environ.get('CARGO_TARGET_DIR') or '').strip()
+    if cargo_target:
+        target_dir = Path(cargo_target)
+        candidates.extend((
+            target_dir / 'debug' / 'cue-core-adapter',
+            target_dir / 'release' / 'cue-core-adapter',
+        ))
+    candidates.extend((
+        root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
+        root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
+        root / 'cue-core-adapter',
+    ))
+    return next((p for p in candidates if p.is_file()), None)
 
 
 def _git(repo, *args):
@@ -804,16 +828,7 @@ class TaskStagnationTests(StoreTestCase):
         self.assertEqual(len(self.notices()), 1)
 
     def test_validate_config_and_detect_stagnation_rust_engine_parity(self):
-        import os
-        repo_root = Path(__file__).resolve().parents[1]
-        adapter = next(
-            (p for p in (
-                repo_root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
-                repo_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
-                repo_root / 'cue-core-adapter',
-            ) if p.is_file()),
-            None,
-        )
+        adapter = _resolve_adapter_binary()
         if adapter is None:
             self.skipTest('cue-core-adapter binary not built')
         self.commit_config(
@@ -881,15 +896,99 @@ class TaskStagnationTests(StoreTestCase):
     # --- 32 文字 UUID 切り詰め防止・末尾保持・done 後の再通知抑止・境界値 ---
 
     def _find_adapter_binary(self):
-        repo_root = Path(__file__).resolve().parents[1]
-        return next(
-            (p for p in (
-                repo_root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter',
-                repo_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter',
-                repo_root / 'cue-core-adapter',
-            ) if p.is_file()),
-            None,
-        )
+        return _resolve_adapter_binary()
+
+    def test_resolve_adapter_binary_priority_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_root = base / 'repo'
+            cargo_dir = base / 'cargo-target'
+            env_bin = base / 'override' / 'custom-adapter'
+            cargo_debug = cargo_dir / 'debug' / 'cue-core-adapter'
+            cargo_release = cargo_dir / 'release' / 'cue-core-adapter'
+            legacy_debug = repo_root / 'core-rs' / 'target' / 'debug' / 'cue-core-adapter'
+            legacy_release = repo_root / 'core-rs' / 'target' / 'release' / 'cue-core-adapter'
+            legacy_root = repo_root / 'cue-core-adapter'
+
+            # 候補が無いときは None
+            self.assertIsNone(_resolve_adapter_binary(repo_root=repo_root, env={}))
+
+            def touch(path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('#!/bin/sh\n', encoding='utf-8')
+
+            touch(legacy_root)
+            self.assertEqual(_resolve_adapter_binary(repo_root=repo_root, env={}), legacy_root)
+
+            touch(legacy_release)
+            self.assertEqual(_resolve_adapter_binary(repo_root=repo_root, env={}), legacy_release)
+
+            touch(legacy_debug)
+            self.assertEqual(_resolve_adapter_binary(repo_root=repo_root, env={}), legacy_debug)
+
+            # CARGO_TARGET_DIR が空 / 不存在なら従来パスへ倒れる
+            self.assertEqual(
+                _resolve_adapter_binary(repo_root=repo_root, env={'CARGO_TARGET_DIR': ''}),
+                legacy_debug,
+            )
+            self.assertEqual(
+                _resolve_adapter_binary(repo_root=repo_root, env={'CARGO_TARGET_DIR': str(base / 'missing')}),
+                legacy_debug,
+            )
+
+            touch(cargo_release)
+            self.assertEqual(
+                _resolve_adapter_binary(repo_root=repo_root, env={'CARGO_TARGET_DIR': str(cargo_dir)}),
+                cargo_release,
+            )
+
+            touch(cargo_debug)
+            self.assertEqual(
+                _resolve_adapter_binary(repo_root=repo_root, env={'CARGO_TARGET_DIR': str(cargo_dir)}),
+                cargo_debug,
+            )
+
+            # DECISION_INBOX_CORE_ADAPTER が空 / 不存在 / ディレクトリなら次候補へ倒れる
+            self.assertEqual(
+                _resolve_adapter_binary(
+                    repo_root=repo_root,
+                    env={'DECISION_INBOX_CORE_ADAPTER': '', 'CARGO_TARGET_DIR': str(cargo_dir)},
+                ),
+                cargo_debug,
+            )
+            self.assertEqual(
+                _resolve_adapter_binary(
+                    repo_root=repo_root,
+                    env={'DECISION_INBOX_CORE_ADAPTER': str(base / 'nope'), 'CARGO_TARGET_DIR': str(cargo_dir)},
+                ),
+                cargo_debug,
+            )
+            self.assertEqual(
+                _resolve_adapter_binary(
+                    repo_root=repo_root,
+                    env={'DECISION_INBOX_CORE_ADAPTER': str(base / 'nope')},
+                ),
+                legacy_debug,
+            )
+            self.assertEqual(
+                _resolve_adapter_binary(
+                    repo_root=repo_root,
+                    env={'DECISION_INBOX_CORE_ADAPTER': str(cargo_dir), 'CARGO_TARGET_DIR': str(cargo_dir)},
+                ),
+                cargo_debug,
+            )
+
+            touch(env_bin)
+            self.assertEqual(
+                _resolve_adapter_binary(
+                    repo_root=repo_root,
+                    env={'DECISION_INBOX_CORE_ADAPTER': str(env_bin), 'CARGO_TARGET_DIR': str(cargo_dir)},
+                ),
+                env_bin,
+            )
+
+            with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(env_bin)}):
+                self.assertEqual(self._find_adapter_binary(), env_bin)
 
     def test_real_uuid_request_truncation_safety_and_renotify_suppression(self):
         import os

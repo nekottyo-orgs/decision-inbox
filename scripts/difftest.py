@@ -1331,7 +1331,7 @@ def _replay_with_external(scratch, header, tick, run, adapter_cmd):
 
 
 def _golden_task_info(records):
-    """ゴールデン内の task_id -> {kind, dedup_key, created_at, source, final_lane, updated_at} 対応。"""
+    """ゴールデン内の task_id -> {kind, dedup_key, created_at, claimed_at, source, final_lane, updated_at} 対応。"""
     info = {}
     header = records[0]
     for item in header.get('initial_tasks', []):
@@ -1339,6 +1339,7 @@ def _golden_task_info(records):
             'kind': item.get('kind'),
             'dedup_key': item.get('dedup_key'),
             'created_at': item.get('created_at'),
+            'claimed_at': item.get('claimed_at'),
             'source': 'initial',
             'final_lane': item.get('lane'),
             'updated_at': item.get('updated_at'),
@@ -1358,6 +1359,7 @@ def _golden_task_info(records):
                         'kind': item.get('kind'),
                         'dedup_key': item.get('dedup_key'),
                         'created_at': item.get('created_at'),
+                        'claimed_at': final.get('claimed_at') or item.get('claimed_at'),
                         'source': 'run',
                         'final_lane': final.get('lane'),
                         'updated_at': final.get('updated_at'),
@@ -1370,6 +1372,7 @@ def _golden_task_info(records):
                     'kind': item.get('kind'),
                     'dedup_key': item.get('dedup_key'),
                     'created_at': item.get('created_at'),
+                    'claimed_at': item.get('claimed_at'),
                     'source': 'stagnation',
                     'final_lane': final.get('lane'),
                     'updated_at': final.get('updated_at'),
@@ -2057,6 +2060,11 @@ def build_parser():
 
 
 def main(argv=None):
+    # Rust 側との parity のため、巨大桁数の整数文字列でも int() 変換を止めない。
+    try:
+        sys.set_int_max_str_digits(0)
+    except AttributeError:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
