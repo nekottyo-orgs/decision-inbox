@@ -2709,6 +2709,20 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
                         'created_at': '2026-01-01T01:00:00Z',
                         'claimed_at': '2026-01-01T01:03:00Z',
                     },
+                    {
+                        'task_id': 'run-final-empty-fallback',
+                        'kind': 'event',
+                        'dedup_key': 'k6',
+                        'created_at': '2026-01-01T01:00:00Z',
+                        'claimed_at': '2026-01-01T01:04:00Z',
+                    },
+                    {
+                        'task_id': 'run-final-none-fallback',
+                        'kind': 'event',
+                        'dedup_key': 'k7',
+                        'created_at': '2026-01-01T01:00:00Z',
+                        'claimed_at': '2026-01-01T01:05:00Z',
+                    },
                 ],
                 'tasks_final': [
                     {
@@ -2720,6 +2734,18 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
                     {
                         'task_id': 'run-item-fallback',
                         'lane': 'doing',
+                        'updated_at': '2026-01-01T01:11:00Z',
+                    },
+                    {
+                        'task_id': 'run-final-empty-fallback',
+                        'lane': 'doing',
+                        'claimed_at': '',
+                        'updated_at': '2026-01-01T01:11:00Z',
+                    },
+                    {
+                        'task_id': 'run-final-none-fallback',
+                        'lane': 'doing',
+                        'claimed_at': None,
                         'updated_at': '2026-01-01T01:11:00Z',
                     },
                 ],
@@ -2747,6 +2773,8 @@ class ReplayCompletenessAndScratchSafetyTests(DiffTestFixture):
         self.assertIsNone(info['init-missing']['claimed_at'])
         self.assertEqual(info['run-final-wins']['claimed_at'], '2026-01-01T01:10:00Z')
         self.assertEqual(info['run-item-fallback']['claimed_at'], '2026-01-01T01:03:00Z')
+        self.assertEqual(info['run-final-empty-fallback']['claimed_at'], '2026-01-01T01:04:00Z')
+        self.assertEqual(info['run-final-none-fallback']['claimed_at'], '2026-01-01T01:05:00Z')
         self.assertEqual(info['stag-doing']['claimed_at'], '2026-01-01T02:05:00Z')
 
         self.assertEqual(
