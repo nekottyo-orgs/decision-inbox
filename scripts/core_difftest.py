@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """op 単位の offline difftest ハーネス (C1–C3, C10–C12)。
 
-cue-core-adapter が提供する 15 op について、app.py の実関数を期待値の正として
-決定的ケース JSONL ({op, input, expected}) を生成し (generate)、
+cue-core-adapter が提供する 15 op について、凍結ゴールデン
+(`tests/fixtures/core_difftest_cases.jsonl`) を期待値の正とし、
 外部アダプタ (Rust バイナリ等) に通して比較レポート JSON を出力する (run)。
+
+`generate` サブコマンドは凍結ゴールデン生成時の経路として残置されており、
+次段 (PR2) で撤去予定。
 
 台帳 DB (本番) は一切開かず、合成入力と一時ディレクトリのスクラッチ DB のみを使う。
 """
@@ -3873,7 +3876,7 @@ def _cmd_run(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description='cue-core-adapter 15 op に対する Python↔Rust offline difftest ハーネス',
+        description='cue-core-adapter 15 op に対する凍結ゴールデン offline difftest ハーネス',
     )
     sub = parser.add_subparsers(dest='command', required=True)
 
