@@ -504,24 +504,57 @@ class CoreDifftestRustAdapterTests(unittest.TestCase):
             self.assertEqual(mut_data['mismatches'][0]['op'], 'due_info')
             self.assertEqual(mut_data['mismatches'][0]['field'], '$.is_due')
 
-            # CLI 失敗注入 2: legacy core_engine-only invalid ケースの expected 改ざんも RC=1
+            # CLI 失敗注入 2: legacy core_engine-only invalid ケースの応答契約違反 (expected は無変更で除外分岐に到達させる)
             legacy_target = next(
                 c for c in cases
                 if core_difftest._is_legacy_core_engine_only_invalid(c['op'], c['input'], c['expected'])
             )
-            legacy_mut = copy.deepcopy(legacy_target)
-            legacy_mut['expected'] = {'ok': True, 'op': 'validate_config', 'valid': True}
-            legacy_path = tmp_dir / 'mutated-legacy.jsonl'
-            legacy_report = tmp_dir / 'mutated-legacy-report.json'
-            legacy_path.write_text(json.dumps(legacy_mut) + '\n', encoding='utf-8')
-            leg_res = subprocess.run(
-                [sys.executable, str(SCRIPT), 'run', '--cases', str(legacy_path), '--adapter-cmd', adapter_cmd, '--out', str(legacy_report)],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(leg_res.returncode, 1, leg_res.stderr)
-            leg_data = json.loads(legacy_report.read_text(encoding='utf-8'))
-            self.assertEqual(leg_data['summary']['mismatched_cases'], 1)
-            self.assertEqual(leg_data['summary']['excluded_cases'], 0)
+            legacy_path = tmp_dir / 'legacy-single.jsonl'
+            legacy_path.write_text(json.dumps(legacy_target, ensure_ascii=False) + '\n', encoding='utf-8')
+            for label, stub_resp, expected_field in (
+                (
+                    'core_engine_leaked',
+                    {'ok': True, 'op': 'validate_config', 'valid': True, 'checks': [], 'task_stagnation': {}, 'core_engine': {'c1': 'rust'}},
+                    '$.keys',
+                ),
+                (
+                    'missing_checks_and_stagnation',
+                    {'ok': True, 'op': 'validate_config', 'valid': True},
+                    '$.keys',
+                ),
+                (
+                    'unknown_extra_key',
+                    {'ok': True, 'op': 'validate_config', 'valid': True, 'checks': [], 'task_stagnation': {}, 'extra': 1},
+                    '$.keys',
+                ),
+                (
+                    'checks_wrong_type',
+                    {'ok': True, 'op': 'validate_config', 'valid': True, 'checks': {}, 'task_stagnation': {}},
+                    '$.valid',
+                ),
+                (
+                    'still_invalid',
+                    {'ok': True, 'op': 'validate_config', 'valid': False, 'error': {'code': 'unknown_top_level_key', 'message': 'nope'}},
+                    '$.valid',
+                ),
+            ):
+                with self.subTest(legacy_case=label):
+                    stub_path = tmp_dir / f'stub-{label}.py'
+                    stub_path.write_text(
+                        f'#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({stub_resp!r}))\n',
+                        encoding='utf-8',
+                    )
+                    stub_path.chmod(0o755)
+                    legacy_report = tmp_dir / f'legacy-{label}-report.json'
+                    leg_res = subprocess.run(
+                        [sys.executable, str(SCRIPT), 'run', '--cases', str(legacy_path), '--adapter-cmd', str(stub_path), '--out', str(legacy_report)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(leg_res.returncode, 1, leg_res.stderr)
+                    leg_data = json.loads(legacy_report.read_text(encoding='utf-8'))
+                    self.assertEqual(leg_data['summary']['mismatched_cases'], 1)
+                    self.assertEqual(leg_data['summary']['excluded_cases'], 0)
+                    self.assertEqual(leg_data['mismatches'][0]['field'], expected_field)
 
             # CLI 失敗注入 3: 0 件入力 -> RC=1
             empty_path = tmp_dir / 'empty.jsonl'

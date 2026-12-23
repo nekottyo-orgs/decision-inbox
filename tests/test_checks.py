@@ -2681,16 +2681,29 @@ for key in keys:
             drain_lock_held = []
             drain_lock_held_after_cleanup = []
             drain_child_stopped_at_cleanup = []
+            in_run_check_cmd = [False]
+            orig_run_check_cmd = sys.modules['app'].run_check_command
+
+            def spy_run_check_cmd(*args, **kwargs):
+                in_run_check_cmd[0] = True
+                try:
+                    return orig_run_check_cmd(*args, **kwargs)
+                finally:
+                    in_run_check_cmd[0] = False
 
             def interrupting_thread_start(thread_self, *args, **kwargs):
-                if getattr(thread_self, '_target', None) is sys.modules['app']._drain_pipe:
-                    if not drain_pid_file.exists():
-                        return orig_thread_start(thread_self, *args, **kwargs)
+                if in_run_check_cmd[0] and getattr(thread_self, '_target', None) is sys.modules['app']._drain_pipe:
                     drain_calls[0] += 1
                     if drain_calls[0] == interrupt_on_call:
                         dl = time.monotonic() + 5.0
-                        while not drain_pid_file.exists() and time.monotonic() < dl:
+                        while time.monotonic() < dl:
+                            if drain_pid_file.exists() and drain_pid_file.read_text(encoding='utf-8').strip().isdigit():
+                                break
                             time.sleep(0.02)
+                        self.assertTrue(
+                            drain_pid_file.exists() and drain_pid_file.read_text(encoding='utf-8').strip().isdigit(),
+                            f'int_drain.py did not write PID file before drain thread #{interrupt_on_call} interrupt',
+                        )
                         drain_lock_held.append(_check_lock_held(lock_file))
                         raise KeyboardInterrupt()
                 return orig_thread_start(thread_self, *args, **kwargs)
@@ -2699,12 +2712,13 @@ for key in keys:
                 try:
                     return orig_terminate(proc, *args, **kwargs)
                 finally:
-                    if drain_lock_held:
+                    if in_run_check_cmd[0]:
                         d_pid_now = int(drain_pid_file.read_text(encoding='utf-8').strip())
                         drain_child_stopped_at_cleanup.append(_pid_stopped(d_pid_now))
                         drain_lock_held_after_cleanup.append(_check_lock_held(lock_file))
 
-            with mock.patch.object(_threading.Thread, 'start', interrupting_thread_start), \
+            with mock.patch('app.run_check_command', side_effect=spy_run_check_cmd), \
+                    mock.patch.object(_threading.Thread, 'start', interrupting_thread_start), \
                     mock.patch('app._terminate_process_group', side_effect=spy_terminate_c):
                 with self.assertRaises(KeyboardInterrupt):
                     run_check_tick(
@@ -2713,6 +2727,7 @@ for key in keys:
                         kill_grace=0.2,
                         deliver_fn=lambda c, t: True,
                     )
+            self.assertEqual(drain_calls[0], interrupt_on_call, f'interrupt must fire on run_check_command drain thread #{interrupt_on_call}')
             self.assertEqual(drain_lock_held, [True], f'lock must be held on drain thread #{interrupt_on_call} interrupt')
             self.assertEqual(drain_child_stopped_at_cleanup, [True], f'grandchild must be stopped before cleanup returns on drain thread #{interrupt_on_call}')
             self.assertEqual(drain_lock_held_after_cleanup, [True], f'lock must remain held immediately after cleanup on drain thread #{interrupt_on_call}')

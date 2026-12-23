@@ -1601,8 +1601,7 @@ print(json.dumps({{'ok': True, 'op': op}}))
         self.assertEqual(self._read_stub_ops(), [])
 
     def test_f4_prune_filters_non_expired_rows_matches_python_and_respects_deadline(self):
-        # Build two identical DBs with 5 expired runs, 3 non-expired runs, 5 expired empty ticks, 2 non-expired ticks
-        db_py = self.register_db(self.root / 'prune_py.sqlite3')
+        # Build DB with 5 expired runs, 3 non-expired runs, 5 expired empty ticks, 2 non-expired ticks
         db_rs = self.register_db(self.root / 'prune_rs.sqlite3')
         cutoff_ts = 1_700_000_000.0
         cutoff_iso = app._iso_utc(cutoff_ts)
@@ -1637,7 +1636,6 @@ print(json.dumps({{'ok': True, 'op': op}}))
                         (rid, tid, ts, ts),
                     )
 
-        seed_prune_db(db_py)
         seed_prune_db(db_rs)
 
         # Custom stub implementing exact select_prune_targets semantics while logging every request
@@ -1659,7 +1657,6 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         )
         os.environ['DECISION_INBOX_CORE_ADAPTER'] = str(self.stub_bin)
 
-        self.assertTrue(app.prune_check_history(db_py, 10, cutoff_iso, batch_size=2))
         self.assertTrue(app.prune_check_history(db_rs, 10, cutoff_iso, batch_size=2))
 
         # Verify no non-expired rows (or tick 6 with runs / current tick 10) were ever sent to adapter
@@ -1683,8 +1680,14 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
                     conn.execute('SELECT id FROM check_ticks ORDER BY id').fetchall(),
                 )
 
-        self.assertEqual(dump_tables(db_rs), dump_tables(db_py))
-        self.assertIn((10,), dump_tables(db_rs)[2])
+        self.assertEqual(
+            dump_tables(db_rs),
+            (
+                [(6,), (7,), (8,)],
+                [],
+                [(6,), (8,), (9,), (10,)],
+            ),
+        )
 
         # Deadline expiration during adapter call must defer (return False, NOT raise CoreAdapterError),
         # delete nothing, and deterministically invoke the adapter (L6: FakeClock budget + call assert)
@@ -3066,7 +3069,10 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
         clock = FakeClock()
         orig_invoke = app._invoke_core_adapter
 
+        mirror_ops = []
+
         def mirror_overflow(payload, **kw):
+            mirror_ops.append(payload.get('op'))
             if payload.get('op') == 'plan_mirror_sync':
                 return {
                     'ok': True, 'op': 'plan_mirror_sync', 'count': 1,
@@ -3082,6 +3088,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(app.CoreAdapterError):
                 app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertNotIn('finalize_tick', mirror_ops)
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT status FROM check_ticks").fetchall(), [('failed',)])
 
@@ -3119,7 +3126,10 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
 
+        commit_ops = []
+
         def commit_overflow(payload, **kw):
+            commit_ops.append(payload.get('op'))
             if payload.get('op') is None:
                 return {'outcome': 'ok_silent', 'events': [], 'events_deferred': 9223372036854775808, 'tasks_created': [], 'fault_task_created': False}
             return orig_invoke(payload, **kw)
@@ -3129,6 +3139,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(app.CoreAdapterError):
                 app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertNotIn('finalize_tick', commit_ops)
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
 
@@ -3138,7 +3149,10 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
             {'scripts/ok.sh': '#!/bin/sh\nexit 0\n'},
         )
 
+        prune_ops = []
+
         def prune_overflow(payload, **kw):
+            prune_ops.append(payload.get('op'))
             if payload.get('op') == 'select_prune_targets':
                 return {'ok': True, 'op': 'select_prune_targets', 'run_ids': [9223372036854775808], 'tick_ids': []}
             return orig_invoke(payload, **kw)
@@ -3148,6 +3162,7 @@ print(json.dumps({{'ok': True, 'op': 'select_prune_targets', 'run_ids': run_ids,
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(app.CoreAdapterError):
                 app.run_check_tick(self.db, self.config, now_fn=clock.now, mono_fn=clock.monotonic, wake_enabled=False)
+        self.assertNotIn('finalize_tick', prune_ops)
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT * FROM check_ticks WHERE status='running'").fetchall(), [])
 
@@ -3884,29 +3899,50 @@ fault_threshold = 2
             kinds = sorted(r[0] for r in conn.execute('SELECT kind FROM check_tasks'))
         self.assertEqual(kinds, ['event', 'fault', 'stagnation'])
 
-        # Compare CLI outputs (rust vs python)
+        # Verify CLI outputs against explicit expectations
         env_rust = isolated_env(self.root)
         env_rust['DECISION_INBOX_CORE_ADAPTER'] = str(self.adapter)
         env_rust['CUE_CHECKS_CONFIG'] = str(self.config)
-        env_py = isolated_env(self.root)
-        env_py.pop('CUE_CHECKS_CONFIG', None)
-        env_py['DECISION_INBOX_CORE_ADAPTER'] = str(self.adapter)
-        for cmd, stdin_data in (
-            (['check', 'list', '--json'], None),
-            (['check', 'status', '--json'], None),
-            (['check', 'event-keys', '--check', 'ev'], '["k1","missing"]'),
-        ):
-            r_rust = subprocess.run(
-                [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), *cmd],
-                input=stdin_data, capture_output=True, text=True, env={**env_rust, 'CUE_CHECK_NOW': '1700000100.0'}, timeout=15,
-            )
-            r_py = subprocess.run(
-                [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), *cmd],
-                input=stdin_data, capture_output=True, text=True, env={**env_py, 'CUE_CHECK_NOW': '1700000100.0'}, timeout=15,
-            )
-            self.assertEqual(r_rust.returncode, 0, r_rust.stderr)
-            self.assertEqual(r_py.returncode, 0, r_py.stderr)
-            self.assertEqual(json.loads(r_rust.stdout), json.loads(r_py.stdout))
+        cli_env = {**env_rust, 'CUE_CHECK_NOW': '1700000100.0'}
+
+        r_list = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'check', 'list', '--json'],
+            capture_output=True, text=True, env=cli_env, timeout=15,
+        )
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        list_data = json.loads(r_list.stdout)
+        self.assertEqual([c['name'] for c in list_data['checks']], ['ev', 'bad'])
+        by_name = {c['name']: c for c in list_data['checks']}
+        self.assertTrue(by_name['ev']['enabled'])
+        self.assertEqual(by_name['ev']['fault_count'], 0)
+        self.assertEqual(by_name['ev']['last_run']['outcome'], 'suppressed')
+        self.assertEqual(by_name['ev']['last_run']['exit_code'], 0)
+        self.assertTrue(by_name['bad']['enabled'])
+        self.assertEqual(by_name['bad']['fault_count'], 0)
+        self.assertEqual(by_name['bad']['last_run']['outcome'], 'failed_exit')
+        self.assertEqual(by_name['bad']['last_run']['exit_code'], 2)
+
+        r_status = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'check', 'status', '--json'],
+            capture_output=True, text=True, env=cli_env, timeout=15,
+        )
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        status_data = json.loads(r_status.stdout)
+        self.assertEqual(status_data['last_ok_tick_at'], app._iso_utc(1_700_000_070.0))
+        self.assertEqual([t['id'] for t in status_data['recent_ticks']], [1, 2])
+        self.assertEqual([t['status'] for t in status_data['recent_ticks']], ['ok', 'ok'])
+        self.assertEqual(status_data['running_leftover_count'], 0)
+        self.assertEqual(status_data['running_in_progress_count'], 0)
+        self.assertEqual(status_data['last_completed_wake_failed'], 0)
+        self.assertEqual(status_data['checks_deferred_24h'], {'total': 0, 'ticks': 0})
+        self.assertEqual(status_data['events_deferred_24h'], 0)
+
+        r_keys = subprocess.run(
+            [sys.executable, str(ROOT / 'app.py'), '--db', str(self.db), 'check', 'event-keys', '--check', 'ev'],
+            input='["k1","missing"]', capture_output=True, text=True, env=cli_env, timeout=15,
+        )
+        self.assertEqual(r_keys.returncode, 0, r_keys.stderr)
+        self.assertEqual(json.loads(r_keys.stdout), ['k1'])
 
     def test_f1_commit_exact_65536_compact_and_multi_event_no_reencode_expansion(self):
         app.ensure_check_schema(self.db)
@@ -3924,21 +3960,15 @@ fault_threshold = 2
             raw_stdout = (prefix + ('a' * pad_len) + suffix).encode('utf-8')
             self.assertEqual(len(raw_stdout), target_len)
 
-            db_py = self.register_db(self.root / f'f1_py_{target_len}.sqlite3')
             db_rs = self.register_db(self.root / f'f1_rs_{target_len}.sqlite3')
-            shutil.copyfile(self.db, db_py)
             shutil.copyfile(self.db, db_rs)
-            res_py = app.commit_check_run(
-                db_py, 1, chk, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
-                exit_code=0, raw_stdout=raw_stdout, raw_stderr=b'', timed_out=False, aborted=False,
-            )
             res_rs = app.commit_check_run(
                 db_rs, 1, chk, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
                 exit_code=0, raw_stdout=raw_stdout, raw_stderr=b'', timed_out=False, aborted=False,
             )
-            self.assertEqual(res_py['outcome'], expected_outcome)
-            self.assertEqual(res_rs['outcome'], res_py['outcome'])
-            self.assertEqual(len(res_rs['created_task_ids']), len(res_py['created_task_ids']))
+            self.assertEqual(res_rs['outcome'], expected_outcome)
+            self.assertEqual(len(res_rs['created_task_ids']), 1 if expected_outcome == 'fired' else 0)
+            self.assertEqual(res_rs['events_deferred'], 0)
 
         # (b) Multi-event compact payload under 65,536 bytes whose default-separator json.dumps exceeds 65,536 bytes
         lines = [json.dumps({'key': f'k-{i:04d}', 'title': 't', 'body': 'b' * 35}, separators=(',', ':')) for i in range(850)]
@@ -3951,21 +3981,15 @@ fault_threshold = 2
         ).encode('utf-8')
         self.assertGreater(len(reencoded), 65536)
 
-        db_m_py = self.register_db(self.root / 'f1_multi_py.sqlite3')
         db_m_rs = self.register_db(self.root / 'f1_multi_rs.sqlite3')
-        shutil.copyfile(self.db, db_m_py)
         shutil.copyfile(self.db, db_m_rs)
-        m_py = app.commit_check_run(
-            db_m_py, 1, chk, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
-            exit_code=0, raw_stdout=raw_multi, raw_stderr=b'', timed_out=False, aborted=False,
-        )
         m_rs = app.commit_check_run(
             db_m_rs, 1, chk, '2023-11-14T22:00:00+00:00', '2023-11-14T22:00:01+00:00', '2023-11-14T22:00:02+00:00',
             exit_code=0, raw_stdout=raw_multi, raw_stderr=b'', timed_out=False, aborted=False,
         )
-        self.assertEqual(m_rs['outcome'], m_py['outcome'])
-        self.assertEqual(m_rs['events_deferred'], m_py['events_deferred'])
-        self.assertEqual(len(m_rs['created_task_ids']), len(m_py['created_task_ids']))
+        self.assertEqual(m_rs['outcome'], 'fired')
+        self.assertEqual(len(m_rs['created_task_ids']), 20)
+        self.assertEqual(m_rs['events_deferred'], 830)
 
     def test_f5_wake_and_stagnation_with_real_adapter_ignore_historical_done_and_needs_wake_zero(self):
         app.ensure_check_schema(self.db)
@@ -5068,11 +5092,25 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                 sent_tick_counts.append(len(payload['check_ticks']))
             return orig_invoke(payload, **kwargs)
 
-        py_status = app.check_status_data(self.db, limit=20, now_fn=lambda: now_ts)
         with mock.patch.object(app, '_invoke_core_adapter', side_effect=spy_status):
             rs_status = app.check_status_data(self.db, limit=20, now_fn=lambda: now_ts)
         self.assertEqual(sent_tick_counts, [20])
-        self.assertEqual(rs_status, py_status)
+        self.assertEqual(rs_status['last_ok_tick_at'], app._iso_utc(now_ts - 3600 + (2998 - 2500)))
+        self.assertEqual([t['id'] for t in rs_status['recent_ticks']], list(range(2981, 3001)))
+        self.assertEqual(rs_status['recent_ticks'][-1]['status'], 'running')
+        self.assertEqual(rs_status['recent_ticks'][-1]['checks_deferred'], 2)
+        self.assertEqual(rs_status['recent_ticks'][-2]['status'], 'skipped')
+        self.assertIsNone(rs_status['recent_ticks'][-2]['checks_deferred'])
+        self.assertEqual(rs_status['recent_ticks'][9]['id'], 2990)
+        self.assertEqual(rs_status['recent_ticks'][9]['status'], 'failed')
+        self.assertEqual(rs_status['recent_ticks'][9]['wake_failed'], 3)
+        self.assertEqual(rs_status['recent_ticks'][9]['checks_deferred'], 4)
+        self.assertEqual(rs_status['running_leftover_count'], 1)
+        self.assertEqual(rs_status['running_in_progress_count'], 1)
+        self.assertEqual(rs_status['last_completed_wake_failed'], 0)
+        self.assertEqual(rs_status['checks_deferred_24h'], {'total': 348, 'ticks': 200})
+        self.assertEqual(rs_status['events_deferred_24h'], 0)
+        self.assertEqual(rs_status['unnotified_tasks'], 0)
 
     def test_m12_select_due_checks_expired_deadline_falls_back_before_entry_size_error(self):
         app.ensure_check_schema(self.db)
@@ -5108,7 +5146,6 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             {'name': long_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 0},
             {'name': normal_name, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 1},
         ]
-        due_py = app.select_due_checks(self.db, checks_cfg, tick_ts)
         sent_batches = []
         orig_invoke = app._invoke_core_adapter
 
@@ -5124,7 +5161,8 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         self.assertEqual([cnt for cnt, _ in sent_batches], [1, 1])
         self.assertGreater(sent_batches[0][1], 960 * 1024)
         self.assertLessEqual(sent_batches[0][1], 1024 * 1024)
-        self.assertEqual([d['name'] for d in due_rs], [d['name'] for d in due_py])
+        self.assertEqual([d['name'] for d in due_rs], [long_name, normal_name])
+        self.assertEqual([d['clock_anomaly'] for d in due_rs], [False, False])
 
         # Single entry exceeding 1MiB hard limit must still fail closed with CoreAdapterError
         too_big = 'b' * (1024 * 1024)
@@ -5208,6 +5246,7 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         tick_ts = 1_700_000_000.0
         n_checks = 2000
         checks_cfg = []
+        expected_due = []
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             for i in range(n_checks):
                 name = f'chk_{i:04d}_' + ('n' * 591)
@@ -5216,29 +5255,49 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                 db_enabled = 0 if i % 50 == 13 else 1
                 toml_enabled = False if i % 50 == 29 else True
                 mod = i % 5
+                ls_ts = None
+                la_ts = None
                 if mod == 0:
                     # group 0: no history
                     ls, la, lo = None, None, None
+                    sort_key = (0, (0, 0.0), (0, 0.0), toml_order)
+                    anomaly = False
                 elif mod == 1:
                     # group 1: clock anomaly (last_started > tick_ts)
-                    ls = app._iso_utc(tick_ts + 10.0 + (i % 40))
-                    la = app._iso_utc(tick_ts - 100.0)
+                    ls_ts = tick_ts + 10.0 + (i % 40)
+                    la_ts = tick_ts - 100.0
+                    ls = app._iso_utc(ls_ts)
+                    la = app._iso_utc(la_ts)
                     lo = 'ok_silent'
+                    sort_key = (1, (1, ls_ts), (1, la_ts), toml_order)
+                    anomaly = True
                 elif mod == 2:
                     # group 2: due normal (success outcome, old last_started)
-                    ls = app._iso_utc(tick_ts - 200.0 - (i % 100))
-                    la = app._iso_utc(tick_ts - 190.0 - (i % 30))
+                    ls_ts = tick_ts - 200.0 - (i % 100)
+                    la_ts = tick_ts - 190.0 - (i % 30)
+                    ls = app._iso_utc(ls_ts)
+                    la = app._iso_utc(la_ts)
                     lo = 'ok_silent'
+                    sort_key = (2, (1, ls_ts), (1, la_ts), toml_order)
+                    anomaly = False
                 elif mod == 3:
                     # group 2: due normal (failure outcome, old last_actual_started_at)
-                    ls = app._iso_utc(tick_ts - 150.0)
-                    la = app._iso_utc(tick_ts - 200.0 - (i % 80))
+                    ls_ts = tick_ts - 150.0
+                    la_ts = tick_ts - 200.0 - (i % 80)
+                    ls = app._iso_utc(ls_ts)
+                    la = app._iso_utc(la_ts)
                     lo = 'failed_exit'
+                    sort_key = (2, (1, ls_ts), (1, la_ts), toml_order)
+                    anomaly = False
                 else:
                     # not due
                     ls = app._iso_utc(tick_ts - 10.0)
                     la = app._iso_utc(tick_ts - 10.0)
                     lo = 'ok_silent'
+                    sort_key = None
+                    anomaly = False
+                if db_enabled and toml_enabled and sort_key is not None:
+                    expected_due.append((sort_key, name, anomaly))
                 conn.execute(
                     'INSERT INTO checks(name, interval, command, timeout, skill, env, fault_threshold, enabled, toml_order, last_started, last_actual_started_at, last_outcome, updated_at) '
                     'VALUES(?, 60, \'["x"]\', 10, \'s1\', \'{}\', 3, ?, ?, ?, ?, ?, ?)',
@@ -5249,7 +5308,7 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                     'env': {}, 'fault_threshold': 3, 'enabled': toml_enabled, 'toml_order': toml_order,
                 })
 
-        due_py = app.select_due_checks(self.db, checks_cfg, tick_ts)
+        expected_due.sort(key=lambda item: item[0])
         sent_sizes = []
         orig_invoke = app._invoke_core_adapter
 
@@ -5265,8 +5324,9 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         self.assertGreater(len(sent_sizes), 1, f'expected multiple batches, got {sent_sizes}')
         for sz in sent_sizes:
             self.assertLess(sz, 1024 * 1024)
-        self.assertEqual([d['name'] for d in due_rs], [d['name'] for d in due_py])
-        self.assertEqual([d['clock_anomaly'] for d in due_rs], [d['clock_anomaly'] for d in due_py])
+        self.assertEqual(len(due_rs), 1560)
+        self.assertEqual([d['name'] for d in due_rs], [name for _, name, _ in expected_due])
+        self.assertEqual([d['clock_anomaly'] for d in due_rs], [anomaly for _, _, anomaly in expected_due])
 
         # Boundary checks right around batch byte limit
         limit = getattr(app, 'CHECK_SELECT_DUE_MAX_BYTES', 960 * 1024)
@@ -5291,7 +5351,6 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                 )
                 bnd_cfg.append({'name': cname, 'interval': 60.0, 'timeout': 10.0, 'skill': 's1', 'env': {}, 'fault_threshold': 3, 'enabled': True, 'toml_order': 3 - idx})
 
-        bnd_py = app.select_due_checks(self.db, bnd_cfg, tick_ts)
         bnd_sizes = []
 
         def spy_bnd(payload, **kw):
@@ -5306,7 +5365,10 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         self.assertEqual([cnt for cnt, _ in bnd_sizes], [2, 1])
         self.assertEqual(bnd_sizes[0][1], limit)
         self.assertLess(bnd_sizes[0][1], 1024 * 1024)
-        self.assertEqual([d['name'] for d in bnd_rs], [d['name'] for d in bnd_py])
+        self.assertEqual(
+            [d['name'] for d in bnd_rs],
+            [bnd_cfg[2]['name'], bnd_cfg[1]['name'], bnd_cfg[0]['name']],
+        )
 
     def test_s1_check_status_data_real_adapter_tick_summary_applied_and_no_summary_compat(self):
         app.ensure_check_schema(self.db)
@@ -5332,10 +5394,17 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             raw_responses.append((payload, resp))
             return resp
 
-        py_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts)
         with mock.patch.object(app, '_invoke_core_adapter', side_effect=capture_resp):
             rs_status = app.check_status_data(self.db, limit=5, now_fn=lambda: now_ts)
-        self.assertEqual(rs_status, py_status)
+        self.assertEqual(rs_status['last_ok_tick_at'], app._iso_utc(now_ts - 3600 + 1))
+        self.assertEqual(rs_status['running_leftover_count'], 1)
+        self.assertEqual(rs_status['running_in_progress_count'], 0)
+        self.assertEqual(rs_status['last_completed_wake_failed'], 0)
+        self.assertEqual(rs_status['checks_deferred_24h'], {'total': 4, 'ticks': 1})
+        self.assertEqual(rs_status['events_deferred_24h'], 0)
+        self.assertEqual(rs_status['unnotified_tasks'], 0)
+        self.assertEqual([t['id'] for t in rs_status['recent_ticks']], [26, 27, 28, 29, 30])
+        self.assertTrue(all(t['status'] == 'failed' and t['wake_failed'] == 0 and t['checks_deferred'] == 0 for t in rs_status['recent_ticks']))
         self.assertEqual(len(raw_responses), 1)
         self.assertIn('tick_summary', raw_responses[0][0])
         self.assertIs(raw_responses[0][1].get('tick_summary_applied'), True)
@@ -5736,15 +5805,6 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
         year9999_iso = '9999-12-31T23:59:59.999984Z'
         year9999_ts = app._parse_iso_ts(year9999_iso)
         self.assertLess(year9999_ts, app._MAX_UTC_TIMESTAMP_EXCLUSIVE)
-        due_py = app.check_due_info(
-            {
-                'interval': 60.0,
-                'last_started': year9999_iso,
-                'last_actual_started_at': year9999_iso,
-                'last_outcome': 'ok_silent',
-            },
-            year9999_ts,
-        )
         due_rs = app._invoke_core_adapter(
             {
                 'op': 'due_info',
@@ -5758,8 +5818,8 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
             },
             op='due_info',
         )
-        self.assertEqual(due_rs['is_due'], due_py[0])
-        self.assertEqual(due_rs['priority_group'], due_py[1])
+        self.assertIs(due_rs['is_due'], False)
+        self.assertEqual(due_rs['priority_group'], 2)
         self.assertEqual(due_rs['last_started_ts'], year9999_ts)
         self.assertEqual(due_rs['last_actual_started_at_ts'], year9999_ts)
         db_9999 = self.register_db(self.root / 's1_9999.sqlite3')
@@ -5771,9 +5831,17 @@ with open({str(inbox_log)!r}, 'a', encoding='utf-8') as fh:
                     "VALUES (?, ?, 'ok', 0, 0, 1)",
                     ('9999-12-30T23:59:59.999984Z', '9999-12-30T23:59:59.999984Z'),
                 )
-        st_py = app.check_status_data(db_9999, now_fn=lambda: year9999_ts)
         st_rs = app.check_status_data(db_9999, now_fn=lambda: year9999_ts)
-        self.assertEqual(st_py, st_rs)
+        self.assertEqual(st_rs['last_ok_tick_at'], '9999-12-30T23:59:59.999984Z')
+        self.assertEqual(st_rs['checks_deferred_24h'], {'total': 1, 'ticks': 1})
+        self.assertEqual(st_rs['events_deferred_24h'], 0)
+        self.assertEqual(st_rs['running_leftover_count'], 0)
+        self.assertEqual(st_rs['running_in_progress_count'], 0)
+        self.assertEqual(st_rs['unnotified_tasks'], 0)
+        self.assertEqual(len(st_rs['recent_ticks']), 1)
+        self.assertEqual(st_rs['recent_ticks'][0]['id'], 1)
+        self.assertEqual(st_rs['recent_ticks'][0]['status'], 'ok')
+        self.assertEqual(st_rs['recent_ticks'][0]['checks_deferred'], 1)
 
     def test_must2_c3_rejects_4301_digit_integers_and_accepts_4300_and_floats(self):
         cases = (

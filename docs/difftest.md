@@ -181,7 +181,7 @@ agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (
 `tests/fixtures/core_difftest_cases.jsonl` は無変更のまま維持し、`tests/test_core_difftest.py` と `core-rs/cue-core-adapter/tests/difftest_golden.rs` の両方で件数 (`1055`) と SHA-256 を厳密に assert する。#1881 PR2 で `core-rs` の `validate_config` が `[core_engine]` を無視 (strip) して応答から除外するよう変更されたため、`scripts/core_difftest.py run` は意図した仕様差分として以下を明示的に検証・計上する:
 
 - `validate_config` の `valid=true` ケース (32 件): `expected` の `core_engine` を除いたうえで厳密比較し、`actual` に `core_engine` が含まれていれば不一致 (`$.core_engine`) とする。
-- `validate_config` の `valid=false` ケースのうち `core_engine` 単体が原因だった 15 件 (canonical input SHA-256 で固定): 応答が `ok=true, valid=true` かつ `core_engine` 非返却であることを検証したうえで、`excluded_by_reason['legacy_core_engine_stripped']` として計上する (それ以外の 13 件は独立したエラー理由が残るため従来どおり `valid=false` として比較される)。
+- `validate_config` の `valid=false` ケース (計 90 件、`core_engine` なし 62 件 + `core_engine` を含む 28 件) のうち、`core_engine` を含む 28 件の内訳は単体 15 件 + 他エラー併存 13 件。`core_engine` 単体が原因だった 15 件 (canonical input SHA-256 で固定) は、応答が `ok=true, valid=true` かつ期待キー集合 (`ok`, `op`, `valid`, `checks`, `task_stagnation`) に一致し `core_engine` 非返却であることを検証したうえで、`excluded_by_reason['legacy_core_engine_stripped']` として計上する (他エラー併存 13 件および `core_engine` なし 62 件は従来どおり `valid=false` として比較される)。
 
 ### 5.2 両ハーネスの実行方法
 

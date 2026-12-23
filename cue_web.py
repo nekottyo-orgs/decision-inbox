@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from cue_model import ASSETS, MAX_BODY, PR_PULL_URL, AppError, object_fields, parse_json
+from cue_model import ASSETS, MAX_BODY, PR_PULL_URL, AppError, CoreAdapterError, object_fields, parse_json
 from cue_store import Store, seed_demo
 
 ROOT = Path(__file__).resolve().parent
@@ -282,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             raise AppError(404, '見つかりません')
         except AppError as error:
             self.json_response(error.status, {'error': str(error)})
-        except (sqlite3.Error, OSError, ValueError) as error:
+        except (sqlite3.Error, OSError, ValueError, CoreAdapterError) as error:
             self.log_error('Request failed: %s', type(error).__name__)
             try:
                 self.json_response(500, {'error': '保存または読み込みに失敗しました。もう一度お試しください'})

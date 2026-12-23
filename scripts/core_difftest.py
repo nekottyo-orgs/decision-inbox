@@ -585,7 +585,15 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
             continue
 
         if _is_legacy_core_engine_only_invalid(op, inp, expected):
-            if actual.get('ok') is True and actual.get('op') == 'validate_config' and actual.get('valid') is True and 'core_engine' not in actual:
+            expected_keys = {'ok', 'op', 'valid', 'checks', 'task_stagnation'}
+            if (
+                actual.get('ok') is True
+                and actual.get('op') == 'validate_config'
+                and actual.get('valid') is True
+                and set(actual.keys()) == expected_keys
+                and isinstance(actual.get('checks'), list)
+                and isinstance(actual.get('task_stagnation'), dict)
+            ):
                 excluded_cases += 1
                 bucket['excluded'] += 1
                 reason = 'legacy_core_engine_stripped'
@@ -595,12 +603,19 @@ def run_cases(cases, *, adapter_cmd, timeout=DEFAULT_ADAPTER_TIMEOUT, ops=None):
             bucket['mismatched'] += 1
             compared_cases += 1
             bucket['compared'] += 1
+            mismatch_field = '$.keys' if (
+                actual.get('ok') is True
+                and actual.get('op') == 'validate_config'
+                and actual.get('valid') is True
+                and set(actual.keys()) != expected_keys
+            ) else '$.valid'
+            mismatch_expected = sorted(expected_keys) if mismatch_field == '$.keys' else True
             mismatches.append({
                 'case_index': idx,
                 'op': op,
                 'kind': 'mismatch',
-                'field': '$.valid',
-                'expected': True,
+                'field': mismatch_field,
+                'expected': mismatch_expected,
                 'actual': actual,
             })
             continue

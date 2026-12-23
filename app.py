@@ -78,6 +78,8 @@ from cue_model import (
     TASK_LIMITS,
     WAITING_LANES,
     AppError,
+    CoreAdapterError,
+    CoreAdapterTimeoutError,
     LaneConflict,
     add_help,
     check_shape,
@@ -413,14 +415,6 @@ CHECK_SELECT_DUE_MAX_BYTES = 960 * 1024
 
 class CheckConfigError(Exception):
     """checkout 検査または checks.toml の検証失敗。tick 全体を config_error として止める。"""
-
-
-class CoreAdapterError(Exception):
-    """cue-core-adapter の呼び出し失敗・不正応答・ok=false 応答。"""
-
-
-class CoreAdapterTimeoutError(CoreAdapterError):
-    """cue-core-adapter の呼び出し前に予算切れ、または実行が timeout で打ち切られた。"""
 
 
 def _read_regular_text_nonblocking(path):
@@ -4052,8 +4046,9 @@ def run_check_tick(
             tick_result = _finalize_tick('failed', 1, None, error_msg=str(db_error))
             return tick_result
         except CoreAdapterError as adapter_error:
+            # 障害中のアダプタへ finalize で再呼出ししないよう local finalize で failed 記録する。
             print(f'error: failed to sync checks mirror for check tick {tick_id}: {adapter_error}', file=sys.stderr)
-            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error))
+            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error), local_finalize=True)
             raise
 
         # (6) due な check の実行
@@ -4063,8 +4058,9 @@ def run_check_tick(
                 deadline=end_work_deadline, mono_fn=mono_fn,
             )
         except CoreAdapterError as adapter_error:
+            # 障害中のアダプタへ finalize で再呼出ししないよう local finalize で failed 記録する。
             print(f'error: failed to select due checks for check tick {tick_id}: {adapter_error}', file=sys.stderr)
-            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error))
+            tick_result = _finalize_tick('failed', 1, None, error_msg=str(adapter_error), local_finalize=True)
             raise
         work_budget = max(0.0, end_work_deadline - mono_start)
         effective_commit_reserve = (
@@ -4136,7 +4132,7 @@ def run_check_tick(
                         otel.record_histogram('cue.check.duration', cmd_duration, {'check': chk['name']}, unit='s')
                     print(f"error: failed to commit check run {chk['name']!r}: {adapter_error}", file=sys.stderr)
                     checks_deferred += len(due_checks) - idx - 1
-                    tick_result = _finalize_tick('failed', 1, checks_deferred, error_msg=str(adapter_error))
+                    tick_result = _finalize_tick('failed', 1, checks_deferred, error_msg=str(adapter_error), local_finalize=True)
                     raise
 
                 if otel.enabled:
@@ -4209,8 +4205,9 @@ def run_check_tick(
                         deadline=end_work_deadline, mono_fn=mono_fn,
                     )
                 except CoreAdapterError as adapter_error:
+                    # 障害中のアダプタへ finalize で再呼出ししないよう local finalize で failed 記録する。
                     print(f'error: failed to prune check history for check tick {tick_id}: {adapter_error}', file=sys.stderr)
-                    tick_result = _finalize_tick('failed', 1, checks_deferred, end_wake_skipped=end_wake_skipped_by_budget, error_msg=str(adapter_error))
+                    tick_result = _finalize_tick('failed', 1, checks_deferred, end_wake_skipped=end_wake_skipped_by_budget, error_msg=str(adapter_error), local_finalize=True)
                     raise
 
         if stagnation_failed is not None and tick_status == 'ok':

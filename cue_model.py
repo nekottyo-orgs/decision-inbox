@@ -37,6 +37,14 @@ class LaneConflict(AppError):
     """reconcile-lane の比較条件の不一致。409 は他の断りにも使うので、CLI が exit 3 に分けるための専用の型"""
 
 
+class CoreAdapterError(Exception):
+    """cue-core-adapter の呼び出し失敗・不正応答・ok=false 応答。"""
+
+
+class CoreAdapterTimeoutError(CoreAdapterError):
+    """cue-core-adapter の呼び出し前に予算切れ、または実行が timeout で打ち切られた。"""
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
