@@ -96,12 +96,12 @@ jobs:
           lean proofs/DecisionSnapshot.lean
           lean proofs/SessionRegistry.lean
           lean proofs/ReleaseSwitch.lean
+          lean proofs/BackupRotation.lean
           lean proofs/DeliveryAttempt.lean
           lean proofs/RecordLedger.lean
           lean proofs/CheckRunner.lean
           lean proofs/TickSemantics.lean
           lean proofs/TaskStagnation.lean
-          lean proofs/BackupRotation.lean
 
       - name: Install Rust
         run: |

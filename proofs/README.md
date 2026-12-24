@@ -26,12 +26,12 @@ lean +leanprover/lean4:v4.36.0 proofs/TaskAssignment.lean
 lean +leanprover/lean4:v4.36.0 proofs/DecisionSnapshot.lean
 lean +leanprover/lean4:v4.36.0 proofs/SessionRegistry.lean
 lean +leanprover/lean4:v4.36.0 proofs/ReleaseSwitch.lean
+lean +leanprover/lean4:v4.36.0 proofs/BackupRotation.lean
 lean +leanprover/lean4:v4.36.0 proofs/DeliveryAttempt.lean
 lean +leanprover/lean4:v4.36.0 proofs/RecordLedger.lean
 lean +leanprover/lean4:v4.36.0 proofs/CheckRunner.lean
 lean +leanprover/lean4:v4.36.0 proofs/TickSemantics.lean
 lean +leanprover/lean4:v4.36.0 proofs/TaskStagnation.lean
-lean +leanprover/lean4:v4.36.0 proofs/BackupRotation.lean
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
@@ -206,6 +206,17 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 
 
+## 控えの保管数
+
+[BackupRotation.lean](BackupRotation.lean) は、控えに成功した回だけ古い控えを消し、今回の控えは必ず残り、全体が指定した数を超えないことを検査する。
+
+| モデル | 実装 |
+| --- | --- |
+| `kept` / `removed` | `Store.backup_into` と `scripts/update-release.py` の `prune_backups` |
+| `after` の失敗側 | 控えの例外で処理を抜け、削除へ進まない |
+
+名前の形式の判定、並び順の作り方、`prune_backups` が知らないファイルの入ったディレクトリを飛ばす処理 (この場合は指定した数より多く残る) はモデルの対象外で、`tests/test_recovery.py` と `tests/test_release_update.py` で検査する。
+
 ## 未完了タスクの滞留検出
 
 [TaskStagnation.lean](TaskStagnation.lean) は、`app.py check tick` が持つ滞留検出の行動と、文字数上限下での通知本文予約・`done` 読み戻しの整合性を検査する。候補は `todo` / `doing` / `worker` の未完了タスク全体 (check 由来に限定しない) で、人待ちレーン (`human_decision` / `human_action`)、`done`、および通知そのもの (`kind=stagnation`) は候補にしない。age の基準は `updated_at` を使わず、`todo` / `worker` は `tasks.created_at`、`doing` は `tasks.claimed_at` が非空なら `claimed_at` (空なら `tasks.created_at`) とする。閾値は `todo` が `thresholdSeconds`、`doing` / `worker` が `activeThresholdSeconds` (未指定時は `thresholdSeconds` と同値)。候補のうち自レーンの閾値を厳密に超えたタスクが 1 件以上あるとき、無効設定では何もせず、未完了の通知が無ければ 1 件起票し、既にあれば起票せず同じタスクの `request` を更新する。境界 (`age = threshold`) と回復 (`age <= threshold`) では起票しない。通知本文 (`request`) は `TASK_LIMITS['request'] = 1000` 文字以内に収まるよう末尾 (`stagnated_count=` / `open_tasks=`、および全件を列挙しきれない場合の `stagnated_ids_sha256=`) を先に予約し、残り予算へ完全に収まる `stagnated_task_id=` 行だけを baseline 昇順に最大 20 件出力して行の途中切り詰めを起こさない。通知を `done` にした後は、直近 `done` 通知の `request` を `\n` のみで分割して読み戻し、`stagnated_ids_sha256=` が現在の全滞留集合の正規化 SHA-256 と一致するか、完全な `stagnated_task_id=` 列挙 (または旧形式の `oldest_task_id=` 1 件) に現在の滞留集合が完全に含まれるときだけ、`done` からの経過が `renotifySeconds` (未指定時は `thresholdSeconds` と同値) 未満の間は起票せず (`suppress`)、間隔ちょうどから再起票する。現在の滞留集合に前回未通知のタスク ID が 1 件でもあれば、省略が起きた `done` 通知直後でも再通知間隔内に新規起票する。旧切り詰め本文や破損本文 (`.unreadable`) は fail-closed として抑止せず再起票する。未完了の通知がある間は再通知の間隔より「今ある通知の更新」を優先する。
@@ -225,14 +236,3 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `StoredNotice` / `encodeNotice` / `hasNewFromStored` / `encodeNotice_same_set_suppresses_within_interval` / `encodeNotice_new_id_creates_within_interval` / `unreadable_done_notice_creates` / `subset_of_listed_no_new` | `_parse_stagnation_notified_request` / `parse_notified_stagnation_request` と `_has_new_stagnated_id` / `has_new_stagnated_id` が、全件列挙または省略時の正規化 SHA-256 (`stagnated_ids_sha256=`) を用いて同一集合の無限再通知ループを防ぎつつ、新規 ID の誤抑止や旧切り詰め本文による誤抑止を fail-closed で防ぐ |
 
 前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age はタイムゾーン付き ISO 8601 の UTC 比較にする。再通知の起点は直近 `done` 通知の `tasks.updated_at` と `tasks.request` で、列や `PRAGMA user_version = 2` は変えない。done 時刻・`request` が読めない・末尾欠落で切り詰めが疑われるときは起票する側 (通知を落とさず他タスクを誤抑止しない)、未来の時刻は経過が負になるため既存集合のみなら抑止する側に倒す。`sameIdSet` と実装の `stagnated_ids_sha256=` (ドメイン分離 + ソート済み一意 ID のバイト長接頭符号化に対する SHA-256) の対応は SHA-256 の衝突耐性を前提とする。通知本文は静的な項目と ID・時刻・件数・ハッシュだけで、タスクの題名や check 名など外部由来の文章を混ぜず、補間する `task_id` / `created_at` の `\0` / `\r` / `\n` による改行インジェクションを防ぐ (`\n` のみで分割)。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。最古候補の baseline がパース不能な場合は従来どおり `none` / `invalid_created_at` で全体を停止する (別 issue の範囲)。設定は `checks.toml` の `[task_stagnation]` (`enabled` 既定 `false`、`threshold_seconds` 既定 7200、任意の `active_threshold_seconds` と `renotify_seconds` は未指定時 `threshold_seconds` と同値)。OS の時計巻き戻り、最古候補の破損タイムスタンプ、極端に長い単一 `oldest_task_id` / `oldest_created_at` (> 700 文字) のヘッダ値切り詰め、SHA-256 衝突、done 後に別 writer が同じ行の `updated_at` を進める場合はモデルの対象外 (ヘッダ超過・改行混入・旧切り詰め本文の読み戻しは Python / Rust の回帰テストと `core_difftest` で検査する)。
-
-## 控えの保管数
-
-[BackupRotation.lean](BackupRotation.lean) は、控えに成功した回だけ古い控えを消し、今回の控えは必ず残り、全体が指定した数を超えないことを検査する。
-
-| モデル | 実装 |
-| --- | --- |
-| `kept` / `removed` | `Store.backup_into` と `scripts/update-release.py` の `prune_backups` |
-| `after` の失敗側 | 控えの例外で処理を抜け、削除へ進まない |
-
-名前の形式の判定、並び順の作り方、`prune_backups` が知らないファイルの入ったディレクトリを飛ばす処理 (この場合は指定した数より多く残る) はモデルの対象外で、`tests/test_recovery.py` と `tests/test_release_update.py` で検査する。
