@@ -1755,15 +1755,6 @@ fn handle_validate_config(input: &str) -> Result<Value, AdapterError> {
                 "active_threshold_seconds": validated.task_stagnation.active_threshold_seconds,
                 "renotify_seconds": validated.task_stagnation.renotify_seconds,
             },
-            "core_engine": {
-                "c1": validated.core_engine.c1,
-                "c2": validated.core_engine.c2,
-                "c3": validated.core_engine.c3,
-                "c4_c8": validated.core_engine.c4_c8,
-                "c10": validated.core_engine.c10,
-                "c11": validated.core_engine.c11,
-                "c12": validated.core_engine.c12,
-            },
         })),
         Err(error) => Ok(validate_config_error_json(error.code(), &error.to_string())),
     }
@@ -3319,37 +3310,27 @@ mod tests {
         assert_eq!(bad_stag_resp["valid"], false);
         assert_eq!(bad_stag_resp["error"]["code"], "invalid_task_stagnation_threshold");
 
-        // core_engine acceptance (absent, empty, partial with c1=rust) and rejection.
-        assert_eq!(
-            resp["core_engine"],
-            json!({"c1": "python", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "python", "c12": "python"})
-        );
-        let ce_req = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c1":"rust","c11":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
-        let ce_resp = run_str(ce_req).unwrap();
-        assert_eq!(ce_resp["ok"], true);
-        assert_eq!(ce_resp["valid"], true);
-        assert_eq!(
-            ce_resp["core_engine"],
-            json!({"c1": "rust", "c2": "python", "c3": "python", "c4_c8": "python", "c10": "python", "c11": "rust", "c12": "python"})
-        );
+        // Legacy core_engine is stripped (ignored) and omitted from the response (#1881 PR2).
+        assert!(resp.get("core_engine").is_none());
+        for ce_req in [
+            r#"{"op":"validate_config","config":{"checks":[],"core_engine":{}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+            r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c1":"rust","c11":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+            r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c9":"rust","c2":"shadow"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+            r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":true}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+            r#"{"op":"validate_config","config":{"checks":[],"core_engine":"not-a-table"},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#,
+        ] {
+            let ce_resp = run_str(ce_req).unwrap();
+            assert_eq!(ce_resp["ok"], true, "{ce_req}: {ce_resp}");
+            assert_eq!(ce_resp["valid"], true, "{ce_req}: {ce_resp}");
+            assert!(ce_resp.get("core_engine").is_none(), "{ce_req}: {ce_resp}");
+        }
 
-        let ce_bad_key = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c9":"rust"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
-        let ce_bad_key_resp = run_str(ce_bad_key).unwrap();
-        assert_eq!(ce_bad_key_resp["ok"], true);
-        assert_eq!(ce_bad_key_resp["valid"], false);
-        assert_eq!(ce_bad_key_resp["error"]["code"], "unknown_core_engine_key");
-
-        let ce_shadow = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":"shadow"}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
-        let ce_shadow_resp = run_str(ce_shadow).unwrap();
-        assert_eq!(ce_shadow_resp["ok"], true);
-        assert_eq!(ce_shadow_resp["valid"], false);
-        assert_eq!(ce_shadow_resp["error"]["code"], "invalid_core_engine_value");
-
-        let ce_non_str = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{"c2":true}},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
-        let ce_non_str_resp = run_str(ce_non_str).unwrap();
-        assert_eq!(ce_non_str_resp["ok"], true);
-        assert_eq!(ce_non_str_resp["valid"], false);
-        assert_eq!(ce_non_str_resp["error"]["code"], "invalid_core_engine_value");
+        // Other unknown top-level keys remain fail-closed.
+        let unknown_top = r#"{"op":"validate_config","config":{"checks":[],"core_engine":{},"extra":1},"command_context":{"checkout_root":"/repo","resolved_commands":{}}}"#;
+        let unknown_top_resp = run_str(unknown_top).unwrap();
+        assert_eq!(unknown_top_resp["ok"], true);
+        assert_eq!(unknown_top_resp["valid"], false);
+        assert_eq!(unknown_top_resp["error"]["code"], "unknown_top_level_key");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import contextlib
 import http.client
+import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -8,9 +10,10 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import AppError, Store, check_event_keys, ensure_check_schema, make_server, task_path_id
+from app import AppError, CoreAdapterError, CoreAdapterTimeoutError, Store, check_event_keys, ensure_check_schema, make_server, task_path_id
 from test_app import StoreTestCase, request_payload, seed_task
 
 
@@ -386,6 +389,64 @@ class BoardHTTPTests(StoreTestCase):
         status, data = self.request('GET', '/api/checks')
         self.assertEqual(status, 200)
         self.assertEqual(data, {'checks': []})
+
+    def test_http_checks_は_core_adapter_error_をサニタイズ済み_json_500_で返す(self):
+        import cue_web
+
+        expected_body = {'error': '保存または読み込みに失敗しました。もう一度お試しください'}
+        for exc_cls, secret in (
+            (CoreAdapterError, 'secret-adapter-stderr-detail'),
+            (CoreAdapterTimeoutError, 'secret-adapter-timeout-detail'),
+        ):
+            with self.subTest(exc=exc_cls.__name__):
+                def failing_check_list_data(_db_path, _exc_cls=exc_cls, _secret=secret):
+                    raise _exc_cls(_secret)
+
+                err_buf = io.StringIO()
+                srv = cue_web.make_server(self.db, port=0, check_list_data=failing_check_list_data)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    with contextlib.redirect_stderr(err_buf):
+                        conn = http.client.HTTPConnection('127.0.0.1', srv.server_address[1], timeout=5)
+                        try:
+                            conn.request('GET', '/api/checks')
+                            resp = conn.getresponse()
+                            raw = resp.read()
+                        finally:
+                            conn.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=3)
+                self.assertEqual(resp.status, 500)
+                self.assertIn('application/json', resp.getheader('Content-Type', ''))
+                self.assertEqual(json.loads(raw), expected_body)
+                self.assertNotIn(secret, raw.decode('utf-8'))
+                self.assertNotIn(secret, err_buf.getvalue())
+                self.assertNotIn('Traceback', err_buf.getvalue())
+                self.assertIn(f'Request failed: {exc_cls.__name__}', err_buf.getvalue())
+
+        # 実経路 (app.check_list_data -> _invoke_core_adapter): アダプタ不在 / 不正応答でも JSON 500
+        bad_adapter = Path(self.temp.name) / 'bad-adapter.py'
+        bad_adapter.write_text('#!/usr/bin/env python3\nimport sys\nprint("not-json-secret")\n', encoding='utf-8')
+        bad_adapter.chmod(0o755)
+        missing_adapter = Path(self.temp.name) / 'missing-secret-adapter'
+        for label, adapter_path, leak_token in (
+            ('missing_adapter', missing_adapter, 'missing-secret-adapter'),
+            ('invalid_json', bad_adapter, 'not-json-secret'),
+        ):
+            with self.subTest(case=label):
+                err_buf = io.StringIO()
+                with mock.patch.dict(os.environ, {'DECISION_INBOX_CORE_ADAPTER': str(adapter_path)}):
+                    with contextlib.redirect_stderr(err_buf):
+                        status, data = self.request('GET', '/api/checks')
+                self.assertEqual(status, 500)
+                self.assertEqual(data, expected_body)
+                self.assertNotIn(leak_token, json.dumps(data))
+                self.assertNotIn(leak_token, err_buf.getvalue())
+                self.assertNotIn('Traceback', err_buf.getvalue())
+                self.assertIn('Request failed: CoreAdapterError', err_buf.getvalue())
 
     def test_http_board_と_thread_と投稿と受領(self):
         store = Store(self.db)

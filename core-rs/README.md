@@ -36,8 +36,9 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 ## 仕様との対応
 
-仕様の正は `docs/core-boundary.md` §3 と現行 `app.py`。食い違いがあれば
-`app.py` を正とする (旧版のアンカー行番号は使わない)。
+#1881 PR2 以降、判断コアの正は Rust 側 (`cue-core` / `cue-core-adapter`) と凍結ゴールデン
+(`tests/fixtures/core_difftest_cases.jsonl`)。境界契約・グルー側の入出力仕様は
+`docs/core-boundary.md` および `app.py` を参照する (旧版のアンカー行番号は使わない)。
 
 ### C1 (設定検証・鏡同期の差分計算)
 
@@ -49,7 +50,7 @@ Cargo workspace で、リポジトリ全体の Python 実装とはビルド時�
 
 | 対象 | 規則 | 実装 | Rust テスト |
 | --- | --- | --- | --- |
-| 最上位・未知キー | 最上位は `checks` (配列必須) と任意の `task_stagnation` / `core_engine` のみ。`checks[i]` も `CHECK_ALLOWED_KEYS` のみ許容、`core_engine` は 7 コア (`c1`/`c2`/`c3`/`c4_c8`/`c10`/`c11`/`c12`) のみ許容し値は `"python"` / `"rust"` | `validate_checks_config` | `c1_empty_checks_unknown_keys_and_type_boundaries` / `c1_core_engine_validation_and_defaults` |
+| 最上位・未知キー | 最上位は `checks` (配列必須) と任意の `task_stagnation` のみ (`core_engine` は #1881 PR2 で後方互換のため無視 / strip し、応答にも含めない)。それ以外の未知キーは fail-closed で拒否、`checks[i]` も `CHECK_ALLOWED_KEYS` のみ許容 | `validate_checks_config` | `c1_empty_checks_unknown_keys_and_type_boundaries` / `c1_core_engine_is_ignored_and_other_unknown_keys_rejected` |
 | 値・範囲・重複 | `name` / `skill` 非空 (Python 空白・NUL・制御文字拒否、印字可能文字と `Zs` 空白は許容)、`name` 重複拒否、`0 < timeout <= 180`、`interval > 0`、`1 <= fault_threshold <= i64::MAX` (厳密整数)、`env` キー (`""` / `=` / NUL 拒否) | `validate_checks_config` | `c1_rejects_bad_check_fields_matching_python_test_cases` / `c1_fault_threshold_int64_bounds_and_types` / `c1_check_name_rejects_control_chars_and_accepts_printable_and_zs` |
 | command 表現・包含 | 文字列形と配列形で `command` / `command_identity` を配列 JSON (`", "` 区切り) として区別。`resolved_commands` が無い場合は拒否、`real_path` は `checkout_root` 配下かつルート自身不可・`is_file=true` 必須 | `validate_checks_config` / `is_strictly_inside_checkout` | `c1_command_string_and_array_forms_have_distinct_canonical_command_and_identity` / `c1_rejects_command_outside_checkout_and_checkout_root_itself_and_missing_file` |
 | `[task_stagnation]` | 省略時は `{enabled: false, threshold_seconds: 7200}`。未知キー・非真偽値・非整数 (`3.0` / `bool` / `1 << 63`) を拒否 | `parse_task_stagnation_config` | `c1_task_stagnation_validation_and_defaults` |
@@ -261,7 +262,7 @@ false の行は選択されない。`checks` は省略時空配列。
 run ケース契約として処理する (`scripts/difftest.py --adapter-cmd` から直接起動できる)。
 同じ入力スナップショットを `cue-core-adapter` バイナリに与えて判断 JSON だけを返す
 形が shadow run の駆動方法になる (グルー側は DB 更新や UUID 採番を行わずに、
-現行 Python 判断との一致比較や後続の書き込み計画入力として利用できる)。
+凍結ゴールデンとの一致比較や後続の書き込み計画入力として利用できる)。
 
 入力:
 
@@ -494,7 +495,8 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   (128) 以上のネスト超過は、`validate_config` に限り `"ok": true, "valid": false`
   (`non_finite_number` / `recursion_limit_exceeded`) として返す。
 - adapter の `f64` 出力テキスト表現は `[1e-9, 1e-4)` の範囲で Python `json.dumps`
-  と異なる (値はビット一致) ため、将来の shadow 比較はパース済み JSON 値で行う前提とする。
+  と異なる (値はビット一致) ため、凍結ゴールデン比較 (`scripts/core_difftest.py` /
+  `scripts/difftest.py`) はパース済み JSON 値で行う前提とする。
 - C2 / C4–C8 の Lean モデル (`proofs/CheckRunner.lean`) との対応は上表の規則単位。
   Lean 証明そのものはこの crate では再実行しない (CI の `Check the models` が担う)。
 - C4–C8 のタスク本文 (`title` / `request` / `done_when`) と `dedup_key` 規則、および
@@ -517,7 +519,7 @@ printf '%s' '{"op":"parse_events","stdout_b64":"eyJ0aXRsZSI6InQiLCJib2R5IjoiYiJ9
   NULL とは区別する。
 - `parse_check_jsonl` (C3): 未知フィールドの lone surrogate やネスト深度上限 (`CHECK_EVENT_JSON_MAX_DEPTH = 256` 段) を超えるネストは Python・Rust ともパース時に拒否し、stdout 全体が不正になる。
 - JSON オブジェクト内のキー重複は後勝ちで Python と一致し、`1e400` のような f64 範囲外の未知数値や `{"$serde_json::private::Number":...}` のような通常のキーも Python・Rust とも同じルールで受理する。
-- `{"title":"\ud800","title":"valid","body":"b"}` のように重複キーの上書きされる側に lone surrogate がある場合も、Python (`_json_pairs_reject_surrogates`)・Rust ともパース時に拒否する。
+- `{"title":"\ud800","title":"valid","body":"b"}` のように重複キーの上書きされる側に lone surrogate がある場合も、Rust 側 (および凍結ゴールデン契約) でパース時に拒否する。
 
 ### C4–C8 (commit 判断束)
 

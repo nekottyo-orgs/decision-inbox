@@ -162,7 +162,9 @@ header の `checks` で `fault_history_maybe_truncated` が立っている check
 
 この不足を埋めるため、`cue-core-adapter` の 15 op (stdin に JSON 1 件 → stdout に JSON 1 件) に対する op 単位ハーネス (`scripts/core_difftest.py` / テスト `tests/test_core_difftest.py`) を併用する。
 
-agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (`core-rs` の `cue-core` / `cue-core-adapter`) を正とし、op 単位 difftest の期待値は `tests/fixtures/core_difftest_cases.jsonl` に凍結したゴールデンを正とする。現行 `app.py` の Python 実装はもう正ではなく (次段で撤去予定)、このゴールデン生成をもって Python 実装からの期待値生成は終了した。ゴールデンの再生成は Python 実装が存在した commit からのみ可能である。
+agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (`core-rs` の `cue-core` / `cue-core-adapter`) を正とし、op 単位 difftest の期待値は `tests/fixtures/core_difftest_cases.jsonl` に凍結したゴールデンを正とする。#1881 PR2 により `app.py` の Python 判断コア分岐・`[core_engine]` flag および `scripts/core_difftest.py` の `generate` 経路は撤去されたため、**ゴールデンの再生成は不可能であり、凍結 fixture が最終形である**。
+
+切り戻し (ロールバック) が必要な場合は、`[core_engine]` flag による Python エンジンへの切替は存在しないため、**release 自体のロールバック (`cue-release-update` / `scripts/update-release.py` による前 release への復帰)** を実施する。
 
 #### 凍結ゴールデンの由来
 
@@ -170,13 +172,16 @@ agents issue #1881 の決定 (2026-12-24) により、判断コアは Rust 側 (
 | --- | --- |
 | ファイル | `tests/fixtures/core_difftest_cases.jsonl` |
 | 生成元 commit | `844f54a0502f2ce7dfbf6cdf60c38638c94c8360` |
-| 生成コマンド | `python3 scripts/core_difftest.py generate --out tests/fixtures/core_difftest_cases.jsonl` |
+| 生成時コマンド (撤去済み) | `python3 scripts/core_difftest.py generate --out tests/fixtures/core_difftest_cases.jsonl` |
 | 乱数シード | `848` (既定 `DEFAULT_SEED`) |
 | ケース数 | `1055` (全 15 op、既定 `DEFAULT_RANDOM_COUNTS` + curated ケース) |
 | SHA-256 | `3952b45305a02ff60cc2b15708f89d085e28a0085a1b7d74ca04ef72283a3707` |
 | 生成時 Python | `Python 3.12.3` |
 
-凍結ゴールデンの再生成が必要になった場合は、`app.py` 内の Python 判断コア撤去後であっても、生成元 commit `844f54a0502f2ce7dfbf6cdf60c38638c94c8360` を別 worktree にチェックアウトして同じコマンドを実行し、決定性 (byte 単位の一致) と差分を検証すること。なお、fixture が既に存在する場所で実行する場合は `--overwrite` が必要である (`--overwrite` 無しでは終了コード `2` で拒否される)。
+`tests/fixtures/core_difftest_cases.jsonl` は無変更のまま維持し、`tests/test_core_difftest.py` と `core-rs/cue-core-adapter/tests/difftest_golden.rs` の両方で件数 (`1055`) と SHA-256 を厳密に assert する。#1881 PR2 で `core-rs` の `validate_config` が `[core_engine]` を無視 (strip) して応答から除外するよう変更されたため、`scripts/core_difftest.py run` は意図した仕様差分として以下を明示的に検証・計上する:
+
+- `validate_config` の `valid=true` ケース (32 件): `expected` の `core_engine` を除いたうえで厳密比較し、`actual` に `core_engine` が含まれていれば不一致 (`$.core_engine`) とする。
+- `validate_config` の `valid=false` ケース (計 90 件、`core_engine` なし 62 件 + `core_engine` を含む 28 件) のうち、`core_engine` を含む 28 件の内訳は単体 15 件 + 他エラー併存 13 件。`core_engine` 単体が原因だった 15 件 (canonical input SHA-256 で固定) は、応答が `ok=true, valid=true` かつ期待キー集合 (`ok`, `op`, `valid`, `checks`, `task_stagnation`) に一致し `core_engine` 非返却であることを検証したうえで、`excluded_by_reason['legacy_core_engine_stripped']` として計上する (他エラー併存 13 件および `core_engine` なし 62 件は従来どおり `valid=false` として比較される)。
 
 ### 5.2 両ハーネスの実行方法
 
@@ -206,21 +211,18 @@ python3 scripts/difftest.py replay \
   --out "$PRIV_DIR/replay-report.json"
 ```
 
-2. **op 単位 difftest (`scripts/core_difftest.py`)**:
+2. **op 単位 difftest (`scripts/core_difftest.py`、run 専用)**:
 
 ```sh
-# 凍結ゴールデンを使って Rust アダプタを検証する (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正は終了コード 2)
+# 凍結ゴールデンを使って Rust アダプタを検証する (不一致・エラー・比較 0 件のいずれかがあれば終了コード 1、JSONL 構文不正や引数不正・fixture 欠落は終了コード 2)
 PRIV_DIR="${PRIV_DIR:-$(mktemp -d)}"
 python3 scripts/core_difftest.py run \
   --cases tests/fixtures/core_difftest_cases.jsonl \
   --adapter-cmd ./core-rs/target/release/cue-core-adapter \
   --out "$PRIV_DIR/core-report.json"
-
-# (参考・履歴用) Python 実装が存在した commit でのみ実行できる生成コマンド
-python3 scripts/core_difftest.py generate --out "$PRIV_DIR/core-cases.jsonl"
 ```
 
-CI では `tests/test_core_difftest.py` (`CoreDifftestRustAdapterTests.test_frozen_golden_cases_match_rust_adapter_and_mutation_fails`) と `core-rs/cue-core-adapter/tests/difftest_golden.rs` (`core_difftest_frozen_golden_matches_adapter`) が、この凍結ゴールデンに対する Rust アダプタの全件一致を自動検証する。
+`generate` サブコマンドは #1881 PR2 で撤去された (呼び出すと終了コード `2` で拒否される)。CI では `tests/test_core_difftest.py` (`CoreDifftestRustAdapterTests.test_frozen_golden_cases_match_rust_adapter_and_cli_failure_injection`、`cargo` 不在時は fail-closed で失敗) と `core-rs/cue-core-adapter/tests/difftest_golden.rs` (`core_difftest_frozen_golden_matches_adapter`) が、この凍結ゴールデンの件数 (`1055`)・SHA-256 と Rust アダプタの一致を自動検証する。
 
 3. **回帰テスト一式**:
 
@@ -248,10 +250,10 @@ cargo test --manifest-path core-rs/Cargo.toml --workspace --locked
 
 ### 5.4 fail-closed と比較規約
 
-- 凍結ゴールデン生成時の `scripts/core_difftest.py generate` は決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作り、実台帳 DB には一切アクセスしない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も一時ディレクトリのスクラッチ DB 等のみを使った。なお、op 単位 difftest の期待値は凍結ゴールデン (`tests/fixtures/core_difftest_cases.jsonl`) を正とし、判断コアは Rust 実装 (`core-rs`) を正とする (`app.py` 内の Python 判断コアからの期待値生成は完了済み)。
-- `due_info` の curated ケースのうちオフセット後ろの小数秒 (`2023-11-14T22:13:20+00:00.500`) は CPython 3.12.3 の `datetime.fromisoformat` における 2 つの癖の複合 — (a) 秒を省略したオフセット小数 (`+HH:MM.fff`) の受理 (gh-115225 系) と (b) ゼロオフセット時の小数部無視 (gh-152079、`+00:00:00.500` でも起きる) — に合わせた仕様であり、現在は `app._parse_iso_ts` が Python バージョン非依存の直接パースで `core-rs` (`parse_iso_ts`) と同じ契約を実装している (`generate` 側の `app._parse_iso_ts` 事前プローブも互換ガードとして維持している)。
+- 凍結ゴールデンは生成元 commit (`844f54a0502f2ce7dfbf6cdf60c38638c94c8360`) において決定的乱数シードと境界・異常系 curated ケースから合成入力だけを作って生成されたものであり、実台帳 DB には一切アクセスしていない。DB 結合関数 (`select_due`, `plan_mirror_sync`, `detect_stagnation`, `wake_prepare`, `wake_evaluate_pass`, `finalize_tick`, `select_prune_targets`, `check_*`) も一時ディレクトリのスクラッチ DB 等のみを使った。#1881 PR2 で `generate` 経路および `app.py` 内の Python 判断コア分岐は撤去済みであり、凍結ゴールデン (`tests/fixtures/core_difftest_cases.jsonl`) が最終形である。
+- `due_info` の curated ケースのうちオフセット後ろの小数秒 (`2023-11-14T22:13:20+00:00.500`) は CPython 3.12.3 の `datetime.fromisoformat` における 2 つの癖の複合 — (a) 秒を省略したオフセット小数 (`+HH:MM.fff`) の受理 (gh-115225 系) と (b) ゼロオフセット時の小数部無視 (gh-152079、`+00:00:00.500` でも起きる) — に合わせた仕様であり、`core-rs` (`parse_iso_ts`) と `app._parse_iso_ts` の両方が Python バージョン非依存の直接パースで同じ契約を実装している。
 - `scripts/core_difftest.py run` はパース済み JSON 値で比較し、`bool` と `int`/`float` を厳密に区別する。`parse_events` / `validate_config` の `valid=false` は Python 実装が機械エラーコードを持たないため、`valid=false` と有効な `error.code` / `error.message` の存在を検証する。
 - `--cases` JSONL の読み込み段階 (`_read_jsonl`) で不正な JSON (RFC 8259 外の `NaN`/`Infinity` や `1e400` 等の非有限 float を含む) または JSON オブジェクト以外の行を検出した場合は、ケース実行・レポート生成に進む前に標準エラーへメッセージを出して終了コード `2` で失敗する (レポート JSON は出力されず、`error_cases` にも計上されない)。
 - JSON オブジェクト行として読み込まれた後の `run` 実行中におけるケース形式不正 (`op` 欠落・未対応 / `input` 不正 / `expected` 欠落または非オブジェクト) およびアダプタ応答エラー (非ゼロ終了・タイムアウト・不正 JSON / `NaN` / `Infinity` / オーバーフロー float を含む) はすべて `error_cases` として失敗計上してレポートを出力し、1 件でも不一致・エラーまたは `compared_cases == 0` があれば終了コード `1` を返す (fail-closed)。`compared_cases == 0` の場合は `warnings` (`no_compared_cases`) と標準エラーに警告を出す。
-- `run` が検証するケース形式は外形 (`op` の対応と `input.op == op`、`input` が JSON オブジェクトであること、`expected` が JSON オブジェクトであること) までであり、op ごとの入力スキーマ (必須フィールドの有無等) までは検証しない。したがって、§4 のゴールデンに対する注意と同様に、`run` の成功 (終了コード `0`) はケースファイル自体の完全性・網羅性の主張ではない (ケースは `generate` の出力を前提としており、入力フィールドを欠く退化したケースでもアダプタ応答と `expected` が一致すれば成功し得る)。
+- `run` が検証するケース形式は外形 (`op` の対応と `input.op == op`、`input` が JSON オブジェクトであること、`expected` が JSON オブジェクトであること) までであり、op ごとの入力スキーマ (必須フィールドの有無等) までは検証しない。したがって、§4 のゴールデンに対する注意と同様に、`run` の成功 (終了コード `0`) はケースファイル自体の完全性・網羅性の主張ではない (入力フィールドを欠く退化したケースでもアダプタ応答と `expected` が一致すれば成功し得る)。そのため凍結 fixture に対しては件数 (`1055`) と SHA-256 をテストで厳密に検証する。
 - `--adapter-cmd` の信頼境界は §2.2 および §4 に準ずる: CLI 等から文字列で渡されたコマンドはシェル経由で実行され、呼び出し元と同じ権限・環境変数・作業ディレクトリを継承するため、**信頼できるアダプタだけを指定すること**。アダプタが非ゼロ終了した場合の標準エラー出力はレポート (`mismatches[].error`) に中継されるため、出力ファイル (既定で既存上書きを拒否し、上書きする場合は `--overwrite` を明示する。新規作成する親ディレクトリは mode `0700`、一時ファイルは mode `0600`) と合わせて機微情報として管理する。

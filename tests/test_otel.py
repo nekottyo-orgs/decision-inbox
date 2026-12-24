@@ -2515,14 +2515,21 @@ class OTelMetricsTests(StoreTestCase):
             with self.assertRaises(AssertionError):
                 self._find_or_build_adapter()
 
-    def test_task_gauges_python_and_rust_core_engines_emit_identical_values(self):
+    def test_task_gauges_with_and_without_legacy_core_engine_emit_identical_values(self):
         adapter_bin = self._find_or_build_adapter()
         server = _RecordingOTLPServer()
         self.addCleanup(server.close)
 
         results = {}
-        for mode in ('python', 'rust'):
-            repo = self.root / f'repo-{mode}'
+        for label, header in (
+            ('absent', ''),
+            (
+                'legacy',
+                '[core_engine]\nc1 = "python"\nc2 = "python"\nc3 = "python"\n'
+                'c4_c8 = "python"\nc10 = "python"\nc11 = "python"\nc12 = "python"\n\n',
+            ),
+        ):
+            repo = self.root / f'repo-{label}'
             repo.mkdir()
             _git(repo, 'init', '-b', 'main')
             _git(repo, 'config', 'user.email', 'test@example.com')
@@ -2531,8 +2538,7 @@ class OTelMetricsTests(StoreTestCase):
             _write_exec(repo / 'scripts' / 'ok.sh', '#!/bin/sh\nexit 0\n')
             cfg = repo / 'checks.toml'
             cfg.write_text(
-                f'[core_engine]\nc1 = "{mode}"\nc2 = "{mode}"\nc3 = "{mode}"\n'
-                f'c4_c8 = "{mode}"\nc10 = "{mode}"\nc11 = "{mode}"\nc12 = "{mode}"\n\n'
+                f'{header}'
                 '[task_stagnation]\nenabled = true\nthreshold_seconds = 3600\n\n'
                 '[[checks]]\nname = "c_fired"\ninterval = 60\ncommand = "scripts/fired.sh"\ntimeout = 5\nskill = "s1"\n'
                 '[[checks]]\nname = "c_ok"\ninterval = 60\ncommand = "scripts/ok.sh"\ntimeout = 5\nskill = "s1"\n',
@@ -2541,7 +2547,7 @@ class OTelMetricsTests(StoreTestCase):
             _git(repo, 'add', '.')
             _git(repo, 'commit', '-m', 'init')
 
-            db = self.register_db(self.root / f'db-{mode}.sqlite3')
+            db = self.register_db(self.root / f'db-{label}.sqlite3')
             Store(db)
             ensure_check_schema(db)
             now_epoch = 2_000_000_000
@@ -2577,11 +2583,11 @@ class OTelMetricsTests(StoreTestCase):
                 'cue_task_oldest_todo_age_seconds', 'cue_check_tasks_unnotified',
                 'cue_check_last_run_age_seconds',
             )
-            results[mode] = {g: self._gauge_series(metrics, g) for g in gauge_names}
+            results[label] = {g: self._gauge_series(metrics, g) for g in gauge_names}
 
-        self.assertEqual(results['python'], results['rust'])
-        self.assertEqual(results['rust']['cue_tasks_claimed_by'], {(('claimed_by', 'worker-1'),): 1})
-        self.assertEqual(results['rust']['cue_tasks_unprocessed'], {(('check', 'c_fired'),): 1, (('check', 'c_ok'),): 0})
+        self.assertEqual(results['absent'], results['legacy'])
+        self.assertEqual(results['legacy']['cue_tasks_claimed_by'], {(('claimed_by', 'worker-1'),): 1})
+        self.assertEqual(results['legacy']['cue_tasks_unprocessed'], {(('check', 'c_fired'),): 1, (('check', 'c_ok'),): 0})
 
     def test_app_facade_tracks_cue_otel_state_transitions(self):
         import app

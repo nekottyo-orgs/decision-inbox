@@ -117,7 +117,11 @@ jobs:
       - name: Test the implementation
         # PR では Release の build が同じ回帰テストを実行する。
         if: github.event_name == 'push'
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
+        env:
+          DECISION_INBOX_CORE_ADAPTER: ${{ github.workspace }}/core-rs/target/debug/cue-core-adapter
+        run: |
+          cargo build --manifest-path core-rs/Cargo.toml -p cue-core-adapter --locked
+          python3 -m unittest discover -s tests -p 'test_*.py'
 
   # branch protection で必須化する単一の集約チェック。
   # verify が対象外 PR で skipped になっても、paths と verify が失敗していなければ成功とする。
