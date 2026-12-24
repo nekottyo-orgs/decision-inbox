@@ -547,7 +547,7 @@ class CoreDifftestRustAdapterTests(unittest.TestCase):
                     stub_path.chmod(0o755)
                     legacy_report = tmp_dir / f'legacy-{label}-report.json'
                     leg_res = subprocess.run(
-                        [sys.executable, str(SCRIPT), 'run', '--cases', str(legacy_path), '--adapter-cmd', str(stub_path), '--out', str(legacy_report)],
+                        [sys.executable, str(SCRIPT), 'run', '--cases', str(legacy_path), '--adapter-cmd', shlex.quote(str(stub_path)), '--out', str(legacy_report)],
                         capture_output=True, text=True, timeout=30,
                     )
                     self.assertEqual(leg_res.returncode, 1, leg_res.stderr)
