@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repos": {
+    "nekottyo-orgs/decision-inbox": {
+      "profile": "public",
+      "exempt": []
+    }
+  }
+}
