@@ -552,9 +552,12 @@ class TuiTests(StoreTestCase):
             settled = time.monotonic()
             pump_until(lambda: time.monotonic() - settled >= 0.2)
             self.assertIsNone(self.store.get(self.second['id'])['answer'])
+            before_second = len(output)
             os.write(master, b'1\r')
             pump_until(lambda: self.store.get(self.second['id'])['answer'] is not None)
             self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'minimal')
+            # 保存の直後は溜まった入力が捨てられるので、次の画面を待ってから打つ
+            pump_until(lambda: '回答を保存しました'.encode() in output[before_second:])
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 26, 110, 0, 0))
             os.kill(process.pid, signal.SIGWINCH)
             os.write(master, b'\x1bOBq')

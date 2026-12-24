@@ -234,6 +234,7 @@ class ChangeTuiTests(StoreTestCase):
         self.assertIn('候補を見直した', self.text())
 
     def test_表示後に更新された判断は古い_revision_で保存できない(self):
+        handle_key(self.desk, '1')
         self.store.update(self.first['id'], {'note': '理由を補足', 'changes': {'reason': '補足'}})
         handle_key(self.desk, '\r')
         self.assertIn('更新されています', self.desk.notice)
@@ -253,10 +254,11 @@ class ChangeTuiTests(StoreTestCase):
         self.assertFalse(self.desk.dirty())
 
     def test_候補の先頭が変わっても触っていない下書きは終了確認を出さない(self):
-        self.assertEqual(self.desk.draft()['choice'], 'minimal')
+        self.assertIsNone(self.desk.draft()['choice'])
         self.store.update(self.first['id'], {'note': '並べ替え', 'changes': {'options': request_payload()['options'][::-1]}})
         self.desk.refresh()
         self.assertFalse(self.desk.dirty())
+        self.assertIsNone(self.desk.draft()['choice'])
 
     def test_選択中でない判断の取り下げでも終了確認が残らない(self):
         handle_key(self.desk, 'n')
