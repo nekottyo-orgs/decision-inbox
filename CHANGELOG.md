@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.35](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.34...v0.0.35) - 2026-12-24
+
+- feat: 送信記録と完了確認を記録・照会する CLI を足す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/171
+- fix(difftest,tests): pool:nits 3 件 (claimed_at 抽出・adapter 解決・int 桁上限) を修正 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/173
+- feat(difftest): op difftest の期待値を凍結ゴールデンとして固定する (#1881 PR1) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/174
+- refactor(core): engine flag と Python 判断コア分岐を撤去し Rust 固定にする (issue 1881 PR2) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/175
+
 ## [v0.0.34](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.33...v0.0.34) - 2026-12-19
 
 - chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.22 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/166
