@@ -42,6 +42,7 @@ from cue_model import (
 import cue_otel
 
 FILE_LIMIT = 262144
+BACKUP_NAME = re.compile(r'cue-backup-[0-9]{8}T[0-9]{12}Z\.sqlite3')
 
 
 def read_text_file(path, root):
@@ -467,6 +468,26 @@ class Store:
                 except FileNotFoundError:
                     pass
         return {'backup': str(output)}
+
+    def backup_into(self, directory, keep):
+        """directory へ日時の名前で控え、この形式の名前の控えを新しい順に keep 個だけ残す"""
+        directory = Path(directory).expanduser().absolute()
+        if keep < 1:
+            raise AppError(400, '--keep は 1 以上を指定してください')
+        # 外した外付けディスクの代わりに本体へ書かないよう、保存先は作らない
+        if not directory.is_dir():
+            raise AppError(400, 'バックアップ先のディレクトリがありません')
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        result = self.backup(directory / f'cue-backup-{stamp}.sqlite3')
+        created = Path(result['backup'])
+        # 時計が戻っていても、今作った控えは消さない
+        others = sorted((path for path in directory.iterdir() if path.name != created.name
+                         and BACKUP_NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink()),
+                        key=lambda path: path.name, reverse=True)
+        removed = others[keep - 1:]
+        for path in removed:
+            path.unlink(missing_ok=True)
+        return {**result, 'removed': [str(path) for path in removed]}
 
     def changes(self, connection, identifier=None):
         """decision_id ごとの decision_changes の行 (記録順)。identifier が無ければ全件"""

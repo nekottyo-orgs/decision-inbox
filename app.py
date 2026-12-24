@@ -4915,7 +4915,10 @@ def main(argv=None):
     renew.add_argument('--id', required=True)
     renew.add_argument('--lease-seconds', type=int, default=300)
     backup = commands.add_parser('backup')
-    backup.add_argument('--output', type=Path, required=True)
+    destination = backup.add_mutually_exclusive_group(required=True)
+    destination.add_argument('--output', type=Path, help='新しいファイルへ控える')
+    destination.add_argument('--dir', type=Path, help='このディレクトリへ日時の名前で控える (--keep が必要)')
+    backup.add_argument('--keep', type=int, help='--dir に残す控えの数。超えた古い控えを消す')
     task = commands.add_parser('task', help='依頼の進み具合を管理する')
     task_commands = task.add_subparsers(dest='task_command', required=True)
     for name in ('add', 'move', 'reconcile-lane', 'update', 'delete', 'list', 'claim', 'release', 'stale'):
@@ -5291,7 +5294,9 @@ def main(argv=None):
             else:
                 result = store.renew(args.id, {'token': args.token, 'lease_seconds': args.lease_seconds})
         elif args.command == 'backup':
-            result = store.backup(args.output)
+            if (args.dir is None) != (args.keep is None):
+                raise AppError(400, '--dir と --keep は一緒に指定してください')
+            result = store.backup(args.output) if args.dir is None else store.backup_into(args.dir, args.keep)
         else:
             result = store.complete(args.id, token_from(args))
             # DB は commit 済みなので、消せなくても失敗にしない。呼び手が失敗とみなして再試行しても

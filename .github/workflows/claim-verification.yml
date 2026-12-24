@@ -101,6 +101,7 @@ jobs:
           lean proofs/CheckRunner.lean
           lean proofs/TickSemantics.lean
           lean proofs/TaskStagnation.lean
+          lean proofs/BackupRotation.lean
 
       - name: Install Rust
         run: |

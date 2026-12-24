@@ -387,6 +387,60 @@ class RecoveryTests(StoreTestCase):
         self.assertFalse(destination.exists())
         self.assertFalse(list(Path(self.temp.name).glob('.cue-backup-*')))
 
+    def test_backup_into_keeps_only_the_newest_copies(self):
+        item = self.answered()
+        directory = Path(self.temp.name) / 'copies'
+        self.error(400, lambda: self.store.backup_into(directory, 2))
+        self.assertFalse(directory.exists())
+        directory.mkdir()
+        self.error(400, lambda: self.store.backup_into(directory, 0))
+        self.assertEqual(list(directory.iterdir()), [])
+        old = [directory / f'cue-backup-2026010{day}T000000000000Z.sqlite3' for day in (1, 2, 3)]
+        for path in old:
+            path.write_bytes(b'old')
+        unrelated = [directory / 'cue-backup-manual.sqlite3', directory / 'notes.txt', directory / 'cue-backup-20250101T000000000000Z.sqlite3']
+        for path in unrelated[:2]:
+            path.write_bytes(b'keep')
+        unrelated[2].symlink_to(self.db)
+        result = Store(self.db, readonly=True).backup_into(directory, 2)
+        created = self.register_db(Path(result['backup']))
+        self.assertEqual(created.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(result['removed'], [str(old[1]), str(old[0])])
+        self.assertEqual(set(directory.iterdir()), {created, old[2], *unrelated})
+        copied = Path(self.temp.name) / 'restored.sqlite3'
+        copied.write_bytes(created.read_bytes())
+        self.assertEqual(Store(self.register_db(copied)).get(item['id']), item)
+
+    def test_backup_into_never_removes_the_new_copy_or_prunes_after_a_failure(self):
+        self.answered()
+        directory = Path(self.temp.name) / 'copies'
+        directory.mkdir()
+        future = [directory / f'cue-backup-2999010{day}T000000000000Z.sqlite3' for day in (1, 2)]
+        for path in future:
+            path.write_bytes(b'future')
+        with patch('app.os.link', side_effect=OSError('保存失敗')):
+            with self.assertRaises(OSError):
+                self.store.backup_into(directory, 1)
+        self.assertEqual(set(directory.iterdir()), set(future))
+        result = self.store.backup_into(directory, 1)
+        self.assertEqual([str(path) for path in directory.iterdir()], [result['backup']])
+
+    def test_backup_cli_requires_dir_and_keep_together(self):
+        directory = Path(self.temp.name) / 'copies'
+        directory.mkdir()
+        output = Path(self.temp.name) / 'single.sqlite3'
+        for arguments in (['--dir', str(directory)], ['--output', str(output), '--keep', '2'], ['--dir', str(directory), '--keep', '0']):
+            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotEqual(main(['--db', str(self.db), 'backup', *arguments]), 0)
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertFalse(output.exists())
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(main(['--db', str(self.db), 'backup', '--dir', str(directory), '--keep', '1']), 0)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result['removed'], [])
+        self.assertEqual([str(path) for path in directory.iterdir()], [result['backup']])
+
     def test_cli_recovery_commands_share_the_same_state_and_backup(self):
         def cli(*arguments):
             stdout, stderr = io.StringIO(), io.StringIO()
