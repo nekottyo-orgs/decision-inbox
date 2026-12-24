@@ -31,6 +31,7 @@ lean +leanprover/lean4:v4.36.0 proofs/RecordLedger.lean
 lean +leanprover/lean4:v4.36.0 proofs/CheckRunner.lean
 lean +leanprover/lean4:v4.36.0 proofs/TickSemantics.lean
 lean +leanprover/lean4:v4.36.0 proofs/TaskStagnation.lean
+lean +leanprover/lean4:v4.36.0 proofs/TuiConfirm.lean
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
@@ -224,3 +225,15 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `StoredNotice` / `encodeNotice` / `hasNewFromStored` / `encodeNotice_same_set_suppresses_within_interval` / `encodeNotice_new_id_creates_within_interval` / `unreadable_done_notice_creates` / `subset_of_listed_no_new` | `_parse_stagnation_notified_request` / `parse_notified_stagnation_request` と `_has_new_stagnated_id` / `has_new_stagnated_id` が、全件列挙または省略時の正規化 SHA-256 (`stagnated_ids_sha256=`) を用いて同一集合の無限再通知ループを防ぎつつ、新規 ID の誤抑止や旧切り詰め本文による誤抑止を fail-closed で防ぐ |
 
 前提は、tick が flock で直列化されることと、SQLite の `BEGIN IMMEDIATE` が候補の読み取りから起票・更新までを原子的に直列化すること。age はタイムゾーン付き ISO 8601 の UTC 比較にする。再通知の起点は直近 `done` 通知の `tasks.updated_at` と `tasks.request` で、列や `PRAGMA user_version = 2` は変えない。done 時刻・`request` が読めない・末尾欠落で切り詰めが疑われるときは起票する側 (通知を落とさず他タスクを誤抑止しない)、未来の時刻は経過が負になるため既存集合のみなら抑止する側に倒す。`sameIdSet` と実装の `stagnated_ids_sha256=` (ドメイン分離 + ソート済み一意 ID のバイト長接頭符号化に対する SHA-256) の対応は SHA-256 の衝突耐性を前提とする。通知本文は静的な項目と ID・時刻・件数・ハッシュだけで、タスクの題名や check 名など外部由来の文章を混ぜず、補間する `task_id` / `created_at` の `\0` / `\r` / `\n` による改行インジェクションを防ぐ (`\n` のみで分割)。既存通知の `updated_at` は、同時に別 writer が進めていても巻き戻さない。最古候補の baseline がパース不能な場合は従来どおり `none` / `invalid_created_at` で全体を停止する (別 issue の範囲)。設定は `checks.toml` の `[task_stagnation]` (`enabled` 既定 `false`、`threshold_seconds` 既定 7200、任意の `active_threshold_seconds` と `renotify_seconds` は未指定時 `threshold_seconds` と同値)。OS の時計巻き戻り、最古候補の破損タイムスタンプ、極端に長い単一 `oldest_task_id` / `oldest_created_at` (> 700 文字) のヘッダ値切り詰め、SHA-256 衝突、done 後に別 writer が同じ行の `updated_at` を進める場合はモデルの対象外 (ヘッダ超過・改行混入・旧切り詰め本文の読み戻しは Python / Rust の回帰テストと `core_difftest` で検査する)。
+
+## TUI の回答の確定
+
+[TuiConfirm.lean](TuiConfirm.lean) は、TUI の Enter で保存する候補が必ず人の選んだものであることを検査する。案件を開いた直後と、表示中の案件が消えて別の案件へ切り替わった直後は保存しない。
+
+| モデル | 実装 |
+| --- | --- |
+| `opened` | `Desk.draft` が候補を選ばない下書きを作る |
+| `held` | `Desk.refresh` が切り替えの時に `hold_until` を設定し、`Desk.save` が `SWITCH_HOLD_SECONDS` の間は断る |
+| `confirm` | `Desk.save` |
+
+時刻の扱いと、溜まった入力を捨てる処理 (`discard_input`) はモデルの対象外で、`tests/test_tui.py` で検査する。

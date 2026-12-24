@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Store
-from cue_tui import Desk, HEADING_COLORS, clip, decision_url, detail_lines, draw, edit_with_editor, handle_key, heading_styles, http_url, safe_text, width, wrap
+from cue_tui import SWITCH_HOLD_SECONDS, Desk, HEADING_COLORS, clip, decision_url, detail_lines, draw, edit_with_editor, handle_key, heading_styles, http_url, safe_text, width, wrap
 from test_app import StoreTestCase, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,15 +53,21 @@ class TuiTests(StoreTestCase):
         self.second = self.store.add(request_payload(title='次の判断'))
         self.desk = Desk(self.store, 'http://127.0.0.1:4317/')
 
-    def test_first_choice_is_selected_without_saving_and_arrows_change_it(self):
-        self.assertEqual(self.desk.draft()['choice'], 'minimal')
-        self.assertNotEqual(self.desk.draft()['choice'], self.first['recommended'])
+    def test_enter_does_not_save_until_a_choice_is_made(self):
+        self.assertIsNone(self.desk.draft()['choice'])
         self.assertIsNone(self.store.get(self.first['id'])['answer'])
         lines, _ = detail_lines(self.desk, 100)
         options = [line for line, _ in lines if line.startswith(('1.', '2.'))]
-        self.assertTrue(options[0].startswith('1. ●'))
-        self.assertNotIn('●', options[1])
+        self.assertEqual(len(options), 2)
+        self.assertFalse(any('●' in option for option in options))
         self.assertFalse(self.desk.dirty())
+        handle_key(self.desk, '\r')
+        self.assertIsNone(self.store.get(self.first['id'])['answer'])
+        self.assertEqual(self.desk.item['id'], self.first['id'])
+        self.assertIn('候補を選択してから', self.desk.notice)
+        handle_key(self.desk, curses.KEY_DOWN)
+        self.assertEqual(self.desk.draft()['choice'], 'minimal')
+        self.assertTrue(self.desk.dirty())
         handle_key(self.desk, curses.KEY_DOWN)
         self.assertEqual(self.desk.draft()['choice'], 'refactor')
         handle_key(self.desk, curses.KEY_UP)
@@ -72,16 +78,22 @@ class TuiTests(StoreTestCase):
         self.assertEqual(self.store.get(self.first['id'])['answer']['status'], 'pending')
         self.assertEqual(self.desk.item['id'], self.second['id'])
         self.assertEqual(self.desk.scroll, 0)
-        self.assertEqual(self.desk.draft()['choice'], 'minimal')
-        self.assertIsNone(self.store.get(self.second['id'])['answer'])
+        self.assertIsNone(self.desk.draft()['choice'])
         handle_key(self.desk, '\r')
-        self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'minimal')
+        self.assertIsNone(self.store.get(self.second['id'])['answer'])
+        handle_key(self.desk, '2')
+        handle_key(self.desk, '\r')
+        self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'refactor')
         self.assertIsNone(self.desk.item)
 
-    def test_default_enter_saves_and_only_success_flushes_buffered_input(self):
+    def test_only_a_successful_save_flushes_buffered_input(self):
         with patch('cue_tui.curses.flushinp') as flush:
             handle_key(self.desk, '\r')
+            flush.assert_not_called()
+            handle_key(self.desk, '1')
+            handle_key(self.desk, '\r')
             flush.assert_called_once_with()
+        handle_key(self.desk, '1')
         with patch('cue_tui.curses.flushinp') as flush, patch.object(self.store, 'answer', side_effect=sqlite3.OperationalError('保存失敗')):
             handle_key(self.desk, '\r')
             flush.assert_not_called()
@@ -93,9 +105,10 @@ class TuiTests(StoreTestCase):
         handle_key(self.desk, curses.KEY_DOWN)
         self.desk.draft()['memo'] = '次の案件の下書き'
         handle_key(self.desk, curses.KEY_LEFT)
+        handle_key(self.desk, '1')
         handle_key(self.desk, '\r')
         self.assertEqual(self.desk.item['id'], self.second['id'])
-        self.assertEqual(self.desk.draft(), {'choice': 'refactor', 'memo': '次の案件の下書き'})
+        self.assertEqual(self.desk.draft(), {'choice': 'minimal', 'memo': '次の案件の下書き'})
         self.assertIsNone(self.store.get(self.second['id'])['answer'])
 
     def test_answered_view_uses_saved_choice_without_new_draft(self):
@@ -119,7 +132,7 @@ class TuiTests(StoreTestCase):
         self.assertEqual(self.desk.visible()[0]['id'], urgent['id'])
         self.assertEqual(self.desk.item['id'], self.first['id'])
         self.assertEqual(self.desk.item['title'], '更新した判断')
-        self.assertEqual(self.desk.draft(), {'choice': 'minimal', 'memo': '入力中の日本語'})
+        self.assertEqual(self.desk.draft(), {'choice': None, 'memo': '入力中の日本語'})
         self.assertEqual(self.desk.scroll, 12)
         self.assertIn('内容が更新されました: 前提を補足', self.desk.notice)
         handle_key(self.desk, 'r')
@@ -135,6 +148,35 @@ class TuiTests(StoreTestCase):
         self.assertEqual(self.desk.item['id'], self.second['id'])
         self.assertEqual(self.desk.scroll, 0)
         self.assertIn('この判断は取り下げられました: 不要になった', self.desk.notice)
+
+    def test_enter_right_after_an_automatic_switch_is_not_an_answer(self):
+        now = [100.0]
+        self.desk.clock = lambda: now[0]
+        handle_key(self.desk, curses.KEY_RIGHT)
+        handle_key(self.desk, '2')
+        handle_key(self.desk, curses.KEY_LEFT)
+        self.assertFalse(self.desk.switched)
+        self.store.withdraw(self.first['id'], {'note': '不要になった'})
+        self.desk.refresh()
+        self.assertTrue(self.desk.switched)
+        self.assertEqual(self.desk.item['id'], self.second['id'])
+        self.assertEqual(self.desk.draft()['choice'], 'refactor')
+        now[0] += SWITCH_HOLD_SECONDS / 2
+        handle_key(self.desk, '\r')
+        self.assertIsNone(self.store.get(self.second['id'])['answer'])
+        self.assertIn('切り替わりました', self.desk.notice)
+        now[0] += SWITCH_HOLD_SECONDS
+        handle_key(self.desk, '\r')
+        self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'refactor')
+
+    def test_removed_option_clears_the_choice(self):
+        handle_key(self.desk, '2')
+        options = [option for option in self.first['options'] if option['id'] != 'refactor'] + [{'id': 'later', 'title': '後で決める', 'benefits': '', 'concerns': ''}]
+        self.store.update(self.first['id'], {'note': '候補を変更', 'changes': {'options': options, 'recommended': options[0]['id']}})
+        self.desk.refresh()
+        self.assertIsNone(self.desk.draft()['choice'])
+        handle_key(self.desk, '\r')
+        self.assertIsNone(self.store.get(self.first['id'])['answer'])
 
     def test_undo_returns_answer_to_pending_and_retains_its_draft(self):
         self.store.answer(self.first['id'], {'choice': 'refactor', 'memo': '回答のメモ'})
@@ -198,6 +240,7 @@ class TuiTests(StoreTestCase):
         self.assertIsNone(self.desk.item['answer'])
 
     def test_conflict_and_write_failure_preserve_draft(self):
+        handle_key(self.desk, '1')
         self.desk.draft()['memo'] = '保存前のメモ'
         with patch.object(self.store, 'answer', side_effect=sqlite3.OperationalError('書き込み失敗')):
             handle_key(self.desk, '\r')
@@ -221,7 +264,7 @@ class TuiTests(StoreTestCase):
         self.assertEqual(self.desk.item['id'], self.second['id'])
         handle_key(self.desk, curses.KEY_LEFT)
         self.assertEqual(self.desk.draft()['memo'], '下書き')
-        self.assertEqual(self.desk.draft()['choice'], 'refactor')
+        self.assertEqual(self.desk.draft()['choice'], 'minimal')
         self.store.answer(self.first['id'], {'choice': 'minimal'})
         self.desk.scroll = 12
         handle_key(self.desk, '\t')
@@ -484,7 +527,7 @@ class TuiTests(StoreTestCase):
             pump_until(lambda: b'Cue' in output)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 14, 44, 0, 0))
             os.kill(process.pid, signal.SIGWINCH)
-            os.write(master, b'\x1bOBm')
+            os.write(master, b'\x1bOB\x1bOBm')
             pump_until(lambda: 'メモを下書きに反映'.encode() in output)
             self.store.update(self.first['id'], {'note': '前提を補足', 'changes': {'title': '更新した判断'}})
             os.write(master, b'r')
@@ -506,6 +549,10 @@ class TuiTests(StoreTestCase):
             pump_until(lambda: time.monotonic() - settled >= 0.2)
             self.assertIsNone(self.store.get(self.second['id'])['answer'])
             os.write(master, b'\r')
+            settled = time.monotonic()
+            pump_until(lambda: time.monotonic() - settled >= 0.2)
+            self.assertIsNone(self.store.get(self.second['id'])['answer'])
+            os.write(master, b'1\r')
             pump_until(lambda: self.store.get(self.second['id'])['answer'] is not None)
             self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'minimal')
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 26, 110, 0, 0))
