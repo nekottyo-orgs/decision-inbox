@@ -335,6 +335,11 @@ def run_task(store, args):
         return store.claim_task(args.id, args.worker)
     if args.task_command == 'release':
         return store.release_task(args.id, args.worker)
+    if args.task_command == 'show':
+        for task in store.tasks():
+            if task['id'] == args.id:
+                return task
+        raise AppError(404, 'task が見つかりません')
     if args.task_command == 'stale':
         # stale は doing のまま古い claim だけを一覧にする。回収は消費側が行う
         args.lane = 'doing'
@@ -4870,6 +4875,7 @@ def main(argv=None):
     add.add_argument('--file', type=Path, required=True, help='登録する判断の JSON ファイル')
     listing = commands.add_parser('list', help='判断の一覧を JSON で出す', formatter_class=epilog_format, epilog='出力は JSON の object で、配列ではない: {"decisions": [判断, ...], "demo": false}。jq なら .decisions[]\n判断は登録時の項目に id, created_at, answer (未回答は null), revision, withdrawn (取り下げ済みでなければ null) などが付く')
     listing.add_argument('--include-withdrawn', action='store_true')
+    listing.add_argument('--json', action='store_true', help='JSON で出力する (既定と同じ)')
     update = commands.add_parser('update', help='未回答の判断の内容を差し替える')
     update.add_argument('--id', required=True)
     update.add_argument('--note', required=True)
@@ -4918,16 +4924,17 @@ def main(argv=None):
     backup.add_argument('--output', type=Path, required=True)
     task = commands.add_parser('task', help='依頼の進み具合を管理する')
     task_commands = task.add_subparsers(dest='task_command', required=True)
-    for name in ('add', 'move', 'reconcile-lane', 'update', 'delete', 'list', 'claim', 'release', 'stale'):
+    for name in ('add', 'move', 'reconcile-lane', 'update', 'delete', 'list', 'show', 'claim', 'release', 'stale'):
         # move と add の --lane は Store が断る。error の文を出すため parser には残す (help には出さない)
         sub = task_commands.add_parser(
             name,
             formatter_class=epilog_format,
-            help={'claim': 'todo の task を doing にして claimed_by / claimed_at を記録する (競合したら失敗)',
+            help={'show': '指定した ID の task を JSON で 1 件出す',
+                  'claim': 'todo の task を doing にして claimed_by / claimed_at を記録する (競合したら失敗)',
                   'release': 'doing の claim を解放して todo に戻す',
                   'stale': 'doing のまま claimed_at から指定秒数経過した task を引く (回収は消費側)'}.get(name, RECONCILE_HELP if name == 'reconcile-lane' else None),
             description=RECONCILE_HELP if name == 'reconcile-lane' else None,
-            epilog='既定は lane ごとの文字の一覧。--json は {"lanes": [{"id": "lane 名", "label": "表示名", "tasks": [task, ...]}, ...]} (lane は ' + ' / '.join(LANES) + ' の順)' if name in ('list', 'stale') else None,
+            epilog=('既定は lane ごとの文字の一覧。--json は {"lanes": [{"id": "lane 名", "label": "表示名", "tasks": [task, ...]}, ...]} (lane は ' + ' / '.join(LANES) + ' の順)') if name in ('list', 'stale') else ('出力は task list --json の tasks の要素と同じ形の JSON object 1 件。無ければ非 0 で終了' if name == 'show' else None),
         )
         if name not in ('list', 'stale'):
             sub.add_argument('--id', required=True)
