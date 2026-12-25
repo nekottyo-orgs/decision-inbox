@@ -869,6 +869,47 @@ class TaskCliTests(StoreTestCase):
         self.assertEqual(failed.returncode, 1)
         self.assertIn('error', json.loads(failed.stderr))
 
+    def test_task_show_は1件の_JSON_を返し_無い_ID_では非0で終わる(self):
+        empty = self.cli('show', '--id', 'missing')
+        self.assertEqual((empty.returncode, empty.stdout), (1, ''))
+        self.assertIn('error', json.loads(empty.stderr))
+
+        self.cli('add', *ADD_KIND, '--id', 't-str', '--title', '文字列ID')
+        self.cli('add', *ADD_KIND, '--id', '12345', '--title', '数値風ID')
+        decision = Store(self.db).add(request_payload(title='確認の判断'))
+        self.cli('update', '--id', 't-str', '--decision', decision['id'])
+        self.cli('claim', '--id', '12345', '--worker', 'worker-a')
+
+        listed = json.loads(self.cli('list', '--json').stdout)
+        by_id = {task['id']: task for lane in listed['lanes'] for task in lane['tasks']}
+        for task_id in ('t-str', '12345'):
+            shown = self.cli('show', '--id', task_id)
+            self.assertEqual((shown.returncode, shown.stderr), (0, ''), task_id)
+            parsed = json.loads(shown.stdout)
+            expected = by_id[task_id]
+            self.assertEqual(parsed, expected)
+            self.assertEqual(list(parsed.keys()), list(expected.keys()))
+            self.assertEqual(type(parsed['id']), str)
+            self.assertEqual(shown.stdout.rstrip('\n'), json.dumps(expected, ensure_ascii=False))
+
+        for missing_id in ('missing', ''):
+            missing = self.cli('show', '--id', missing_id)
+            self.assertEqual((missing.returncode, missing.stdout), (1, ''), missing_id)
+            self.assertIn('error', json.loads(missing.stderr))
+
+        self.cli('delete', '--id', 't-str')
+        deleted = self.cli('show', '--id', 't-str')
+        self.assertEqual((deleted.returncode, deleted.stdout), (1, ''))
+        self.assertIn('error', json.loads(deleted.stderr))
+
+        for bad_args in (('show',), ('show', '--id', '12345', '--unknown'), ('show', '--id', '12345', '--json')):
+            bad = self.cli(*bad_args)
+            self.assertEqual((bad.returncode, bad.stdout), (2, ''), bad_args)
+
+        help_res = self.cli('show', '--help')
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn('task list --json', help_res.stdout)
+
 
 SOCKET_A = Path.home() / '.config' / 'herdr' / 'herdr.sock'
 SOCKET_B = Path.home() / '.config' / 'herdr' / 'sessions' / 'workers' / 'herdr.sock'

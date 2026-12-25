@@ -86,7 +86,35 @@ class SelfDescribeCliTests(StoreTestCase):
 
     def test_list_help_と実際の出力の形が一致する(self):
         self.assertIn('{"decisions": [判断, ...], "demo": false}', self.cli('list', '--help').stdout)
+        self.assertIn('--json', self.cli('list', '--help').stdout)
         self.assertEqual(set(json.loads(self.cli('list').stdout)), {'decisions', 'demo'})
+
+    def test_list_json_は_list_と完全に一致する(self):
+        empty_plain = self.cli('list')
+        empty_json = self.cli('list', '--json')
+        self.assertEqual((empty_plain.returncode, empty_plain.stderr), (0, ''))
+        self.assertEqual((empty_json.returncode, empty_json.stderr), (0, ''))
+        self.assertEqual(empty_json.stdout, empty_plain.stdout)
+
+        store = Store(self.db)
+        store.add(request_payload(title='残る判断'))
+        withdrawn = store.add(request_payload(title='取り下げる判断'))
+        store.withdraw(withdrawn['id'], {'note': '不要'})
+
+        for extra in ((), ('--include-withdrawn',)):
+            plain = self.cli('list', *extra)
+            with_json_after = self.cli('list', *extra, '--json')
+            with_json_before = self.cli('list', '--json', *extra)
+            self.assertEqual((plain.returncode, plain.stderr), (0, ''))
+            self.assertEqual((with_json_after.returncode, with_json_after.stderr), (0, ''))
+            self.assertEqual((with_json_before.returncode, with_json_before.stderr), (0, ''))
+            self.assertEqual(with_json_after.stdout, plain.stdout)
+            self.assertEqual(with_json_before.stdout, plain.stdout)
+
+        unknown = self.cli('list', '--json', '--bogus')
+        self.assertEqual((unknown.returncode, unknown.stdout), (2, ''))
+        extra_arg = self.cli('list', '--json', 'extra')
+        self.assertEqual((extra_arg.returncode, extra_arg.stdout), (2, ''))
 
     def test_task_list_help_と実際の出力の形が一致する(self):
         self.assertIn('{"lanes": [{"id"', self.cli('task', 'list', '--help').stdout)
