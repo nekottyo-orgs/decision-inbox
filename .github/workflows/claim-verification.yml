@@ -68,6 +68,18 @@ jobs:
             echo "relevant=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # 足した行に鍵や識別子の形の値があれば、paths job が失敗し、gate も失敗する
+      - name: Test diff-scan
+        run: bash .github/scripts/diff-scan/tests/scan.test.sh
+
+      - name: Scan the added lines
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: bash .github/scripts/diff-scan/scan.sh "$REPOSITORY" "$BASE_SHA" "$HEAD_SHA"
+
   verify:
     needs: paths
     if: needs.paths.outputs.relevant == 'true'
