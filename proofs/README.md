@@ -26,6 +26,7 @@ lean +leanprover/lean4:v4.36.0 proofs/TaskAssignment.lean
 lean +leanprover/lean4:v4.36.0 proofs/DecisionSnapshot.lean
 lean +leanprover/lean4:v4.36.0 proofs/SessionRegistry.lean
 lean +leanprover/lean4:v4.36.0 proofs/ReleaseSwitch.lean
+lean +leanprover/lean4:v4.36.0 proofs/BackupRotation.lean
 lean +leanprover/lean4:v4.36.0 proofs/DeliveryAttempt.lean
 lean +leanprover/lean4:v4.36.0 proofs/RecordLedger.lean
 lean +leanprover/lean4:v4.36.0 proofs/CheckRunner.lean
@@ -204,6 +205,17 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | 8 | `app.py:3530` | `run_check_tick` の処理順コメントに (6.5) 滞留検出が無いが、実装は (6) と (7) の間で実行する (`app.py:3753-3774`) | コメント更新漏れ。本仕様の tick 合成は (6.5) を含む順序を前提にしない |
 
 
+
+## 控えの保管数
+
+[BackupRotation.lean](BackupRotation.lean) は、控えに成功した回だけ古い控えを消し、今回の控えは必ず残り、全体が指定した数を超えないことを検査する。
+
+| モデル | 実装 |
+| --- | --- |
+| `kept` / `removed` | `Store.backup_into` と `scripts/update-release.py` の `prune_backups` |
+| `after` の失敗側 | 控えの例外で処理を抜け、削除へ進まない |
+
+名前の形式の判定、並び順の作り方、`prune_backups` が知らないファイルの入ったディレクトリを飛ばす処理 (この場合は指定した数より多く残る) はモデルの対象外で、`tests/test_recovery.py` と `tests/test_release_update.py` で検査する。
 
 ## 未完了タスクの滞留検出
 
