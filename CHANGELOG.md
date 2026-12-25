@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.36](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.35...v0.0.36) - 2026-12-25
+
+- chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.28 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/182
+
 ## [v0.0.35](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.34...v0.0.35) - 2026-12-24
 
 - feat: 送信記録と完了確認を記録・照会する CLI を足す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/171
