@@ -290,6 +290,9 @@ def focus_pane(pane, sessions=herdr_sessions, call=herdr_call, clients=None, run
 NO_TMUX_NOTE = '。tmux が無いため端末は切り替えていません'
 
 
+SWITCH_HOLD_SECONDS = 1.0
+
+
 class Desk:
     def __init__(self, store, web_url=None, focus=focus_pane, popup=False, files_root=None, pr_status=None, merge_request=request_merge):
         self.store, self.web_url = store, web_url
@@ -308,6 +311,8 @@ class Desk:
         self.notice, self.load_error = '', ''
         self.mode, self.menu_index = None, 0
         self.jump_choice = False
+        # 更新で表示中の案件が消えて次へ切り替わった直後は、前の案件のつもりの確定を受けない (時計はテストで差し替える)
+        self.clock, self.hold_until, self.switched = time.monotonic, 0.0, False
         self.tasks, self.task_scroll, self.task_error = [], 0, ''
         self.task_index, self.task_id, self.task_message = 0, None, ''
         # 完了は件数が溜まるので入るたびに畳む。開閉は task 画面の間だけ持ち、保存しない
@@ -333,7 +338,6 @@ class Desk:
             self.load_error = f'更新できません: {error}。r で再試行できます'
             return
         old_ids = {item['id'] for item in self.items}
-        defaults = {item['id']: item['options'][0]['id'] for item in self.items}
         self.items, self.load_error = fresh, ''
         options = {item['id']: {option['id'] for option in item['options']} for item in fresh}
         for identifier in list(self.drafts):
@@ -341,9 +345,6 @@ class Desk:
             # 取り下げで消えた判断の下書きを残すと dirty() が終了確認を出し続ける
             if identifier not in options:
                 del self.drafts[identifier]
-            elif not draft['memo'] and draft['choice'] == defaults.get(identifier):
-                # 触っていない既定値は update で先頭が変わっても未編集のまま新しい先頭へ合わせる
-                draft['choice'] = next(item['options'][0]['id'] for item in fresh if item['id'] == identifier)
             elif draft['choice'] not in options[identifier]:
                 draft['choice'] = None
         if self.item is not None:
@@ -355,6 +356,7 @@ class Desk:
                 except Exception:
                     gone = None
                 self.select()
+                self.hold_until, self.switched = self.clock() + SWITCH_HOLD_SECONDS, True
                 if gone and gone['withdrawn']:
                     self.notice = f"この判断は取り下げられました: {gone['withdrawn']['note']}"
             else:
@@ -513,7 +515,7 @@ class Desk:
             return {'choice': None, 'memo': ''}
         if self.item['answer'] is not None:
             return self.drafts.get(self.item['id'], {'choice': None, 'memo': ''})
-        return self.drafts.setdefault(self.item['id'], {'choice': self.item['options'][0]['id'], 'memo': ''})
+        return self.drafts.setdefault(self.item['id'], {'choice': None, 'memo': ''})
 
     def move_case(self, direction):
         items = self.visible()
@@ -551,9 +553,12 @@ class Desk:
         if not self.item or self.item['answer'] is not None:
             self.notice = 'この案件は回答できません。←→で未判断の案件へ移動してください'
             return
+        if self.clock() < self.hold_until:
+            self.notice = '案件が切り替わりました。内容を確かめてから、もう一度 Enter を押してください'
+            return
         draft = self.draft()
         if not draft['choice']:
-            self.notice = '↑↓で候補を選択してから Enter を押してください'
+            self.notice = '↑↓か数字で候補を選択してから Enter を押してください'
             return
         if len(draft['memo']) > 2000:
             self.notice = 'メモは 2,000 文字までです。入力は保持しています'
@@ -572,8 +577,7 @@ class Desk:
         return True
 
     def dirty(self):
-        defaults = {item['id']: item['options'][0]['id'] for item in self.items}
-        return any(draft['memo'] or draft['choice'] not in (None, defaults.get(identifier)) for identifier, draft in self.drafts.items())
+        return any(draft['memo'] or draft['choice'] for draft in self.drafts.values())
 
     def revise(self, action):
         answer = self.item['answer'] if self.item else None
@@ -1033,12 +1037,19 @@ def draw(screen, desk):
                 put(3 + offset * 2, 2, label, curses.A_REVERSE if desk.menu_index == first + offset else 0)
             put(rows - 2, 2, '↑↓で選択、Enter で開く、Esc で閉じる')
         else:
-            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'g: 自分の PR 一覧。↑↓ で選択、Enter / o でブラウザ (見出しは開閉)、c で group の開閉、M で merge を窓口へ依頼 (確認あり)、r で再読込', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
+            help_lines = ['Cue の操作', '', '↑↓ / j k: 候補を選択 (数字 1〜8 でも選択)', 'Enter: 選択した回答を保存し、次の未判断へ (選ぶまでは保存しない)', '←→ / p n: 案件を移動', 'PageUp / PageDown: 本文をスクロール', 'Tab: 判断待ち / 判断済みを切り替え', 'u: 処理開始前の回答を取り消す', 't: 停止した案件の再処理を依頼する', 'f: 優先度の絞り込み', 'm: $VISUAL / $EDITOR (既定 vi) でメモを編集', 'r: データを再取得', 'w: 対象案件の Web 画面を開く', 'o: 関連する PR / issue を開く、ファイルを $PAGER (既定 less) で読む', 'g: 自分の PR 一覧。↑↓ で選択、Enter / o でブラウザ (見出しは開閉)、c で group の開閉、M で merge を窓口へ依頼 (確認あり)、r で再読込', 'b: task (依頼の進み具合) を表示。↑↓ で選択、Enter で担当 pane へ移る、d で完了 (既定は畳む) を開閉', 'Esc: 未保存入力を破棄して即終了', 'q: 終了 (未保存入力があれば確認)', '', 'Enter / ? で戻る、Esc で終了']
             for index, line in enumerate(help_lines):
                 put(index + 1, 2, line, curses.A_BOLD if index == 0 else 0)
     screen.noutrefresh()
     curses.doupdate()
     return body_height
+
+
+def discard_input():
+    try:
+        curses.flushinp()
+    except curses.error:
+        pass
 
 
 def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_pager):
@@ -1112,11 +1123,8 @@ def handle_key(desk, key, page_height=10, edit=edit_with_editor, page=view_with_
         desk.choose(number=int(key) - 1)
     elif key in ('\n', '\r', curses.KEY_ENTER):
         if desk.save():
-            try:
-                # 同時に届いた Enter を次の案件の回答に使わない
-                curses.flushinp()
-            except curses.error:
-                pass
+            # 同時に届いた Enter を次の案件の回答に使わない
+            discard_input()
     elif key == '\t':
         desk.change_view()
     elif key == 'f':
@@ -1197,6 +1205,10 @@ def run(store, *, web_url=None, files_root=None, prs=False):
             if time.monotonic() >= next_refresh:
                 desk.refresh()
                 next_refresh = time.monotonic() + 1
+            if desk.switched:
+                # 前の案件を見て打ったキーを、切り替わった先の案件に使わない
+                desk.switched = False
+                discard_input()
             page_height = draw(screen, desk)
             try:
                 key = screen.get_wch()

@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- PTY の実 TUI で先頭候補を Enter で選択
+- PTY の実 TUI で先頭候補を `1` で選び、Enter で回答
 - watch 通知、claim、complete の判断 ID を照合
 - Web API の回答と状態を検査
 
@@ -18,7 +18,7 @@
 
 Preconditions: `verify.py tui` の前半で検証依頼を登録。HTTP API と PTY が利用可能。
 
-- 画面の題名 `Cue verification request` を確認し、Enter。画面の回答保存通知と HTTP の `choice: first`、`status: pending` を照合
+- 画面の題名 `Cue verification request` を確認し、`1` と Enter。画面の回答保存通知と HTTP の `choice: first`、`status: pending` を照合
 - `watch` の `cue.ready` に登録時の ID が 1 件出現
 - `claim --worker verify-cue --token-file <一時ファイル>` と HTTP の両方で同一 ID の `processing` を確認
 - `complete --id <判断 ID> --token-file <一時ファイル>` と HTTP の両方で同一 ID、同一回答、`completed` を確認
