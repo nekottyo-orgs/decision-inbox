@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "repos": {
+    "nekottyo-orgs/decision-inbox": {
+      "profile": "public",
+      "exempt": [
+        {
+          "paths": ["tests/fixtures/core_difftest_cases.jsonl"],
+          "classes": ["credential/aws-akid", "credential/generic"],
+          "why": "1行が数十万文字あり、検査器の探索上限に当たって検出扱いになる。値は script が生成した固定のもの"
+        },
+        {
+          "paths": ["tests/test_otel.py"],
+          "classes": ["credential/generic"],
+          "why": "token が log に出ないことを確かめる、作り物の token"
+        }
+      ]
+    }
+  }
+}
