@@ -28,6 +28,7 @@ ARCHIVES = {
     ('Linux', 'x86_64'): 'decision-inbox-linux-x86_64.tar.gz',
 }
 PLUGIN = 'nekottyo.cue'
+BACKUPS_KEPT = 5
 ADAPTER = PurePosixPath('cue-core-adapter')
 REQUIRED = {
     'app.py', 'cue_tui.py', 'assets/demo-flow.svg',
@@ -154,6 +155,21 @@ def cli_list(release, db):
     return decisions
 
 
+def prune_backups(backups, created):
+    """更新前の控えを新しい順に BACKUPS_KEPT 個だけ残す。今回の控えと、知らないファイルが入った物は消さない"""
+    others = []
+    for directory in backups.glob('before-release-*'):
+        copy = directory / 'decisions.sqlite3'
+        if directory.is_symlink() or directory == created.parent or copy.is_symlink() or not copy.is_file():
+            continue
+        if [path.name for path in directory.iterdir()] == [copy.name]:
+            others.append((copy.stat().st_mtime_ns, copy))
+    for _, copy in sorted(others, reverse=True)[BACKUPS_KEPT - 1:]:
+        copy.unlink()
+        copy.parent.rmdir()
+        print(f'Removed old DB backup: {copy}', flush=True)
+
+
 def backup_and_check(previous, candidate, db, root, temporary):
     backups = root / 'backups'
     backups.mkdir(mode=0o700, exist_ok=True)
@@ -172,6 +188,7 @@ def backup_and_check(previous, candidate, db, root, temporary):
     run('Candidate TUI could not load', sys.executable, '-B', '-c', 'import cue_tui', cwd=candidate)
     if cli_list(previous, copy) != original_list:
         raise UpdateError('The previous release read different decisions after opening with the candidate')
+    return backup
 
 
 def verify_plugin(release):
@@ -428,7 +445,7 @@ def update(args):
                 print(f'Already active: {args.tag} ({commit})')
                 return
             require_current(current, previous_target)
-            backup_and_check(old, staged, db, root, temporary)
+            backup = backup_and_check(old, staged, db, root, temporary)
             require_current(current, previous_target)
             if not candidate.exists():
                 staged.rename(candidate)
@@ -436,6 +453,11 @@ def update(args):
                      verify_candidate=verify_candidate)
             require_current(current, str(candidate))
             print(f'Updated to {args.tag} ({commit}). Reopen the Herdr popup to verify TUI.')
+            try:
+                prune_backups(root / 'backups', backup)
+            except OSError as error:
+                # 更新は済んでいるので、掃除の失敗で更新を失敗にしない
+                print(f'Warning: could not remove old DB backups: {error}', file=sys.stderr)
 
 
 def main():

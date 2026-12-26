@@ -262,6 +262,64 @@ print(f'n127.0.0.1:{port}')
         self.assertEqual(backups, list((self.root / 'backups').glob('*/decisions.sqlite3')))
         self.assertEqual(len((self.temp / 'restarts').read_text().splitlines()), 1)
 
+    def test_only_a_completed_update_removes_old_backups(self):
+        backups = self.root / 'backups'
+        old = [backups / f'before-release-{index}' for index in range(6)]
+        for index, directory in enumerate(old):
+            directory.mkdir(parents=True)
+            copy = directory / 'decisions.sqlite3'
+            copy.write_bytes(b'old')
+            os.utime(copy, (1000 + index, 1000 + index))
+        extra = old[0] / 'notes.txt'
+        extra.write_text('手で置いたファイル', encoding='utf-8')
+        manual = backups / 'manual'
+        manual.mkdir()
+        port = self.start_web()
+        failing = dict(self.env)
+        self.env['CUE_TEST_RESTART_FAIL'] = '1'
+        self.assertNotEqual(self.update(port).returncode, 0)
+        self.assertTrue(all(directory.is_dir() for directory in old))
+        for directory in backups.glob('before-release-*'):
+            if directory not in old:
+                (directory / 'decisions.sqlite3').unlink()
+                directory.rmdir()
+        self.env = failing
+        result = self.update(port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # 今回の1個と、古い物のうち新しい4個が残る。知らないファイルが入った物には触らない
+        self.assertEqual([directory.is_dir() for directory in old], [True, False, True, True, True, True])
+        self.assertTrue(extra.is_file())
+        self.assertTrue(manual.is_dir())
+        self.assertEqual(len(list(backups.glob('before-release-*/decisions.sqlite3'))), 6)
+
+    def old_backups(self, count):
+        directories = [self.root / 'backups' / f'before-release-{index}' for index in range(count)]
+        for index, directory in enumerate(directories):
+            directory.mkdir(parents=True)
+            (directory / 'decisions.sqlite3').write_bytes(b'old')
+            os.utime(directory / 'decisions.sqlite3', (1000 + index, 1000 + index))
+        return directories
+
+    def test_failing_to_remove_old_backups_does_not_fail_the_update(self):
+        oldest = self.old_backups(5)[0]
+        oldest.chmod(0o500)
+        self.addCleanup(oldest.chmod, 0o700)
+        result = self.update(self.start_web())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('could not remove old DB backups', result.stderr)
+        self.assertTrue((oldest / 'decisions.sqlite3').is_file())
+
+    def test_prune_does_not_follow_a_linked_backup_directory(self):
+        created = self.old_backups(6)[-1] / 'decisions.sqlite3'
+        outside = self.temp / 'outside'
+        outside.mkdir()
+        (outside / 'decisions.sqlite3').write_bytes(b'outside')
+        os.utime(outside / 'decisions.sqlite3', (1, 1))
+        (self.root / 'backups' / 'before-release-link').symlink_to(outside)
+        UPDATER_MODULE.prune_backups(self.root / 'backups', created)
+        self.assertTrue((outside / 'decisions.sqlite3').is_file())
+        self.assertEqual(len(list((self.root / 'backups').glob('before-release-*/decisions.sqlite3'))), 6)
+
     def test_restart_failure_restores_current_and_plugin(self):
         port = self.start_web()
         self.env['CUE_TEST_RESTART_FAIL'] = '1'
