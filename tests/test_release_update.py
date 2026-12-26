@@ -292,6 +292,34 @@ print(f'n127.0.0.1:{port}')
         self.assertTrue(manual.is_dir())
         self.assertEqual(len(list(backups.glob('before-release-*/decisions.sqlite3'))), 6)
 
+    def old_backups(self, count):
+        directories = [self.root / 'backups' / f'before-release-{index}' for index in range(count)]
+        for index, directory in enumerate(directories):
+            directory.mkdir(parents=True)
+            (directory / 'decisions.sqlite3').write_bytes(b'old')
+            os.utime(directory / 'decisions.sqlite3', (1000 + index, 1000 + index))
+        return directories
+
+    def test_failing_to_remove_old_backups_does_not_fail_the_update(self):
+        oldest = self.old_backups(5)[0]
+        oldest.chmod(0o500)
+        self.addCleanup(oldest.chmod, 0o700)
+        result = self.update(self.start_web())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('could not remove old DB backups', result.stderr)
+        self.assertTrue((oldest / 'decisions.sqlite3').is_file())
+
+    def test_prune_does_not_follow_a_linked_backup_directory(self):
+        created = self.old_backups(6)[-1] / 'decisions.sqlite3'
+        outside = self.temp / 'outside'
+        outside.mkdir()
+        (outside / 'decisions.sqlite3').write_bytes(b'outside')
+        os.utime(outside / 'decisions.sqlite3', (1, 1))
+        (self.root / 'backups' / 'before-release-link').symlink_to(outside)
+        UPDATER_MODULE.prune_backups(self.root / 'backups', created)
+        self.assertTrue((outside / 'decisions.sqlite3').is_file())
+        self.assertEqual(len(list((self.root / 'backups').glob('before-release-*/decisions.sqlite3'))), 6)
+
     def test_restart_failure_restores_current_and_plugin(self):
         port = self.start_web()
         self.env['CUE_TEST_RESTART_FAIL'] = '1'

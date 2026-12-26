@@ -215,7 +215,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 | `kept` / `removed` | `Store.backup_into` と `scripts/update-release.py` の `prune_backups` |
 | `after` の失敗側 | 控えの例外で処理を抜け、削除へ進まない |
 
-名前の形式の判定、並び順の作り方、`prune_backups` が知らないファイルの入ったディレクトリを飛ばす処理 (この場合は指定した数より多く残る) はモデルの対象外で、`tests/test_recovery.py` と `tests/test_release_update.py` で検査する。
+モデルは 1 回ずつの実行を扱う。`Store.backup_into` は保存先の flock で、更新は `.update-release.lock` で、控えの作成から削除までを直列にする。名前の形式の判定、並び順の作り方、`Store.backup_into` が開いている元 DB を数えずに残す処理、`prune_backups` が知らないファイルの入ったディレクトリを飛ばす処理 (どちらの場合も指定した数より多く残る) はモデルの対象外で、`tests/test_recovery.py` と `tests/test_release_update.py` で検査する。
 
 ## 未完了タスクの滞留検出
 

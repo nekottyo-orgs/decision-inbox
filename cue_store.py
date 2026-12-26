@@ -1,6 +1,7 @@
 """Cue の永続化 Store (decisions / tasks / runs / sessions / messages / posts / pr_verifications / send_log / completion_checks) とデモ投入。"""
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -477,16 +478,23 @@ class Store:
         # 外した外付けディスクの代わりに本体へ書かないよう、保存先は作らない
         if not directory.is_dir():
             raise AppError(400, 'バックアップ先のディレクトリがありません')
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-        result = self.backup(directory / f'cue-backup-{stamp}.sqlite3')
-        created = Path(result['backup'])
-        # 時計が戻っていても、今作った控えは消さない
-        others = sorted((path for path in directory.iterdir() if path.name != created.name
-                         and BACKUP_NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink()),
-                        key=lambda path: path.name, reverse=True)
-        removed = others[keep - 1:]
-        for path in removed:
-            path.unlink(missing_ok=True)
+        lock = os.open(directory, os.O_RDONLY)
+        try:
+            # 同時に走ると互いの控えを古い物として消し合い、1個も残らないことがある
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+            result = self.backup(directory / f'cue-backup-{stamp}.sqlite3')
+            # 時計が戻っていても、今作った控えは消さない。控えを --db で開いて使っている場合の元 DB も消さない
+            kept = (Path(result['backup']), Path(self.path))
+            others = sorted((path for path in directory.iterdir()
+                             if BACKUP_NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink()
+                             and not any(path.samefile(other) for other in kept)),
+                            key=lambda path: path.name, reverse=True)
+            removed = others[keep - 1:]
+            for path in removed:
+                path.unlink(missing_ok=True)
+        finally:
+            os.close(lock)
         return {**result, 'removed': [str(path) for path in removed]}
 
     def changes(self, connection, identifier=None):

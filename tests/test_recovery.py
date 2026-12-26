@@ -2,6 +2,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -424,6 +425,39 @@ class RecoveryTests(StoreTestCase):
         self.assertEqual(set(directory.iterdir()), set(future))
         result = self.store.backup_into(directory, 1)
         self.assertEqual([str(path) for path in directory.iterdir()], [result['backup']])
+
+    def test_backup_into_running_twice_at_once_keeps_a_copy(self):
+        self.answered()
+        directory = Path(self.temp.name) / 'copies'
+        directory.mkdir()
+        listing, original = threading.Barrier(2, timeout=1), Path.iterdir
+
+        def iterdir(path):
+            if path == directory:
+                try:
+                    listing.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return original(path)
+
+        with patch.object(Path, 'iterdir', iterdir), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.store.backup_into(directory, 1), range(2)))
+        self.assertEqual([str(path) for path in directory.iterdir()], [max(result['backup'] for result in results)])
+
+    def test_backup_into_never_removes_the_open_database(self):
+        self.answered()
+        directory = Path(self.temp.name) / 'copies'
+        directory.mkdir()
+        used = Path(self.store.backup_into(directory, 1)['backup'])
+        result = Store(self.register_db(used)).backup_into(directory, 1)
+        self.assertEqual(result['removed'], [])
+        self.assertTrue(used.is_file())
+        # 大文字小文字を区別しないボリュームと同じく、別の path で同じファイルを開く
+        alias = Path(self.temp.name) / 'alias.sqlite3'
+        os.link(used, alias)
+        result = Store(self.register_db(alias)).backup_into(directory, 1)
+        self.assertNotIn(str(used), result['removed'])
+        self.assertTrue(used.is_file())
 
     def test_backup_cli_requires_dir_and_keep_together(self):
         directory = Path(self.temp.name) / 'copies'
