@@ -88,7 +88,7 @@ Cue の外で動く同期が、未回答の判断を質問として写し、そ�
 | `Liveness` | Cue の操作・停止・紛失がいつか止み、動ける操作がいつか動くなら、未回答の判断には今のバージョンの質問が人を待っている (人が断った場合を除く)。古い質問は残らない |
 | `Without...` / `UndoneAnswerReturns` | 検査を 1 つずつ外すと、それぞれ対応する性質が破れる順序が見つかる |
 
-検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/DecisionSync.als` を実行し (Alloy 6.2.0、約 2 分)、2 つの `check` に反例が無く、8 つの `run` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。範囲は判断 1 件で、`Safety` は `revision` と `undo_count` が各 0〜2・12 step、`Liveness` は各 0〜1・10 step まで。claim の後の処理 ([ClaimLease.lean](ClaimLease.lean))、期限、`revision` と `undo_count` を付けない回答は対象外。実装は `tests/test_changes.py` と `tests/test_app.py` の `undo_count` のテストで検査する。
+検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/DecisionSync.als` を実行し (Alloy 6.2.0、約 2 分)、2 つの `check` に反例が無く、9 つの `run` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。範囲は判断 1 件で、`Safety` は `revision` と `undo_count` が各 0〜2・12 step、`Liveness` は各 0〜1・10 step まで。claim の後の処理 ([ClaimLease.lean](ClaimLease.lean))、期限、`revision` と `undo_count` を付けない回答は対象外。実装は `tests/test_changes.py` と `tests/test_app.py` の `undo_count` のテストで検査する。
 
 ## 送信記録と完了確認
 

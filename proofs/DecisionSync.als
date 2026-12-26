@@ -142,7 +142,7 @@ pred fair {
 }
 // 未回答のままなら、今のバージョンの質問が人を待っているか、人が断っている。人が答えていればいつか Cue に入る。古い質問は残らない
 pred settles {
-  eventually always (undecided implies some q : Question | current[q] and q.st in Open + Declined)
+  eventually always (undecided implies some q : Question | current[q] and some q.st and q.st in Open + Declined)
   eventually always no q : Question | q.st = Open and not (undecided and current[q])
 }
 assert Liveness { (allRules and fair) implies settles }
@@ -156,6 +156,8 @@ run WithoutMatchRevision { Impl.rules = Rule - MatchRevision and not OnlyCurrent
 run WithoutRefuseAnswered { Impl.rules = Rule - RefuseAnswered and not AnswerIsNotOverwritten } for 4 Question, 2 N, 10 steps expect 1
 run WithoutKeyHasUndo { Impl.rules = Rule - KeyHasUndo and not OnlyCurrentAnswerEnters } for 4 Question, 2 N, 10 steps expect 1
 run WithoutCloseOnlyOlder { Impl.rules = Rule - CloseOnlyOlder and not CurrentQuestionIsNotClosed } for 4 Question, 2 N, 10 steps expect 1
+// key に取り消し回数が無いと、取り消した後の質問が出ず、判断が人を待たないまま残る
+run WithoutKeyHasUndoStuck { Impl.rules = Rule - KeyHasUndo and fair and not settles } for 4 Question, 2 N, 10 steps expect 1
 // 取り消した回答がもう一度入る (MatchUndo を足す前の Cue に、記録を持たない同期をつないだ形)
 run UndoneAnswerReturns { Impl.rules = Rule - MatchUndo and not EntersAtMostOnce } for 4 Question, 2 N, 10 steps expect 1
 
