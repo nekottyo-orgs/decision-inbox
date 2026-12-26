@@ -214,7 +214,7 @@ def answer_in_tui(start, record, evidence, command):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         with (evidence / 'tui.ansi').open('wb') as transcript:
             with start(command, stdin=slave, stdout=slave, stderr=slave) as tui:
-                for marker, key, label in [('Cue verification request', b'\r', 'Enter'),
+                for marker, key, label in [('Cue verification request', b'1\r', '1, Enter'),
                                            ('回答を保存しました', b'q', 'q')]:
                     output = bytearray()
                     deadline = time.monotonic() + 5

@@ -31,7 +31,7 @@ Mac に反映した版を確認する場合は、`command -v decision-inbox`、`
 
 ## 操作と判定
 
-- TUI 経路では [request.json](request.json) を `add --file` で投入し、PTY の画面で対象の題名を待ってから Enter。通知と処理は [回答と完了](features/answer-and-complete.md) の条件で判定
+- TUI 経路では [request.json](request.json) を `add --file` で投入し、PTY の画面で対象の題名を待ってから `1` と Enter。通知と処理は [回答と完了](features/answer-and-complete.md) の条件で判定
 - Web は空 DB で [既存の自己検査](../../../tests/self-check.sh) を実行。表示・回答・取り消し・処理状態の合格行は `web.log` で確認
 - 終了コード `0` は合格、`1` は確認に失敗、`2` は前提不足。起動時に loopback の bind や PTY を作れない環境では、その制約を記録し、対象の操作を未確認とする
 

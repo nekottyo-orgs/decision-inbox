@@ -13,11 +13,11 @@ import tempfile
 import termios
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Store
-from cue_tui import SWITCH_HOLD_SECONDS, Desk, HEADING_COLORS, clip, decision_url, detail_lines, draw, edit_with_editor, handle_key, heading_styles, http_url, safe_text, width, wrap
+from cue_tui import SWITCH_HOLD_SECONDS, Desk, HEADING_COLORS, clip, decision_url, detail_lines, draw, edit_with_editor, handle_key, heading_styles, http_url, run, safe_text, width, wrap
 from test_app import StoreTestCase, request_payload
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,6 +168,26 @@ class TuiTests(StoreTestCase):
         now[0] += SWITCH_HOLD_SECONDS
         handle_key(self.desk, '\r')
         self.assertEqual(self.store.get(self.second['id'])['answer']['choice'], 'refactor')
+
+    def test_run_discards_buffered_input_once_after_an_automatic_switch(self):
+        events, now = [], [100.0]
+
+        def next_key():
+            events.append('key')
+            if events.count('key') == 1:
+                self.store.withdraw(self.first['id'], {'note': '不要になった'})
+                now[0] += 2
+                return 'z'
+            return 'z' if events.count('key') == 2 else '\x1b'
+
+        screen = Mock(get_wch=next_key)
+        with patch('cue_tui.curses') as fake, patch('cue_tui.draw', return_value=10), \
+                patch('cue_tui.heading_styles'), patch('cue_tui.pr_styles'), patch('cue_tui.time.monotonic', lambda: now[0]):
+            fake.error = curses.error
+            fake.wrapper.side_effect = lambda function: function(screen)
+            fake.flushinp.side_effect = lambda: events.append('flush')
+            run(self.store)
+        self.assertEqual(events, ['key', 'flush', 'key', 'key'])
 
     def test_removed_option_clears_the_choice(self):
         handle_key(self.desk, '2')
