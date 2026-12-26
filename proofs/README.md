@@ -72,6 +72,24 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 検査対象外の前提は、SQLite の直列化、時計が単調であること、記録を書く呼び手 (CLI と POST) が正しい PR と env を指すこと。claim の所有権・期限切れ・再取得とは無関係で、`ClaimLease.lean` の対象は変わらない。
 
+## Cue の外の画面からの回答 (revision と取り消し回数の照合)
+
+Cue の外で動く同期が、未回答の判断を質問として写し、その回答を `POST /api/decisions/{id}/answer` で戻すときの順序違いを [DecisionSync.als](DecisionSync.als) で検査する。同期と画面が読んだ内容は使う時点で古いことがあり、送った回答は遅れる・消える・2 回届くことがある。同期は送信の記録を持たず、停止すると読んだ内容だけを失う。
+
+| モデル | 実装 |
+| --- | --- |
+| `accepts` の `RefuseAnswered` / `MatchRevision` / `MatchUndo` | `Store.answer` が `BEGIN IMMEDIATE` 内で判断を読み、未回答で、送られた `revision` と `undo_count` が今の値と同じときだけ書く |
+| `undoAnswer` / `update` / `withdraw` | `Store.undo` は `answer_history` に 1 行足す (`undo_count` はその行数)。`Store.update` は `revision` を 1 増やす。取り消しは `revision` を変えない |
+| `found` の `KeyHasUndo`、`raise` / `send` / `close` | 同期する側 (この repo の外) の約束。質問の key に `revision` と `undo_count` の両方を入れ、画面が閉じるのは、読んだバージョンより古い質問か、読んだバージョンで回答済み・取り下げ済みの質問だけ |
+
+| 性質 | 内容 |
+| --- | --- |
+| `Safety` | 入る回答は質問を出した時点の `revision` と `undo_count` のもの。1 つの質問の回答は多くて 1 回入り、取り消した回答は戻らない。確定した回答は取り消し以外で変わらない。未回答の判断の今のバージョンの質問を、画面が閉じない |
+| `Liveness` | Cue の操作・停止・紛失がいつか止み、動ける操作がいつか動くなら、未回答の判断には今のバージョンの質問が人を待っている (人が断った場合を除く)。古い質問は残らない |
+| `Without...` / `UndoneAnswerReturns` | 検査を 1 つずつ外すと、それぞれ対応する性質が破れる順序が見つかる |
+
+検査はリポジトリのルートで `java -jar alloy.jar exec -f -q -o <出力先> proofs/DecisionSync.als` を実行し (Alloy 6.2.0、約 2 分)、2 つの `check` に反例が無く、9 つの `run` が解を持つこと (`expect` と一致) を確かめる。CI の対象には入れていない。範囲は判断 1 件で、`Safety` は `revision` と `undo_count` が各 0〜2・12 step、`Liveness` は各 0〜1・10 step まで。claim の後の処理 ([ClaimLease.lean](ClaimLease.lean))、期限、`revision` と `undo_count` を付けない回答は対象外。実装は `tests/test_changes.py` と `tests/test_app.py` の `undo_count` のテストで検査する。
+
 ## 送信記録と完了確認
 
 [RecordLedger.lean](RecordLedger.lean) は、キーごとに 1 件を持つ 2 つの書き込みを、件数の上限なしで検査する。送信記録は既存の行を書き換えず消さない (追記専用)、同じ内容の再送は何も足さない、同じキーで内容が違えば拒否して何も変えない、キーは一意のまま。完了確認は指定したキーの内容を置き換え、他のキーは変えず、キーは一意のまま。

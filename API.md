@@ -50,7 +50,7 @@ Python 3 の標準ライブラリのみを使用。すべての API は JSON、�
 
 withdraw は未回答の判断だけを対象にし、DB から行は消さない。取り下げ済みへの再送は同じ結果を `200` で返す。回答済み (claim 中・処理中・完了・停止を含む) は `409`。claim は回答済みしか拾わないため、未回答の取り下げと処理中の worker は重ならない。claim 中の判断を止めたいときは、token を持つ worker が report または complete で閉じる。
 
-依頼全体には `revision` (update の回数、0 始まり)、`updated_at`/`update_note` (最新の update、無ければ null)、`withdrawn` (取り下げ済みなら `{"note":"...","withdrawn_at":"UTC ISO 8601"}`、それ以外は null) が付く。`GET /api/decisions` と CLI `list` は取り下げ済みを返さない (`answer:null` を未判断として扱えるようにするため)。CLI `list --include-withdrawn` で含める。`GET /api/decisions/{id}` は取り下げ済みも返す。
+依頼全体には `revision` (update の回数、0 始まり)、`undo_count` (回答を取り消した回数、0 始まり)、`updated_at`/`update_note` (最新の update、無ければ null)、`withdrawn` (取り下げ済みなら `{"note":"...","withdrawn_at":"UTC ISO 8601"}`、それ以外は null) が付く。`GET /api/decisions` と CLI `list` は取り下げ済みを返さない (`answer:null` を未判断として扱えるようにするため)。CLI `list --include-withdrawn` で含める。`GET /api/decisions/{id}` は取り下げ済みも返す。
 
 旧 release は `decision_changes` を読まないため、旧 release に戻すと取り下げ済みの判断が未回答として再表示され、更新の履歴も表示されない。
 
@@ -71,7 +71,7 @@ Web の board 画面が使う読み取りと、依頼 thread への投稿 (配�
 - `POST /api/posts/{id}/receive`、body `{}` または `{"received_by":"受領した session の識別子"}` (任意の `"task_id":"対象 task の id"` を含められる) → 受領後の投稿全体。完全 Pull 配送側が宛先 worker の受領を確認したときに呼ぶ接続点で、worker inbox ファイルへの実体化は Cue の外にある。`task_id` が渡された場合は投稿行の `task_id` と一致しなければ `409` で断る (渡さない場合は従来どおり照合しない)。削除された task の未受領 post の `id` は `INTEGER PRIMARY KEY` のため新しい post に再利用されうるため、配送側は受領確認に対象 post の `task_id` を併せて送るべき。受領済みへの再受領は `409`、投稿が無ければ `404`
 
 投稿全体は `{"id","task_id","body","classification","state","target_run","target_pane","target_socket","target_session","created_at","received_at","received_by"}`。状態遷移 (未受領からのみ受領でき、分類・宛先・投稿時刻は受領で変わらず、受領済みは終端) は `proofs/DeliveryAttempt.lean` で形式化済み。`posts` 表も足すだけで `PRAGMA user_version` は 2 のまま。
-- `POST /api/decisions/{id}/answer`、body `{"choice":"minimal","memo":"任意のメモ","revision":0}` → 保存後の依頼全体。任意の `revision` は表示中の依頼全体の値で、現在の revision と違えば `409` (表示後に内容が更新された)。取り下げ済みは `409`
+- `POST /api/decisions/{id}/answer`、body `{"choice":"minimal","memo":"任意のメモ","revision":0,"undo_count":0}` → 保存後の依頼全体。任意の `revision` は表示中の依頼全体の値で、現在の revision と違えば `409` (表示後に内容が更新された)。任意の `undo_count` も表示中の値で、現在の値と違えば `409` (表示後に回答が取り消された)。取り消しは revision を変えないため、回答が遅れて届きうる画面は両方を付ける。どちらも省けば照合しない。旧 release は依頼全体に `undo_count` を返さず、回答に付けると未知の項目として `400` で拒否する。取り下げ済みは `409`
 
 依頼全体は登録内容に `id/created_at/answer` を加えたもの。未判断の `answer` は null。判断済みは `{"choice":"minimal","memo":"...","decided_at":"UTC ISO 8601","status":"pending","reason":"","next_step":"","reported_at":null,"lease_until":null,"can_undo":true}`。status は `pending/processing/completed/blocked/failed`。`reason/next_step` は consumer の停止理由と次の操作で、依頼側の `reason` とは別。`reported_at` は停止報告の時刻で、停止していなければ null。`lease_until` は claim の lease 期限 (epoch 秒)。claim されていなければ null で、期限を過ぎた processing は再 claim できる。二重判断は `409`、入力は上書きしない。
 

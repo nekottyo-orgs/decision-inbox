@@ -4,8 +4,9 @@ import DecisionDesk from './DecisionDesk.jsx';
 import TaskBoard from './TaskBoard.jsx';
 import PullRequests from './PullRequests.jsx';
 
-// lease_until は heartbeat のたびに伸びるので、変更の検出から外す (通知が出続けるため)
-const signature = value => JSON.stringify(value, (key, inner) => key === 'lease_until' ? undefined : inner);
+// lease_until は heartbeat のたびに伸びるので、変更の検出から外す (通知が出続けるため)。
+// undo_count はこの画面が使わない。別の画面で答えて取り消しただけなら、表示は変わらず通知も要らない
+const signature = value => JSON.stringify(value, (key, inner) => ['lease_until', 'undo_count'].includes(key) ? undefined : inner);
 const ranks = {urgent: 0, normal: 1, later: 2};
 const emptyDraft = () => ({choice: '', memo: ''});
 const visibleItems = (cases, view, priority) => cases

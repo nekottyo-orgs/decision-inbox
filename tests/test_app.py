@@ -461,6 +461,19 @@ class HTTPTests(StoreTestCase):
         self.request('POST', f"/api/decisions/{other['id']}/answer", {'choice': 'minimal'})
         self.assertEqual(self.request('POST', f"/api/decisions/{other['id']}/withdraw", {'note': '不要'})[0], 409)
 
+    def test_http_取り消し前の回答は_undo_count_の照合で断る(self):
+        _, item, _ = self.request('POST', '/api/decisions', request_payload())
+        path = '/api/decisions/' + item['id']
+        late = {'choice': 'minimal', 'revision': item['revision'], 'undo_count': item['undo_count']}
+        _, answered, _ = self.request('POST', path + '/answer', {'choice': 'minimal'})
+        _, undone, _ = self.request('POST', path + '/undo', {'decided_at': answered['answer']['decided_at']})
+        self.assertEqual((undone['revision'], undone['undo_count']), (0, 1))
+        status, body, _ = self.request('POST', path + '/answer', late)
+        self.assertEqual(status, 409)
+        self.assertIn('取り消されています', body['error'])
+        self.assertIsNone(self.request('GET', path)[1]['answer'])
+        self.assertEqual(self.request('POST', path + '/answer', {**late, 'undo_count': 1})[0], 200)
+
     def test_http_判断一覧と詳細は既存の_JSON_形式と並び順で返る(self):
         early, late = '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00'
         payload = request_payload()
@@ -471,7 +484,7 @@ class HTTPTests(StoreTestCase):
                 self.assertEqual(self.request('POST', '/api/decisions', payload)[0], 201)
             decisions.append({
                 **payload, 'files': [], 'deadline': None, 'image': None, 'id': identifier, 'created_at': created_at,
-                'answer': None, 'revision': 0, 'updated_at': None, 'update_note': None, 'withdrawn': None,
+                'answer': None, 'revision': 0, 'undo_count': 0, 'updated_at': None, 'update_note': None, 'withdrawn': None,
             })
         listing = self.request('GET', '/api/decisions')
         self.assertEqual(listing[:2], (200, {'decisions': [decisions[2], decisions[1], decisions[0]], 'demo': False}))
