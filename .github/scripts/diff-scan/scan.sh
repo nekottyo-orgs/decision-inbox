@@ -5,9 +5,10 @@
 # 終了コード: 0 = 検出なし、1 = 検出あり、2 = 検査できなかった (成功にしない)
 #
 # - commit ごとの差分と、PR 全体の差分の両方を見る。途中の commit で足して後で消した値も、branch には残るため
-# - 除外の設定か検査の script を変えた PR では、repo 全体を検査する。除外の過不足をその PR で見つけるため
+# - 除外の設定か検査の script を変えた PR では、repo 全体を検査する。除外の不足をその PR で見つけるため
 # - 検出した値は表示しない。CI の log は誰でも読めるため、場所と種類だけを出す
 # - 検査器は固定した release を sha256 で照合して使う。PR 側で build した物は使わない。PR で検査器を弱めても通らないようにするため
+# - 固定するのは検査器だけで、この script と policy.json は PR 側の内容を使う。除外の足しすぎは検査では分からないので、差分のレビューで見る
 set -euo pipefail
 
 SCANNER_URL='https://github.com/nekottyo-orgs/agent-tools/releases/download/secret-scan%2Fv0.1.8/secret-scan-x86_64-unknown-linux-gnu'
@@ -57,9 +58,16 @@ scan "$work/canary.diff" "$work/canary.found"
 grep -qx 'diff-scan-canary.txt:1 credential/aws-akid' "$work/canary.found" || die '試験用の鍵を検出しなかった'
 
 : >"$work/found"
-commits="$(git rev-list --no-merges "$merge_base..$head")" || die 'commit の一覧を取れない'
+commits="$(git rev-list "$merge_base..$head")" || die 'commit の一覧を取れない'
 for commit in $commits; do
-  git -c core.quotepath=false diff-tree --root -r -p --no-commit-id "${diff_flags[@]}" "$commit" >"$work/commit.diff" || die '差分を取れない'
+  parents="$(git rev-list --parents -n 1 "$commit" | wc -w)" || die '親の commit を取れない'
+  case "$((parents - 1))" in
+    0 | 1) git -c core.quotepath=false diff-tree --root -r -p --no-commit-id "${diff_flags[@]}" "$commit" ;;
+    # merge は、merge し直した結果との差分を見る。親との差分では、取り込んだ base の変更まで拾う
+    2) git -c core.quotepath=false show --remerge-diff --format= "${diff_flags[@]}" "$commit" ;;
+    # 親が 3 つ以上だと --remerge-diff は何も出さない
+    *) die '親が 3 つ以上の merge commit は検査できない' ;;
+  esac >"$work/commit.diff" || die '差分を取れない'
   scan "$work/commit.diff" "$work/found"
 done
 git -c core.quotepath=false diff "${diff_flags[@]}" "$merge_base" "$head" >"$work/total.diff" || die '差分を取れない'
