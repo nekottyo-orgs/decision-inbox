@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.0.36](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.35...v0.0.36) - 2026-12-26
+
+- chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.28 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/182
+- feat: 判断に undo_count を付け、回答のときに照合できるようにする by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/184
+- feat(cli): list --json と task show --id を追加 (agents#1931) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/179
+- fix(tui): 候補を選ぶまで Enter で回答を保存しない by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/176
+- feat(backup): 控えを新しい順に指定した数だけ残す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/177
+- ci: PR で足した行に鍵や識別子が無いかを検査する by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/178
+
 ## [v0.0.35](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.34...v0.0.35) - 2026-12-24
 
 - feat: 送信記録と完了確認を記録・照会する CLI を足す by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/171
