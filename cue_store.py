@@ -469,11 +469,12 @@ class Store:
         return {'backup': str(output)}
 
     def changes(self, connection, identifier=None):
-        """decision_id ごとの decision_changes の行 (記録順)。identifier が無ければ全件"""
+        """decision_id ごとの update / withdraw / undo の行 (同じ event の中では記録順)。identifier が無ければ全件"""
         where, params = (' WHERE decision_id=?', (identifier,)) if identifier else ('', ())
         found = {}
         # TUI が毎秒呼ぶ list() で変更前の payload まで読まないよう before は引かない
-        for row in connection.execute('SELECT decision_id,event,recorded_at,note FROM decision_changes' + where + ' ORDER BY id', params):
+        for row in connection.execute(f'''SELECT id,decision_id,event,recorded_at,note FROM decision_changes{where}
+                UNION ALL SELECT id,decision_id,event,recorded_at,NULL FROM answer_history{where or ' WHERE 1'} AND event='undo' ORDER BY id''', params * 2):
             found.setdefault(row['decision_id'], []).append(row)
         return found
 
@@ -490,6 +491,7 @@ class Store:
         withdrawn = next((change for change in changes if change['event'] == 'withdraw'), None)
         item.update(id=row['id'], created_at=row['created_at'], answer=None, revision=len(updates),
                     updated_at=updates[-1]['recorded_at'] if updates else None, update_note=updates[-1]['note'] if updates else None,
+                    undo_count=sum(change['event'] == 'undo' for change in changes),
                     withdrawn={'note': withdrawn['note'], 'withdrawn_at': withdrawn['recorded_at']} if withdrawn else None)
         if row['choice'] is not None:
             item['answer'] = {
@@ -556,13 +558,13 @@ class Store:
             return self.fetch(connection, identifier)
 
     def answer(self, identifier, payload):
-        object_fields(payload, ('choice',), ('memo', 'revision'))
+        object_fields(payload, ('choice',), ('memo', 'revision', 'undo_count'))
         choice = text(payload['choice'], '回答', 64)
         memo = text(payload.get('memo', ''), 'メモ', 2000, empty=True)
-        revision = payload.get('revision')
-        # null を未指定扱いにすると古い版への回答が黙って通る
-        if 'revision' in payload and (type(revision) is not int or revision < 0):
-            raise AppError(400, 'revision は 0 以上の整数を指定してください')
+        # null を未指定扱いにすると、古いバージョンへの回答が黙って通る
+        for name in ('revision', 'undo_count'):
+            if name in payload and (type(payload[name]) is not int or payload[name] < 0):
+                raise AppError(400, f'{name} は 0 以上の整数を指定してください')
         with self.db() as connection:
             connection.execute('BEGIN IMMEDIATE')
             item = self.fetch(connection, identifier)
@@ -570,8 +572,11 @@ class Store:
                 raise AppError(409, 'この判断は取り下げられました')
             if item['answer'] is not None:
                 raise AppError(409, '別の画面で判断済みです。入力は保存していません')
-            if revision is not None and revision != item['revision']:
+            if payload.get('revision', item['revision']) != item['revision']:
                 raise AppError(409, '内容が更新されています。最新の内容を確認してから回答してください')
+            # 取り消しは revision を変えないので、離れた画面から遅れて届いた取り消し前の回答は revision では断れない
+            if payload.get('undo_count', item['undo_count']) != item['undo_count']:
+                raise AppError(409, '回答が取り消されています。最新の内容を確認してから回答してください')
             if choice not in {option['id'] for option in item['options']}:
                 raise AppError(400, '選択した候補が見つかりません')
             connection.execute("UPDATE decisions SET choice=?,memo=?,decided_at=?,status='pending' WHERE id=? AND choice IS NULL", (choice, memo, self.stamp(connection, identifier), identifier))

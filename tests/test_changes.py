@@ -129,6 +129,33 @@ class ChangeTests(StoreTestCase):
         self.assertIsNone(self.store.get(item['id'])['answer'])
         self.assertEqual(self.store.answer(item['id'], {'choice': 'minimal', 'revision': 1})['answer']['choice'], 'minimal')
 
+    def test_answer_は_undo_count_が違うと_409_付けなければ照合しない(self):
+        item = self.store.add(request_payload(request_key='run/undo'))
+        other = self.store.add(request_payload())
+        self.assertEqual(item['undo_count'], 0)
+        for count in (1, 2):
+            answered = self.store.answer(item['id'], {'choice': 'minimal', 'revision': 0, 'undo_count': count - 1})
+            self.assertEqual(answered['undo_count'], count - 1)
+            undone = self.store.undo(item['id'], {'decided_at': answered['answer']['decided_at']})
+            self.assertEqual((undone['undo_count'], undone['revision']), (count, 0))
+            message = self.error(409, lambda: self.store.answer(item['id'], {'choice': 'minimal', 'revision': 0, 'undo_count': count - 1}))
+            self.assertIn('取り消されています', message)
+        for bad in (True, '2', None, -1):
+            self.error(400, lambda: self.store.answer(item['id'], {'choice': 'minimal', 'undo_count': bad}))
+        # 更新は取り消し回数を、取り消しは revision を変えない。どの読み方でも同じ値を返す
+        updated = self.store.update(item['id'], {'note': '理由を補足', 'changes': {'reason': '補足した理由'}})
+        self.assertEqual((updated['revision'], updated['undo_count']), (1, 2))
+        self.assertEqual(self.store.list(), [updated, other])
+        self.assertEqual(self.store.add({**request_payload(request_key='run/undo'), 'reason': '補足した理由'}), updated)
+        answered = self.store.answer(item['id'], {'choice': 'minimal'})
+        self.assertEqual((answered['answer']['choice'], answered['undo_count']), ('minimal', 2))
+        # 停止と再処理の履歴は取り消しに数えない
+        claimed = self.store.claim('worker')
+        self.assertEqual(claimed['decision']['undo_count'], 2)
+        stopped = self.store.report(item['id'], {'token': claimed['token'], 'status': 'failed', 'reason': '停止', 'next_step': '再処理'})
+        retried = self.store.retry(item['id'], {'decided_at': stopped['answer']['decided_at'], 'reported_at': stopped['answer']['reported_at']})
+        self.assertEqual(retried['undo_count'], 2)
+
     def test_add_の再送は取り下げ済みなら_409_更新前の内容なら現行版(self):
         payload = request_payload(request_key='run/1')
         item = self.store.add(payload)
