@@ -1195,6 +1195,61 @@ class StagnationEdgeCaseTests(DiffTestFixture):
         self.assertEqual(report2['summary']['mismatched_cases'], 1)
         self.assertEqual(report2['mismatches'][0]['field'], 'request')
 
+    def test_stagnation_ids_hash_is_compared_as_the_mapped_id_set(self):
+        t0 = '2023-11-14T22:10:00.000000+00:00'
+        t_stag = '2023-11-14T22:15:00.000000+00:00'
+        ids = [f'{index:032x}' for index in range(1, 18)]
+        runs = []
+        for index, task_id in enumerate(ids):
+            key, at = f'k{index}', f'2023-11-14T22:10:{index:02d}.000000+00:00'
+            runs.append({
+                'type': 'run', 'tick_id': 1, 'run_id': index + 1, 'check_name': 'c1',
+                'started_at': at, 'finished_at': at, 'exit_code': 0,
+                'outcome': 'fired', 'events_deferred': 0, 'clock_anomaly': 0,
+                'stdout_excerpt': json.dumps({'key': key, 'title': key, 'body': 'b'}),
+                'stderr_excerpt': '',
+                'events': [{'dedup_key': key, 'outcome': 'fired', 'task_id': task_id, 'suppressed_by_task_id': None}],
+                'tasks_created': [{
+                    'task_id': task_id, 'kind': 'event', 'dedup_key': key,
+                    'title': key, 'request': 'b', 'lane': 'todo', 'task_kind': 'monitor',
+                    'done_when': 'skill:s1 の手順で対応し完了する', 'skill': 's1', 'needs_wake': 1,
+                    'created_at': at,
+                }],
+                'tasks_final': [{'task_id': task_id, 'lane': 'todo', 'updated_at': at}],
+                'fault_task_created': False,
+                'fidelity': {'stdout_maybe_truncated': False, 'stdout_maybe_lossy': False, 'timed_out': False, 'content_maybe_updated': False},
+            })
+
+        def replay_with(request):
+            self._write_golden([
+                self._header(),
+                {'type': 'tick', 'tick_id': 1, 'started_at': t0, 'finished_at': t0, 'status': 'ok'},
+                *runs,
+                {'type': 'stagnation', 'tick_id': 1, 'created': False},
+                {'type': 'tick', 'tick_id': 2, 'started_at': t_stag, 'finished_at': t_stag, 'status': 'ok'},
+                {
+                    'type': 'stagnation', 'tick_id': 2, 'created': True,
+                    'task': {
+                        'task_id': 'stag1', 'kind': app.CHECK_STAGNATION_KIND, 'dedup_key': '',
+                        'title': app.CHECK_STAGNATION_TITLE, 'request': request,
+                        'lane': 'todo', 'task_kind': 'monitor',
+                        'done_when': app.CHECK_STAGNATION_DONE_WHEN, 'skill': '', 'needs_wake': 1,
+                    },
+                    'task_final': {'lane': 'todo', 'updated_at': t_stag},
+                    'fidelity': {'content_maybe_updated': False},
+                },
+            ])
+            return difftest_mod.replay_golden(self.golden)['mismatches']
+
+        request = app._build_stagnation_request(60, ids[0], t0, 300, ids, 17)
+        self.assertIn(f'stagnated_ids_sha256={app._stagnated_ids_sha256(ids)}', request)
+        self.assertEqual(replay_with(request), [])
+
+        # 一覧に載らない ID だけが違う集合は、ハッシュの行でしか見つけられない。
+        self.assertNotIn(ids[-1], request)
+        other = app._build_stagnation_request(60, ids[0], t0, 300, [*ids[:-1], 'f' * 32], 17)
+        self.assertEqual([item['field'] for item in replay_with(other)], ['request'])
+
     def test_stagnation_age_seconds_checked_when_oldest_is_initial_task(self):
         t0 = '2023-11-14T22:10:00.000000+00:00'
         t1 = '2023-11-14T22:11:40.000000+00:00'  # age = 100s

@@ -106,7 +106,7 @@ stagnation:
 }
 ```
 
-- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。`created_at` が同一のタスクが複数あり、ゴールデン側と再生側で選ばれた `oldest_task_id` が同着により異なる場合 (両タスクのゴールデン記録上の `created_at` が一致する場合) は、埋め込み ID をプレースホルダへ置換して一致とみなす。
+- タスクの同一性は raw の `tasks.id` (UUID) では比較しない。`suppressed_by` は dedup_key への対応付けに読み替えて比較する。タスク内容のテキストに埋め込まれたタスク ID (滞留通知の `request` に含まれる `oldest_task_id` 等) も同様に、ゴールデン側と再生側の対応付けで読み替えてから比較する。`stagnated_ids_sha256` は、再生側の滞留 ID をゴールデン側の ID に読み替えた集合のハッシュがゴールデンの値と等しいときだけ一致とみなす。`created_at` が同一のタスクが複数あり、ゴールデン側と再生側で選ばれた `oldest_task_id` が同着により異なる場合 (両タスクのゴールデン記録上の `created_at` が一致する場合) は、埋め込み ID をプレースホルダへ置換して一致とみなす。
 - Python アダプタは `app.py` の `commit_check_run` を直接呼び、コミット後の DB 差分から判断結果を組み立てる。
 - 外部アダプタ (Rust 実装 `cue-core-adapter` 等) は `--adapter-cmd` で指定し、UTF-8 エンコードのケース JSON を標準入力で受け取り、UTF-8 エンコードの判断 JSON を標準出力に返す形とする。ケース JSON には run の判断入力 (check 設定、時刻、`exit_code`、`aborted` (run の `outcome` が `"aborted"` の場合 `true`)、`stdout_excerpt` / `stderr_excerpt`、`clock_anomaly`、入力側 `fidelity`) と、事前状態として必要な `checks` 行・open タスク一覧 (`dedup_key` と `kind`)・`tick`・`stagnation` 設定を含める。**ケース JSON には期待結果 (`outcome` / `events` / `events_deferred` / `tasks_created` / `tasks_final` / `fault_task_created`) を含めない**。
 - `--adapter-cmd` には**信頼できるアダプタだけを指定すること**。外部アダプタは記録済み check 出力と再構成状態を受け取り、呼び出し元と同じ権限 (identity)・環境変数・作業ディレクトリを継承して実行され (文字列指定時はシェル経由)、タイムアウトは強制終了のための上限であって sandbox ではない。
