@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.37](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.36...v0.0.37) - 2026-12-27
+
+- fix(difftest): 滞留 ID のハッシュを、対応付けた集合どうしで比べる by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/185
+
 ## [v0.0.36](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.35...v0.0.36) - 2026-12-26
 
 - chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.28 by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/182
