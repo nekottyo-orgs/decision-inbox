@@ -1250,6 +1250,59 @@ class StagnationEdgeCaseTests(DiffTestFixture):
         other = app._build_stagnation_request(60, ids[0], t0, 300, [*ids[:-1], 'f' * 32], 17)
         self.assertEqual([item['field'] for item in replay_with(other)], ['request'])
 
+    def test_stagnation_ids_hash_is_not_remapped_without_a_proven_id_set(self):
+        remap = difftest_mod._remap_stagnation_ids_hash
+        golden, replay = (
+            f'stagnated_ids_sha256={app._stagnated_ids_sha256(ids)}' for ids in (['g1', 'g2'], ['s1', 's2'])
+        )
+        mapping = {'s1': 'g1', 's2': 'g2'}
+        self.assertEqual(remap(golden, replay, ['s1', 's2'], mapping), replay)
+        # 検出側のハッシュが、数え直した集合と合わない。
+        self.assertEqual(remap(golden, f'stagnated_ids_sha256={"0" * 64}', ['s1', 's2'], mapping), golden)
+        # 対応の無い ID がある。
+        self.assertEqual(remap(golden, replay, ['s1', 's2'], {'s1': 'g1'}), golden)
+
+    def test_stagnated_scratch_ids_match_the_detector_conditions(self):
+        scratch = difftest_mod.ScratchLedger(self.root / 'scratch.sqlite3', self._header())
+        old, edge, new = (
+            f'2023-11-14T22:{minute}:00.000000+00:00' for minute in ('10', '13', '14')
+        )
+        now_ts = difftest_mod._parse_ts('2023-11-14T22:15:00.000000+00:00')
+        config = {'enabled': True, 'threshold_seconds': 120, 'active_threshold_seconds': 240, 'renotify_seconds': 120}
+        rows = [
+            ('todo-old', 'todo', old, '', 'event'),
+            ('todo-edge', 'todo', edge, '', 'event'),
+            ('todo-new', 'todo', new, '', 'event'),
+            ('todo-claimed', 'todo', old, new, 'event'),
+            ('worker-old', 'worker', old, '', 'event'),
+            ('worker-active', 'worker', '2023-11-14T22:12:00.000000+00:00', '', 'event'),
+            ('doing-old', 'doing', old, '', 'event'),
+            ('doing-claimed', 'doing', old, new, 'event'),
+            ('done-old', 'done', old, '', 'event'),
+            ('human-old', 'human_action', old, '', 'event'),
+        ]
+        with scratch.connect() as connection, connection:
+            for task_id, lane, created_at, claimed_at, kind in rows:
+                scratch._insert_task_row(
+                    connection, task_id=task_id, title=task_id, request='', lane=lane,
+                    task_kind='monitor', done_when='', created_at=created_at,
+                )
+                connection.execute('UPDATE tasks SET claimed_at=? WHERE id=?', (claimed_at, task_id))
+                scratch._insert_check_task(
+                    connection, task_id=task_id, check_name='c1', kind=kind, dedup_key=task_id,
+                    skill='', needs_wake=0, created_at=created_at,
+                )
+        action = app.detect_task_stagnation(scratch.path, now_ts, config)
+        self.assertEqual(action['action'], 'created')
+        with scratch.connect() as connection:
+            # 起票済みの滞留通知は、古くても数えない。
+            connection.execute('UPDATE tasks SET created_at=? WHERE id=?', (old, action['task_id']))
+            counted = difftest_mod._stagnated_scratch_ids(connection, config, now_ts)
+            request = connection.execute('SELECT request FROM tasks WHERE id=?', (action['task_id'],)).fetchone()[0]
+        detected = [line.split('=', 1)[1] for line in request.splitlines() if line.startswith('stagnated_task_id=')]
+        self.assertEqual(sorted(counted), sorted(detected))
+        self.assertEqual(sorted(counted), ['doing-old', 'todo-claimed', 'todo-old', 'worker-old'])
+
     def test_stagnation_age_seconds_checked_when_oldest_is_initial_task(self):
         t0 = '2023-11-14T22:10:00.000000+00:00'
         t1 = '2023-11-14T22:11:40.000000+00:00'  # age = 100s
