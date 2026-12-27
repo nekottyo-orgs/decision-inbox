@@ -1568,7 +1568,45 @@ def _is_scratch_stagnation_candidate(connection, task_id):
     return row['lane'] in ('todo', 'doing', 'worker') and row['kind'] != app.CHECK_STAGNATION_KIND
 
 
-def _compare_stagnation(scratch, record, action, tick, golden_info, report):
+def _stagnated_scratch_ids(connection, config, now_ts):
+    """detector と同じ条件 (候補レーン、レーン別の閾値を超えた経過秒) で、再生側の滞留 ID を数え直す。"""
+    stagnated = []
+    for row in connection.execute(
+        '''SELECT t.id, t.lane, t.created_at, t.claimed_at, COALESCE(ct.kind, '') AS kind
+           FROM tasks t LEFT JOIN check_tasks ct ON ct.task_id = t.id''',
+    ):
+        if row['lane'] not in app.CHECK_STAGNATION_CANDIDATE_LANES or row['kind'] == app.CHECK_STAGNATION_KIND:
+            continue
+        claimed = row['lane'] == 'doing' and row['claimed_at']
+        baseline = _parse_ts(row['claimed_at'] if claimed else row['created_at'])
+        threshold = config['threshold_seconds' if row['lane'] == 'todo' else 'active_threshold_seconds']
+        if baseline is not None and now_ts - baseline > threshold:
+            stagnated.append(row['id'])
+    return stagnated
+
+
+def _remap_stagnation_ids_hash(golden_request, replay_request, stagnated_ids, scratch_to_golden):
+    """ID 集合のハッシュは文字列置換で読み替えられないため、対応付けた集合が同じときだけ再生側の値にする。
+
+    数え直した集合が再生側のハッシュと合わない、または対応の無い ID があるときは、不一致のまま残す。
+    """
+    golden_hash = _extract_stagnation_field(golden_request, 'stagnated_ids_sha256')
+    replay_hash = _extract_stagnation_field(replay_request, 'stagnated_ids_sha256')
+    golden_ids = [scratch_to_golden.get(task_id) for task_id in stagnated_ids]
+    if (
+        golden_hash is None
+        or replay_hash is None
+        or None in golden_ids
+        or app._stagnated_ids_sha256(stagnated_ids) != replay_hash
+        or app._stagnated_ids_sha256(golden_ids) != golden_hash
+    ):
+        return golden_request
+    return golden_request.replace(
+        f'stagnated_ids_sha256={golden_hash}', f'stagnated_ids_sha256={replay_hash}',
+    )
+
+
+def _compare_stagnation(scratch, record, action, tick, golden_info, report, *, config, now_ts):
     mismatches = report['mismatches']
     tick_id = record.get('tick_id')
 
@@ -1627,6 +1665,7 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
         golden_oldest_scratch_id = scratch.golden_to_scratch.get(golden_oldest_id)
         scratch_golden_eligible = _is_scratch_stagnation_candidate(connection, golden_oldest_scratch_id)
         scratch_replay_eligible = _is_scratch_stagnation_candidate(connection, replay_oldest_id)
+        stagnated_ids = _stagnated_scratch_ids(connection, config, now_ts)
     scratch.golden_to_scratch[golden_task.get('task_id')] = replay_task['task_id']
 
     scratch_to_golden = {
@@ -1669,7 +1708,12 @@ def _compare_stagnation(scratch, record, action, tick, golden_info, report):
     tie_pair = (tie_golden_id, tie_replay_id) if (tie_golden_id and tie_replay_id) else None
     golden_item = dict(golden_task)
     golden_item['request'] = _normalize_stagnation_request(
-        _remap_text(golden_item.get('request'), scratch.golden_to_scratch),
+        _remap_text(
+            _remap_stagnation_ids_hash(
+                golden_item.get('request'), replay_task.get('request'), stagnated_ids, scratch_to_golden,
+            ),
+            scratch.golden_to_scratch,
+        ),
         keep_age=keep_age,
         tie_id=tie_golden_id,
         tie_pair=tie_pair,
@@ -1949,7 +1993,9 @@ def replay_golden(golden_path, adapter_cmd=None, scratch_dir=None):
                         'renotify_seconds': int(stagnation_config.get('renotify_seconds', threshold)),
                     }
                     action = app.detect_task_stagnation(scratch.path, now_ts, config)
-                    _compare_stagnation(scratch, record, action, tick, golden_info, report)
+                    _compare_stagnation(
+                        scratch, record, action, tick, golden_info, report, config=config, now_ts=now_ts,
+                    )
                     if len(report['mismatches']) == before:
                         report['summary']['matched_cases'] += 1
 
