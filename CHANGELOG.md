@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.0.38](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.37...v0.0.38) - 2027-01-01
+
+- chore(deps): bump Songmu/tagpr from 1.22.0 to 1.22.1 by @dependabot[bot] in https://github.com/nekottyo-orgs/decision-inbox/pull/188
+- chore(deps): bump actions/create-github-app-token from 3.4.0 to 3.5.0 by @dependabot[bot] in https://github.com/nekottyo-orgs/decision-inbox/pull/187
+- chore(deps): bump @astryxdesign/core and @astryxdesign/theme-neutral to 0.7.35 (combined) by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/192
+
 ## [v0.0.37](https://github.com/nekottyo-orgs/decision-inbox/compare/v0.0.36...v0.0.37) - 2026-12-27
 
 - fix(difftest): 滞留 ID のハッシュを、対応付けた集合どうしで比べる by @nekottyo in https://github.com/nekottyo-orgs/decision-inbox/pull/185
